@@ -1,0 +1,140 @@
+/// Unit, dry-run, mock NOS, and live PTY fake-router integration tests for `sshcli`.
+namespace sshcli
+
+test "platform aliases resolve ASR 9k IOS-XR, 6WIND VSR, and build legacy SSH args" {
+    let (p_xr, prof_xr) = resolve_platform("asr9k")?
+    assert p_xr is .CiscoIosXr && prof_xr.name == "cisco_iosxr"
+
+    let (_, prof_6w) = resolve_platform("6wind")?
+    assert prof_6w.name == "6wind_vsr"
+
+    let cfg: CliConfig = parse_args([
+        "run", "198.51.100.1:2222",
+        "--platform", "mikrotik",
+        "-u", "netops",
+        "-J", "bastion.isp.net",
+        "--legacy-ssh",
+        "--no-password",
+        "interface print",
+    ])?
+    let (sopts, _) = build_ssh_options(cfg, .None, .None)?
+    let argv: Vec<str> = net.cli.build_ssh_args(sopts)
+    assert argv.contains("netops+ct")
+    assert argv.contains("bastion.isp.net")
+    assert argv.contains("2222")
+    assert argv.contains("HostKeyAlgorithms=+ssh-rsa")
+}
+
+test "dry-run, table parsing, KV parsing, and error marker reporting work cleanly" {
+    let dev: net.cli.MockDevice = net.cli.MockDevice {
+        prompt: "RP/0/RSP0/CPU0:bng-syd01#",
+        responses: [
+            net.cli.MockCommand {
+                command: "show ipv4 interface brief",
+                output: "Interface         IP-Address      Status   Protocol\nHu0/0/0/0         198.51.100.1    Up       Up\nLoopback0         203.0.113.1     Up       Up",
+            },
+            net.cli.MockCommand {
+                command: "show badcmd",
+                output: "% Invalid input detected at '^' marker.",
+                failed_marker: .Some("% Invalid input"),
+            },
+        ],
+    }
+
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        pty.PtySys,
+        std.os.Libc,
+        net.cli.Cli.Mock(dev),
+    } {
+        // 1. Dry-run JSON preview via real run_cli
+        let rc_dry: u8 = run_cli([
+            "run", "bng-syd01.isp.net",
+            "--platform", "asr9k",
+            "-u", "brendan",
+            "--no-password",
+            "--dry-run", "--json",
+            "show subscriber session all summary",
+        ])
+        assert rc_dry == EXIT_OK
+        let dry_txt: str = std.sys.Stdio.Capture.stdout_text()?
+        let rep_dry: SessionReport = std.json.decode<SessionReport>(dry_txt)?
+        assert rep_dry.dry_run && rep_dry.platform == "cisco_iosxr"
+        assert rep_dry.queued_commands.len() == 1
+
+        // 2. Table parsing + JSON output via Cli.Mock + format_command_report
+        let cfg_tbl: CliConfig = parse_args(["run", "bng-syd01.isp.net", "--platform", "asr9k", "--parse-table", "show ipv4 interface brief"])?
+        let r_tbl: net.cli.CommandResult = net.cli.Cli.send_command("show ipv4 interface brief")?
+        let cr_tbl: CommandReport = format_command_report(r_tbl, cfg_tbl)
+        assert cr_tbl.ok && cr_tbl.table is .Some(t) && t.rows.len() == 2 && t.rows[0][0] == "Hu0/0/0/0"
+
+        // 3. Error marker detected and formatted cleanly
+        let cfg_err: CliConfig = parse_args(["run", "bng-syd01.isp.net", "--platform", "asr9k", "show badcmd"])?
+        let r_err: net.cli.CommandResult = net.cli.Cli.send_command("show badcmd")?
+        let cr_err: CommandReport = format_command_report(r_err, cfg_err)
+        assert !cr_err.ok
+        let text_err: str = render_report_text(SessionReport {
+            command: "run", target: "bng-syd01.isp.net", platform: "cisco_iosxr",
+            dry_run: false, ok: false, prompt: .Some(net.cli.Cli.prompt()), results: [cr_err],
+        })
+        assert text_err.contains("ERROR MARKER")
+    }
+}
+
+test "live PTY session drives fake Cisco IOS-XR BNG with pager, config mode, and error check" {
+    if std.os.target() is .Windows | .Wasm { return }
+
+    let script: str = "stty -echo; printf 'Password: '; IFS= read -r pw; stty echo; printf '\\r\\n'; "
+    script.push("if [ \"$$pw\" != 'xr-pass' ]; then printf 'Permission denied\\r\\n'; exit 1; fi; ")
+    script.push("prompt='RP/0/RSP0/CPU0:asr9k#'; printf '%s' \"$$prompt\"; ")
+    script.push("while IFS= read -r cmd; do ")
+    script.push("  cmd=$$(printf '%s' \"$$cmd\" | tr -d '\\r'); ")
+    script.push("  case \"$$cmd\" in ")
+    script.push("    'terminal length 0'|'terminal width 512') printf '%s' \"$$prompt\" ;; ")
+    script.push("    'show bgp summary') printf 'Neighbor   AS   State\\r\\n198.51.100.2 64512 42\\r\\n--More--'; stty -icanon -echo; dd bs=1 count=1 2>/dev/null >/dev/null; stty icanon echo; printf '\\r203.0.113.2 64513 108\\r\\n%s' \"$$prompt\" ;; ")
+    script.push("    'configure terminal') prompt='RP/0/RSP0/CPU0:asr9k(config)#'; printf '%s' \"$$prompt\" ;; ")
+    script.push("    'interface Loopback99') printf '%s' \"$$prompt\" ;; ")
+    script.push("    end) prompt='RP/0/RSP0/CPU0:asr9k#'; printf '%s' \"$$prompt\" ;; ")
+    script.push("    exit) exit 0 ;; ")
+    script.push("    *) printf '%% Invalid input\\r\\n%s' \"$$prompt\" ;; ")
+    script.push("  esac; ")
+    script.push("done")
+
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("SSH_PASSWORD", "xr-pass")
+
+            let rc_run: u8 = run_cli([
+                "run",
+                "--platform", "asr9k",
+                "--exec-cmd", "/bin/sh",
+                "--exec-arg", "-c",
+                "--exec-arg", script.clone(),
+                "--parse-table",
+                "--json",
+                "show bgp summary",
+            ])
+            assert rc_run == EXIT_OK
+            let out_json: str = std.sys.Stdio.Capture.stdout_text()?
+            let rep: SessionReport = std.json.decode<SessionReport>(out_json)?
+            assert rep.ok && rep.results.len() == 1
+            assert rep.results[0].output.contains("198.51.100.2")
+            assert rep.results[0].output.contains("203.0.113.2")
+            assert rep.results[0].table is .Some(t) && t.rows.len() == 2
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_cfg: u8 = run_cli([
+                "config",
+                "--platform", "asr9k",
+                "--exec-cmd", "/bin/sh",
+                "--exec-arg", "-c",
+                "--exec-arg", script.clone(),
+                "interface Loopback99",
+            ])
+            assert rc_cfg == EXIT_OK
+        }
+    }
+}

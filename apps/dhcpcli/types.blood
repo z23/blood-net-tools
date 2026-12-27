@@ -1,0 +1,211 @@
+/// Core types, CLI options, JSON report structs, and errors for `dhcpcli`.
+namespace dhcpcli
+
+/// Exit codes matching the `blood-net-tools` convention.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_NEGATIVE: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+/// Subcommand selected by the operator.
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Discover,
+    Dora,
+    Request,
+    Release,
+    Inform,
+    LeaseQuery,
+    Solicit,
+    Sarr,
+    Options,
+    Help,
+}
+
+/// Output format for `dhcpcli`.
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+/// Execution mode (`Send` over UDP vs `DryRun` packet preview).
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode {
+    Send,
+    DryRun,
+}
+
+/// Error raised by `dhcpcli` parsing, resolution, or DHCP exchange.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Parse(str),
+    Resolve { host: str, detail: str },
+    Dhcp(net.dhcp.Error),
+    Io(str),
+}
+
+/// Parsed CLI configuration for one `dhcpcli` invocation.
+@derive(std.Eq)
+pub struct CliConfig {
+    pub command: Command,
+    pub target: str = "",
+    pub port_override: Option<u16> = .None,
+    pub timeout_ms: u32 = 3000,
+    pub mac: Option<[u8; 6]> = .None,
+    pub xid: Option<u32> = .None,
+    pub broadcast: bool = false,
+    pub hops_override: Option<u8> = .None,
+    pub giaddr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED,
+    pub ciaddr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED,
+    pub requested_ip: Option<std.sys.Ipv4Addr> = .None,
+    pub server_id: Option<std.sys.Ipv4Addr> = .None,
+    pub query_ip: Option<std.sys.Ipv4Addr> = .None,
+    pub hostname: Option<str> = .None,
+    pub vendor_class: Option<str> = .None,
+    pub client_id: Option<Vec<u8>> = .None,
+    pub prl: Vec<u8> = [],
+    pub relay_suboptions: Vec<net.dhcp.RelaySubOption> = [],
+    pub extra_v4_options: Vec<net.dhcp.V4Option> = [],
+    // DHCPv6 options
+    pub duid: Option<net.dhcp.Duid> = .None,
+    pub use_ia_na: bool = true,
+    pub ia_na_id: u32 = 1u32,
+    pub use_ia_pd: bool = true,
+    pub ia_pd_id: u32 = 1u32,
+    pub pd_hint: u8 = 0u8,
+    pub rapid_commit: bool = false,
+    pub oro: Vec<u16> = [],
+    pub relay_link: Option<std.sys.Ipv6Addr> = .None,
+    pub relay_peer: Option<std.sys.Ipv6Addr> = .None,
+    pub relay_hops: u8 = 0u8,
+    pub v6_interface_id: Option<Vec<u8>> = .None,
+    pub v6_remote_id_pen: Option<u32> = .None,
+    pub v6_remote_id_data: Option<Vec<u8>> = .None,
+    pub v6_client_link_mac: Option<[u8; 6]> = .None,
+    pub extra_v6_options: Vec<net.dhcp.V6Option> = [],
+    // Output & control
+    pub run_mode: RunMode = .Send,
+    pub output_format: OutputFormat = .Text,
+    pub show_hex: bool = false,
+    pub show_request: bool = false,
+    pub options_filter: str = "",
+}
+
+/// Decoded option entry for display and JSON output.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FormattedOption {
+    pub code: u16,
+    pub name: str,
+    pub value: str,
+}
+
+/// Summary of one DHCPv4 or DHCPv6 packet.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PacketSummary {
+    pub family: str,
+    pub message_type: str,
+    pub transaction_id: str,
+    pub bytes: u64,
+    @std.Json(omit_empty)
+    pub yiaddr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub ciaddr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub siaddr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub giaddr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub mac: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub relay_hops: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub relay_link: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub relay_peer: Option<str> = .None,
+    pub options: Vec<FormattedOption> = [],
+    @std.Json(omit_empty)
+    pub hex: Option<str> = .None,
+}
+
+/// Structured DHCPv4 lease summary (populated on `dora`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseV4Summary {
+    pub ip: str,
+    @std.Json(omit_empty)
+    pub server_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub subnet_mask: Option<str> = .None,
+    pub routers: Vec<str> = [],
+    pub dns_servers: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub domain_name: Option<str> = .None,
+    pub domain_search: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub lease_time_secs: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub renewal_time_secs: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub rebinding_time_secs: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub mtu: Option<u16> = .None,
+    pub static_routes: Vec<str> = [],
+}
+
+/// Structured DHCPv6 lease summary (populated on `sarr`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseV6Summary {
+    @std.Json(omit_empty)
+    pub server_duid: Option<str> = .None,
+    pub addresses: Vec<str> = [],
+    pub prefixes: Vec<str> = [],
+    pub dns_servers: Vec<str> = [],
+    pub domain_search: Vec<str> = [],
+}
+
+/// Full report of a `dhcpcli` run.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ExchangeReport {
+    pub command: str,
+    pub target: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub rtt_us: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub note: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub lease_v4: Option<LeaseV4Summary> = .None,
+    @std.Json(omit_empty)
+    pub lease_v6: Option<LeaseV6Summary> = .None,
+    pub request: PacketSummary,
+    @std.Json(omit_empty)
+    pub response: Option<PacketSummary> = .None,
+}
+
+/// Returns `true` for DHCPv6 subcommands.
+pub fn Command.is_v6(command: Command) -> bool {
+    command is .Solicit | .Sarr
+}
+
+/// Default UDP server port (`67` for DHCPv4, `547` for DHCPv6).
+pub fn Command.default_port(command: Command) -> u16 {
+    if command.is_v6() { net.dhcp.PORT_V6_SERVER } else { net.dhcp.PORT_V4_SERVER }
+}
+
+/// Canonical subcommand label.
+pub fn Command.label(command: Command) -> str {
+    match command {
+        .Discover => "discover",
+        .Dora => "dora",
+        .Request => "request",
+        .Release => "release",
+        .Inform => "inform",
+        .LeaseQuery => "leasequery",
+        .Solicit => "solicit",
+        .Sarr => "sarr",
+        .Options => "options",
+        .Help => "help",
+    }
+}

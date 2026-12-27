@@ -1,0 +1,141 @@
+/// Human-readable text formatting, interface table rendering, JSON output, and help for `snmpcli`.
+namespace snmpcli
+
+priv fn format_rtt(rtt_us: u64) -> str {
+    let whole: u64 = rtt_us / 1000u64
+    let frac: u64 = (rtt_us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+priv fn push_pad(mut out: str, text: str, width: u64) {
+    out.push(text)
+    if text.len() < width {
+        for _ in 0..(width - text.len()) { out.push(" ") }
+    }
+}
+
+/// Renders a [[PollReport]] in human-readable text format.
+pub fn render_report_text(report: PollReport) -> str {
+    let out: str = ""
+    if report.dry_run {
+        let bytes: u64 = report.request_bytes ?? 0u64
+        out.push("DRY-RUN ${report.command} -> ${report.target} (SNMP${report.version}, ${bytes} BER bytes, not transmitted)\n")
+        for i in 0..report.varbinds.len() {
+            let vb: FormattedVarBind = report.varbinds[i]
+            let label: str = match vb.symbol { .Some(s) => "${s} (${vb.oid})", .None => vb.oid }
+            out.push("  OID: ${label}\n")
+        }
+        if report.request_hex is .Some(h) { out.push("  BER-Hex: ${h}\n") }
+        return out
+    }
+
+    let rtt_str: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
+    let tag: str = if report.ok { "OK" } else { "NO-DATA/EXCEPTION" }
+    out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  snmp=${report.version}  rtt=${rtt_str}\n")
+
+    if report.interfaces.len() > 0 {
+        out.push("  ")
+        push_pad(mut out, "IDX", 6)
+        push_pad(mut out, "INTERFACE", 22)
+        push_pad(mut out, "ADMIN", 8)
+        push_pad(mut out, "OPER", 8)
+        push_pad(mut out, "MBPS", 8)
+        push_pad(mut out, "IN-OCTETS", 16)
+        push_pad(mut out, "OUT-OCTETS", 16)
+        push_pad(mut out, "ERR(I/O)", 12)
+        out.push("ALIAS\n")
+        for i in 0..report.interfaces.len() {
+            let r: InterfaceRow = report.interfaces[i]
+            out.push("  ")
+            push_pad(mut out, "${r.index}", 6)
+            push_pad(mut out, r.name, 22)
+            push_pad(mut out, r.admin, 8)
+            push_pad(mut out, r.oper, 8)
+            push_pad(mut out, "${r.speed_mbps}", 8)
+            push_pad(mut out, "${r.in_octets}", 16)
+            push_pad(mut out, "${r.out_octets}", 16)
+            push_pad(mut out, "${r.in_errors}/${r.out_errors}", 12)
+            out.push("${r.alias}\n")
+        }
+    } else if report.varbinds.len() == 0 {
+        out.push("  (no varbinds returned)\n")
+    } else {
+        for i in 0..report.varbinds.len() {
+            let vb: FormattedVarBind = report.varbinds[i]
+            let lhs: str = match vb.symbol { .Some(s) => s, .None => vb.oid }
+            out.push("  ${lhs} = ${vb.value_type}: ${vb.value}\n")
+        }
+    }
+
+    if report.request_hex is .Some(h) {
+        out.push("  Request-BER-Hex: ${h}\n")
+    }
+    out
+}
+
+/// Renders a [[PollReport]] as pretty-printed JSON.
+pub fn render_report_json(report: PollReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+    "${text}\n"
+}
+
+/// Formats an [[Error]] for stderr.
+pub fn format_error(err: Error) -> str {
+    match err {
+        .Usage(msg) => "usage error: ${msg}",
+        .BadOid(msg) => "OID error: ${msg}",
+        .Resolve { host, detail } => "DNS resolution failed for '${host}': ${detail}",
+        .Snmp(se) => match se {
+            .Timeout => "SNMP error: request timed out (check community string / ACL / reachability)",
+            .SnmpStatus { status, index } => "SNMP agent returned error-status=${status} at varbind index=${index}",
+            other => "SNMP error: ${other}",
+        },
+        .Io(msg) => "I/O error: ${msg}",
+    }
+}
+
+/// Maps an [[Error]] to its process exit code.
+pub fn error_exit_code(err: Error) -> u8 {
+    match err {
+        .Usage(_) | .BadOid(_) | .Io(_) => EXIT_USAGE,
+        .Snmp(.SnmpStatus { .. }) => EXIT_NEGATIVE,
+        .Resolve { .. } | .Snmp(_) => EXIT_NETWORK,
+    }
+}
+
+/// Renders CLI usage and ISP polling examples.
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("snmpcli — SNMPv1/SNMPv2c poller, MIB walker, interface table & ASN.1 BER inspector\n\n")
+    out.push("USAGE:\n")
+    out.push("  snmpcli <command> <agent[:port]> [oid...] [options...]\n")
+    out.push("  snmpcli mibs [filter]\n")
+    out.push("  snmpcli help\n\n")
+    out.push("COMMANDS (default UDP port 161):\n")
+    out.push("  get              SNMP GET one or more symbolic or numeric OIDs\n")
+    out.push("  next             SNMP GETNEXT\n")
+    out.push("  bulk             SNMPv2c GETBULK (--non-repeaters, --max-repetitions)\n")
+    out.push("  walk             Walk an entire MIB subtree (GETBULK on v2c, GETNEXT on v1)\n")
+    out.push("  sysinfo          Fetch sysName, sysDescr, sysObjectID, sysUpTime, location & contact\n")
+    out.push("  ifaces           Walk IF-MIB and render a clean interface status/counter table\n")
+    out.push("  mibs [filter]    List built-in ISP symbolic MIB names and OIDs\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -c, --community <str>    SNMP community string (or SNMP_COMMUNITY env var; default: public)\n")
+    out.push("  --community-env <VAR>    Read community string from environment variable <VAR>\n")
+    out.push("  -v, --version <1|2c>     SNMP version (default: 2c)\n")
+    out.push("  --port <u16>             Override destination UDP port (default: 161)\n")
+    out.push("  --timeout-ms <u32>       Per-attempt timeout in ms (default: 2000)\n")
+    out.push("  --attempts <u8>          Total UDP attempts (default: 2)\n")
+    out.push("  --non-repeaters <u16>    GETBULK non-repeaters (default: 0)\n")
+    out.push("  --max-repetitions <u16>  GETBULK max-repetitions (default: 25)\n")
+    out.push("  --max-entries <u64>      Maximum varbinds for walk/ifaces (default: 2000)\n")
+    out.push("  -n, --numeric            Display raw numeric OIDs instead of MIB::symbol names\n")
+    out.push("  --raw-ticks              Display raw TimeTicks instead of Xd HH:MM:SS.cc\n")
+    out.push("  --dry-run                Encode ASN.1 BER request without transmitting\n")
+    out.push("  --hex                    Include ASN.1 BER wire hex dump of request\n")
+    out.push("  --json                   Emit structured JSON output\n")
+    out
+}

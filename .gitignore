@@ -6,3 +6,7 @@ target/
 *.dylib
 *.exe
 /radcli
+/dhcpcli
+/taccli
+/snmpcli
+/sshcli

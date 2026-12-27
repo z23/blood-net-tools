@@ -1,0 +1,274 @@
+/// Unit, dry-run, mock, and live UDP loopback integration tests for `dhcpcli`.
+namespace dhcpcli
+
+test "MAC parser accepts colon, hyphen, and Cisco dot notation plus DUID parsing" {
+    let m1: [u8; 6] = parse_mac("aa:bb:cc:dd:ee:ff")?
+    let m2: [u8; 6] = parse_mac("AA-BB-CC-DD-EE-FF")?
+    let m3: [u8; 6] = parse_mac("aabb.ccdd.eeff")?
+    assert m1 == m2 && m2 == m3
+    assert format_mac(m1) == "aa:bb:cc:dd:ee:ff"
+
+    let d1: net.dhcp.Duid = parse_duid_spec("ll:aabb.ccdd.eeff")?
+    assert format_duid(d1) == "DUID-LL(aa:bb:cc:dd:ee:ff)"
+
+    let d2: net.dhcp.Duid = parse_duid_spec("en:7336:vsr01")?
+    assert format_duid(d2).contains("pen=7336")
+}
+
+test "dry-run JSON builds Option 82 DHCPv4 discover and Relay-Forw DHCPv6 solicit" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Dns.Memory,
+        std.sys.Random.Live,
+        std.sys.Clock.Fixed,
+        net.dhcp.Dhcp.Mock(net.dhcp.MockServer {}),
+    } {
+        std.sys.DnsTable.set("kea.isp.lab", ["192.0.2.50"])
+
+        let rc4: u8 = run_cli([
+            "dora",
+            "kea.isp.lab",
+            "--mac", "0011.2233.4455",
+            "--xid", "0xdeadbeef",
+            "--giaddr", "100.64.0.1",
+            "--circuit-id", "olt01 eth 1/1/01:100",
+            "--remote-id", "0x01020304",
+            "--vrf", "RESIDENTIAL",
+            "--opt", "60=str:MSFT 5.0",
+            "--dry-run",
+            "--json",
+            "--hex",
+        ])
+        assert rc4 == EXIT_OK
+        let out4: str = std.sys.Stdio.Capture.stdout_text()?
+        let rep4: ExchangeReport = std.json.decode<ExchangeReport>(out4)?
+        assert rep4.dry_run && rep4.ok
+        assert rep4.target == "192.0.2.50:67"
+        assert rep4.request.giaddr == .Some("100.64.0.1")
+        assert rep4.request.mac == .Some("00:11:22:33:44:55")
+        assert rep4.request.hex is .Some(_)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc6: u8 = run_cli([
+            "sarr",
+            "[2001:db8::50]:547",
+            "--mac", "aa:bb:cc:dd:ee:ff",
+            "--pd-hint", "56",
+            "--relay-link", "2001:db8:100::1",
+            "--relay-peer", "fe80::1234",
+            "--interface-id", "bng01:vlan100",
+            "--v6-remote-id", "7336:cust-42",
+            "--client-link-mac", "aa:bb:cc:dd:ee:ff",
+            "--dry-run",
+            "--json",
+        ])
+        assert rc6 == EXIT_OK
+        let out6: str = std.sys.Stdio.Capture.stdout_text()?
+        let rep6: ExchangeReport = std.json.decode<ExchangeReport>(out6)?
+        assert rep6.request.message_type == "RELAY-FORW -> SOLICIT"
+        assert rep6.request.relay_link == .Some("2001:db8:100::1")
+    }
+}
+
+priv fn serve_fake_dhcpv4(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
+    let lease_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 20, 99])
+
+    // Serve 3 packets: Discover -> Offer, Request -> Ack, LeaseQuery -> LeaseActive
+    for _ in 0..3u64 {
+        buffer.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buffer, 4096) catch {
+            e => fail .Io("v4 recv: ${e}")
+        }
+        let req: net.dhcp.V4Packet = net.dhcp.decode_v4(buffer.view_of()) catch { e => fail .Dhcp(e) }
+        let relay: Vec<net.dhcp.RelaySubOption> = req.relay_agent_info()
+        let reply: net.dhcp.V4Packet = match req.message_type() {
+            .Some(.Discover) => {
+                assert relay.len() >= 2
+                let opts: Vec<net.dhcp.V4Option> = [
+                    .MessageType(.Offer),
+                    .ServerId(srv_ip),
+                    .SubnetMask(std.sys.Ipv4Addr.from_octets([255, 255, 255, 0])),
+                    .Routers([std.sys.Ipv4Addr.from_octets([100, 64, 20, 1])]),
+                    .DnsServers([std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])]),
+                    .LeaseTime(3600u32),
+                    .RelayAgentInfo(relay),
+                ]
+                net.dhcp.V4Packet {
+                    op: .BootReply, xid: req.xid, yiaddr: lease_ip, giaddr: req.giaddr,
+                    chaddr: req.chaddr, options: opts,
+                }
+            },
+            .Some(.Request) => {
+                let opts: Vec<net.dhcp.V4Option> = [
+                    .MessageType(.Ack),
+                    .ServerId(srv_ip),
+                    .SubnetMask(std.sys.Ipv4Addr.from_octets([255, 255, 255, 0])),
+                    .Routers([std.sys.Ipv4Addr.from_octets([100, 64, 20, 1])]),
+                    .DnsServers([std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])]),
+                    .DomainSearch(["isp.example"]),
+                    .ClasslessStaticRoutes([net.dhcp.StaticRoute {
+                        dst: std.sys.Ipv4Addr.from_octets([10, 0, 0, 0]),
+                        prefix_len: 8u8,
+                        router: std.sys.Ipv4Addr.from_octets([100, 64, 20, 1]),
+                    }]),
+                    .LeaseTime(3600u32),
+                    .RelayAgentInfo(relay),
+                ]
+                net.dhcp.V4Packet {
+                    op: .BootReply, xid: req.xid, yiaddr: lease_ip, giaddr: req.giaddr,
+                    chaddr: req.chaddr, options: opts,
+                }
+            },
+            .Some(.LeaseQuery) => {
+                let opts: Vec<net.dhcp.V4Option> = [
+                    .MessageType(.LeaseActive),
+                    .ServerId(srv_ip),
+                    .LeaseTime(1800u32),
+                    .ClientLastTransactionTime(42u32),
+                    .RelayAgentInfo([.CircuitId(std.bytes.of_str("olt01:1/1/01:100"))]),
+                ]
+                net.dhcp.V4Packet {
+                    op: .BootReply, xid: req.xid, ciaddr: req.ciaddr, giaddr: req.giaddr,
+                    chaddr: net.dhcp.mac_to_chaddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                    options: opts,
+                }
+            },
+            _ => fail .Io("unexpected DHCPv4 packet"),
+        }
+        let wire: Vec<u8> = net.dhcp.encode_v4(reply) catch { e => fail .Dhcp(e) }
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("v4 send: ${e}") }
+    }
+    0u8
+}
+
+test "live UDP loopback DHCPv4 DORA with Option 82 and RFC 4388 Leasequery" {
+    provide { std.sys.Host, net.dhcp.Dhcp.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_dhcpv4(fd)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let rc_dora: u8 = run_cli([
+                        "dora", target.clone(),
+                        "--mac", "aa:bb:cc:dd:ee:ff",
+                        "--giaddr", "100.64.20.1",
+                        "--circuit-id", "olt01:1/1/01:100",
+                        "--vrf", "INTERNET",
+                    ])
+                    assert rc_dora == EXIT_OK
+                    let dora_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert dora_out.contains("100.64.20.99")
+                    assert dora_out.contains("10.0.0.0/8 via 100.64.20.1")
+                    assert dora_out.contains("olt01:1/1/01:100")
+
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_lq: u8 = run_cli(["lq", target.clone(), "--ip", "100.64.20.99", "--giaddr", "100.64.20.1"])
+                    assert rc_lq == EXIT_OK
+                    let lq_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert lq_out.contains("DHCPLEASEACTIVE")
+                    assert lq_out.contains("42s ago")
+                    assert lq_out.contains("olt01:1/1/01:100")
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}
+
+priv fn serve_fake_dhcpv6(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let srv_duid: net.dhcp.Duid = net.dhcp.Duid.ethernet([0x00, 0xde, 0xad, 0xbe, 0xef, 0x01])
+    let assigned_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:100::42") catch {
+        std.Malformed { .. } => std.sys.Ipv6Addr.LOCALHOST
+    }
+    let delegated: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:4200::") catch {
+        std.Malformed { .. } => std.sys.Ipv6Addr.LOCALHOST
+    }
+    let dns_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2606:4700:4700::1111") catch {
+        std.Malformed { .. } => std.sys.Ipv6Addr.LOCALHOST
+    }
+
+    // Serve 2 Relay-Forw packets: Solicit -> Advertise, Request -> Reply
+    for _ in 0..2u64 {
+        buffer.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buffer, 4096) catch {
+            e => fail .Io("v6 recv: ${e}")
+        }
+        let req: net.dhcp.V6Message = net.dhcp.decode_v6(buffer.view_of()) catch { e => fail .Dhcp(e) }
+        let inner: net.dhcp.V6Message = net.dhcp.unwrap_v6_inner(req) catch { e => fail .Dhcp(e) }
+        let .ClientServer { msg_type, transaction_id, options } = inner else { fail .Io("expected client-server inner") }
+        let cid: Option<net.dhcp.Duid> = .None
+        for i in 0..options.len() {
+            if options[i] is .ClientId(d) { cid = .Some(d.clone()) }
+        }
+        let .Some(client_duid) = cid else { fail .Io("missing client DUID") }
+        let reply_type: net.dhcp.V6MessageType = if msg_type is .Solicit { .Advertise } else { .Reply }
+        let inner_reply: net.dhcp.V6Message = .ClientServer {
+            msg_type: reply_type,
+            transaction_id,
+            options: [
+                .ClientId(client_duid),
+                .ServerId(srv_duid.clone()),
+                .IaNa {
+                    iaid: 1u32, t1: 1800u32, t2: 2880u32,
+                    options: [.IaAddr(net.dhcp.IaAddr { addr: assigned_ip, preferred_lifetime: 3600u32, valid_lifetime: 7200u32 })],
+                },
+                .IaPd {
+                    iaid: 1u32, t1: 1800u32, t2: 2880u32,
+                    options: [.IaPrefix(net.dhcp.IaPrefix { preferred_lifetime: 3600u32, valid_lifetime: 7200u32, prefix_len: 56u8, prefix: delegated })],
+                },
+                .DnsServers([dns_ip]),
+            ],
+        }
+        let out_msg: net.dhcp.V6Message = match req {
+            .Relay { hop_count, link_addr, peer_addr, .. } => {
+                net.dhcp.wrap_v6_relay_repl(hop_count, link_addr, peer_addr, inner_reply, []) catch {
+                    e => fail .Dhcp(e)
+                }
+            },
+            .ClientServer { .. } => inner_reply,
+        }
+        let wire: Vec<u8> = net.dhcp.encode_v6(out_msg) catch { e => fail .Dhcp(e) }
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("v6 send: ${e}") }
+    }
+    0u8
+}
+
+test "live UDP loopback DHCPv6 Relay-Forw SARR delivers IA_NA and IA_PD /56" {
+    provide { std.sys.Host, net.dhcp.Dhcp.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_dhcpv6(fd)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let rc: u8 = run_cli([
+                        "sarr", target.clone(),
+                        "--mac", "02:11:22:33:44:55",
+                        "--pd-hint", "56",
+                        "--relay-link", "2001:db8:100::1",
+                        "--relay-peer", "fe80::1",
+                        "--interface-id", "bng-syd01:vlan200",
+                    ])
+                    assert rc == EXIT_OK
+                    let out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert out.contains("2001:db8:100::42")
+                    assert out.contains("2001:db8:4200::/56")
+                    assert out.contains("2606:4700:4700::1111")
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}

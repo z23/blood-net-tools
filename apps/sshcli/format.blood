@@ -1,0 +1,160 @@
+/// Human-readable output, JSON rendering, platform profile catalog, and help for `sshcli`.
+namespace sshcli
+
+priv fn format_rtt(rtt_us: u64) -> str {
+    let whole: u64 = rtt_us / 1000u64
+    let frac: u64 = (rtt_us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+/// Renders a [[SessionReport]] in human-readable text format.
+pub fn render_report_text(report: SessionReport) -> str {
+    let out: str = ""
+    if report.dry_run {
+        out.push("DRY-RUN ${report.command} -> ${report.target} (platform=${report.platform}, not connected)\n")
+        out.push("  SSH Command: ${std.text.join(report.ssh_command, " ")}\n")
+        if report.queued_commands.len() > 0 {
+            out.push("  Queued Commands:\n")
+            for i in 0..report.queued_commands.len() {
+                out.push("    ${i + 1}. ${report.queued_commands[i]}\n")
+            }
+        }
+        return out
+    }
+
+    let rtt_str: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
+    let tag: str = if report.ok { "OK" } else { "DEVICE-ERROR" }
+    let pr: str = report.prompt ?? ""
+    out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  platform=${report.platform}  prompt=${pr}  rtt=${rtt_str}\n")
+
+    for i in 0..report.results.len() {
+        let r: CommandReport = report.results[i]
+        out.push("--- ${r.command} ---\n")
+        if r.failed_marker is .Some(m) {
+            out.push("  [ERROR MARKER: ${m}]\n")
+        }
+        if r.output.len() > 0 {
+            out.push("${r.output}\n")
+        }
+        if r.raw is .Some(raw_text) {
+            out.push("  [RAW]: ${raw_text}\n")
+        }
+    }
+    out
+}
+
+/// Renders a [[SessionReport]] as pretty-printed JSON.
+pub fn render_report_json(report: SessionReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+    "${text}\n"
+}
+
+/// Renders the supported NOS platform profile catalog for `sshcli profiles [filter]`.
+pub fn render_profiles(filter: str) -> str {
+    let needle: str = ascii_lower(filter.trim())
+    let profiles: Vec<net.cli.PlatformProfile> = [
+        net.cli.Platform.CiscoIos.profile(),
+        net.cli.Platform.CiscoNxos.profile(),
+        net.cli.Platform.CiscoIosXr.profile(),
+        net.cli.Platform.AristaEos.profile(),
+        net.cli.Platform.JuniperJunos.profile(),
+        net.cli.Platform.MikrotikRouterOs.profile(),
+        net.cli.Platform.NokiaSros.profile(),
+        net.cli.Platform.Vyos.profile(),
+        net.cli.Platform.GenericLinux.profile(),
+        sixwind_vsr_profile(),
+    ]
+    let out: str = ""
+    let count: u64 = 0
+    for i in 0..profiles.len() {
+        let p: net.cli.PlatformProfile = profiles[i]
+        let on_open: str = if p.on_open_commands.len() > 0 { std.text.join(p.on_open_commands, "; ") } else { "(none)" }
+        let cfg_in: str = if p.config_enter.len() > 0 { std.text.join(p.config_enter, "; ") } else { "(none)" }
+        let block: str = "  ${p.name}\n    prompt:  ${p.prompt_pattern}\n    on_open: ${on_open}\n    config:  ${cfg_in}\n"
+        if needle.len() == 0 || ascii_lower(block).contains(needle) {
+            if count == 0 { out.push("=== Supported NOS Platform Profiles (--platform <name>) ===\n") }
+            out.push(block)
+            count += 1
+        }
+    }
+    if count == 0 {
+        out.push("No platform profiles match '${filter}'.\n")
+    }
+    out
+}
+
+/// Formats an [[Error]] for stderr.
+pub fn format_error(err: Error) -> str {
+    match err {
+        .Usage(msg) => "usage error: ${msg}",
+        .Cli(ce) => match ce {
+            .Timeout { partial } => "SSH/CLI error: timed out waiting for prompt (partial=${partial.len()} bytes)",
+            .Closed { partial } => "SSH/CLI error: remote session closed unexpectedly (partial=${partial.len()} bytes)",
+            .AuthFailed { detail } => "SSH/CLI error: authentication failed (${detail})",
+            .EnableFailed { detail } => "SSH/CLI error: enable escalation failed (${detail})",
+            .CommandFailed { command, marker, .. } => "device rejected '${command}' (matched '${marker}')",
+            .BadPattern { detail } => "regex pattern error: ${detail}",
+            .Io { kind } => "PTY/IO error: ${kind}",
+        },
+        .Io(msg) => "I/O error: ${msg}",
+    }
+}
+
+/// Maps an [[Error]] to its process exit code.
+pub fn error_exit_code(err: Error) -> u8 {
+    match err {
+        .Usage(_) | .Io(_) | .Cli(.BadPattern { .. }) => EXIT_USAGE,
+        .Cli(.CommandFailed { .. }) => EXIT_DEVICE_ERR,
+        .Cli(_) => EXIT_CONNECT_ERR,
+    }
+}
+
+/// Renders CLI usage and ISP router/BNG examples.
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("sshcli — Multi-vendor ISP/NOS SSH CLI runner (PTY, pager handling, config mode, JSON/table parsing)\n\n")
+    out.push("USAGE:\n")
+    out.push("  sshcli <command> <host[:port]> [options...] [commands...]\n")
+    out.push("  sshcli profiles [filter]\n")
+    out.push("  sshcli help\n\n")
+    out.push("COMMANDS:\n")
+    out.push("  run (exec)       Run one or more operational show/clear commands cleanly\n")
+    out.push("  config (cfg)     Enter NOS config mode, apply config lines, and exit cleanly\n")
+    out.push("  interact         Run multi-prompt interactive flows (--step '<send>::<expect_regex>')\n")
+    out.push("  profiles         List built-in NOS profiles (ios, iosxr/asr9k, 6wind/vsr, eos, junos, sros, mikrotik, vyos, linux)\n\n")
+    out.push("CONNECTION & AUTH OPTIONS:\n")
+    out.push("  --platform <name>        NOS profile (default: cisco_ios; aliases: asr9k, iosxr, 6wind, vsr, eos, junos, sros, mikrotik, vyos, linux)\n")
+    out.push("  -u, --user <name>        SSH username\n")
+    out.push("  -p, --password <str>     SSH password (or set SSH_PASSWORD env var)\n")
+    out.push("  --password-env <VAR>     Read SSH password from environment variable <VAR>\n")
+    out.push("  --no-password            Force key-only / BatchMode SSH\n")
+    out.push("  --enable-secret <str>    Cisco/Arista enable secret (or SSH_ENABLE_SECRET env var)\n")
+    out.push("  --enable-env <VAR>       Read enable secret from environment variable <VAR>\n")
+    out.push("  -i, --identity <path>    SSH private key file\n")
+    out.push("  -J, --proxy-jump <host>  SSH bastion / jump host\n")
+    out.push("  --port <u16>             SSH TCP port (default: 22)\n")
+    out.push("  --host-key <policy>      strict | accept-new (default) | ignore\n")
+    out.push("  --legacy-ssh             Enable legacy DH-SHA1 KEX & ssh-rsa for older ISP gear\n")
+    out.push("  --ssh-opt <Key=Val>      Repeatable OpenSSH -o option passthrough\n\n")
+    out.push("COMMAND, PTY & OUTPUT OPTIONS:\n")
+    out.push("  -c, --cmd <line>         Repeatable command/config line (or pass positionally)\n")
+    out.push("  -f, --file <path>        Read commands/config lines from file (# and ! lines ignored)\n")
+    out.push("  --stdin                  Read commands/config lines from stdin\n")
+    out.push("  --step <send::regex>     Repeatable interactive step (for 'interact')\n")
+    out.push("  --prompt-regex <regex>   Override NOS ready-prompt regex\n")
+    out.push("  --pager-regex <regex>    Override pager regex (e.g. '--More--')\n")
+    out.push("  --no-on-open             Skip profile on_open commands (e.g. terminal length 0)\n")
+    out.push("  --ignore-errors          Continue running subsequent commands after an error marker\n")
+    out.push("  --timeout-ms <u32>       Per-command expect timeout in ms (default: 15000)\n")
+    out.push("  --connect-timeout-ms <n> Login handshake timeout in ms (default: 15000)\n")
+    out.push("  --parse-table            Parse whitespace-aligned command output into structured JSON table\n")
+    out.push("  --parse-kv <delim>       Parse key/value output lines (e.g. --parse-kv ':')\n")
+    out.push("  --raw                    Include raw pre-trimmed terminal text\n")
+    out.push("  --exec-cmd <prog>        Run a local PTY transport instead of ssh (paired with --exec-arg)\n")
+    out.push("  --dry-run                Print resolved ssh command & queued steps without connecting\n")
+    out.push("  --json                   Emit structured JSON output\n")
+    out
+}

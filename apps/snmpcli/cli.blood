@@ -1,0 +1,427 @@
+/// CLI argument parsing, target resolution, and SNMP GET/GETNEXT/GETBULK/WALK/sysinfo/ifaces execution.
+namespace snmpcli
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u64 = parse_u64_flag(raw, flag)?
+    if n > 65535u64 { fail .Usage("${flag} exceeds u16: '${raw}'") }
+    n.to_u16()
+}
+
+priv fn parse_u8_flag(raw: str, flag: str) -> u8 fails { Error } {
+    let n: u64 = parse_u64_flag(raw, flag)?
+    if n > 255u64 { fail .Usage("${flag} exceeds u8: '${raw}'") }
+    n.to_u8()
+}
+
+/// Parses command-line arguments into a [[CliConfig]].
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = ascii_lower(args[0])
+    let command: Command = match first {
+        "get" => .Get,
+        "next" | "getnext" => .GetNext,
+        "bulk" | "getbulk" => .GetBulk,
+        "walk" | "bulkwalk" => .Walk,
+        "sysinfo" | "sys" => .SysInfo,
+        "ifaces" | "interfaces" | "if" => .Ifaces,
+        "mibs" | "oids" | "dict" => .Mibs,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected get, next, bulk, walk, sysinfo, ifaces, mibs, help)"),
+    }
+
+    let config: CliConfig = CliConfig { command }
+    if command is .Mibs {
+        if args.len() > 1 {
+            if args[1] == "-h" || args[1] == "--help" { return CliConfig { command: .Help } }
+            config.mibs_filter = args[1].clone()
+        }
+        return config
+    }
+
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-c" || tok == "--community" {
+            config.community_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--community-env" {
+            config.community_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-v" || tok == "--version" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.version = match v {
+                "1" | "v1" | "snmpv1" => .V1,
+                "2" | "2c" | "v2c" | "snmpv2c" => .V2c,
+                _ => fail .Usage("--version must be '1' or '2c', got '${v}'"),
+            }
+            i += 2
+        } else if tok == "--port" {
+            let p: u16 = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            if p == 0u16 { fail .Usage("--port must be 1..65535") }
+            config.port_override = .Some(p)
+            i += 2
+        } else if tok == "--timeout-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > std.u32.MAX_U64 { fail .Usage("--timeout-ms exceeds u32") }
+            config.timeout_ms = n.to_u32()
+            i += 2
+        } else if tok == "--attempts" {
+            let n: u8 = parse_u8_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u8 { fail .Usage("--attempts must be >= 1") }
+            config.attempts = n
+            i += 2
+        } else if tok == "--non-repeaters" {
+            config.non_repeaters = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--max-repetitions" {
+            let r: u16 = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            if r == 0u16 { fail .Usage("--max-repetitions must be >= 1") }
+            config.max_repetitions = r
+            i += 2
+        } else if tok == "--max-entries" {
+            let m: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if m == 0u64 { fail .Usage("--max-entries must be >= 1") }
+            config.max_entries = m
+            i += 2
+        } else if tok == "-n" || tok == "--numeric" {
+            config.numeric_oids = true
+            i += 1
+        } else if tok == "--raw-ticks" {
+            config.raw_ticks = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'snmpcli help' for usage)")
+        } else if config.target.len() == 0 {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            config.oids.push(tok.clone())
+            i += 1
+        }
+    }
+
+    if config.target.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires an SNMP agent host[:port]")
+    }
+    if (config.command is .Get | .GetNext | .GetBulk | .Walk) && config.oids.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires at least one OID or MIB symbol")
+    }
+    if config.command is .Walk && config.oids.len() > 1 {
+        fail .Usage("walk accepts a single root OID (got ${config.oids.len()})")
+    }
+    if config.command is .GetBulk && config.version is .V1 {
+        fail .Usage("GETBULK is only supported in SNMPv2c (omit -v 1)")
+    }
+    config
+}
+
+/// Splits `host`, `host:port`, `[ipv6]:port`, or bare `ipv6` into `(host, port)`.
+pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
+    let trimmed: str = target.trim()
+    if trimmed.len() == 0 { fail .Usage("empty target address") }
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '[' in '${target}'") }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
+            let p: u16 = parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "target port")?
+            if p == 0u16 { fail .Usage("port must be 1..65535") }
+            parsed_port = .Some(p)
+        }
+    } else {
+        let colons: u64 = 0
+        let first_colon: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first_colon = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first_colon].clone()
+            let p: u16 = parse_u16_flag(trimmed[first_colon + 1..trimmed.len()].clone(), "target port")?
+            if p == 0u16 { fail .Usage("port must be 1..65535") }
+            parsed_port = .Some(p)
+        } else {
+            host = trimmed
+        }
+    }
+    if host.len() == 0 { fail .Usage("missing host in '${target}'") }
+    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? default_port }
+    (host, port)
+}
+
+/// Resolves `target` into a `std.sys.SocketAddr`.
+pub fn resolve_target(target: str, port_override: Option<u16>) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    let (host, port) = split_host_port(target, net.snmp.PORT_DEFAULT, port_override)?
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
+        e => fail .Resolve { host: host.clone(), detail: "${e}" }
+    }
+    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses returned" } }
+    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
+        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "invalid address '${addrs[0]}'" }
+    }
+}
+
+priv fn resolve_community(source: CommunitySource) -> str needs { std.sys.Env } fails { Error } {
+    match source {
+        .Inline(c) => c.clone(),
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(v) => v,
+            .None => fail .Usage("community environment variable '${name}' is unset"),
+        },
+        .DefaultEnv => match std.sys.Env.var("SNMP_COMMUNITY") {
+            .Some(v) if v.len() > 0 => v,
+            _ => "public",
+        },
+    }
+}
+
+priv fn sysinfo_oids() -> Vec<net.snmp.Oid> fails { Error } {
+    [
+        resolve_oid("sysName.0")?,
+        resolve_oid("sysDescr.0")?,
+        resolve_oid("sysObjectID.0")?,
+        resolve_oid("sysUpTime.0")?,
+        resolve_oid("sysLocation.0")?,
+        resolve_oid("sysContact.0")?,
+    ]
+}
+
+priv fn encode_preview_pdu(config: CliConfig, community: str, oids: Vec<net.snmp.Oid>) -> Vec<u8> fails { Error } {
+    let kind: net.snmp.PduKind = match config.command {
+        .Get | .SysInfo => .GetRequest,
+        .GetNext => .GetNextRequest,
+        .GetBulk | .Ifaces => if config.version is .V2c { .GetBulkRequest } else { .GetNextRequest },
+        .Walk => if config.version is .V2c { .GetBulkRequest } else { .GetNextRequest },
+        _ => .GetRequest,
+    }
+    let vbs: Vec<net.snmp.VarBind> = Vec.with_capacity(oids.len())
+    for i in 0..oids.len() { vbs.push(net.snmp.VarBind { oid: oids[i].copy_owned(), value: .Null }) }
+    let err_status: i32 = if kind is .GetBulkRequest { config.non_repeaters.to_i32() } else { 0i32 }
+    let err_index: i32 = if kind is .GetBulkRequest { config.max_repetitions.to_i32() } else { 0i32 }
+    let msg: net.snmp.Message = net.snmp.Message {
+        version: config.version,
+        community: community.clone(),
+        pdu: net.snmp.Pdu { kind, request_id: 1i32, error_status: err_status, error_index: err_index, varbinds: vbs },
+    }
+    net.snmp.encode_message(msg) catch { e => fail .Snmp(e) }
+}
+
+priv fn walk_column_map(
+    client_opts: net.snmp.ClientOptions,
+    oid_str: str,
+    max_entries: u64,
+) -> Map<u32, net.snmp.Value> needs { net.snmp.Snmp } fails { Error } {
+    let root: net.snmp.Oid = resolve_oid(oid_str)?
+    let vbs: Vec<net.snmp.VarBind> = net.snmp.walk(client_opts, root, max_entries) catch {
+        e => fail .Snmp(e)
+    }
+    let out: Map<u32, net.snmp.Value> = Map.new<u32, net.snmp.Value>()
+    for i in 0..vbs.len() {
+        let o: net.snmp.Oid = vbs[i].oid
+        if o.arcs.len() > 0 {
+            let idx: u32 = o.arcs[o.arcs.len() - 1]
+            out.insert(idx, vbs[i].value.clone())
+        }
+    }
+    out
+}
+
+priv fn value_to_text(v: Option<net.snmp.Value>) -> str {
+    match v {
+        .Some(.OctetString(b)) => std.text.from_utf8_slice(b.view_of()) catch {
+            std.Malformed { .. } => "0x${hex_encode(b.view_of())}"
+        },
+        .Some(.Integer(n)) => "${n}",
+        _ => "",
+    }
+}
+
+priv fn value_to_u64(v: Option<net.snmp.Value>) -> u64 {
+    match v {
+        .Some(.Counter64(n)) => n,
+        .Some(.Counter32(n)) => n.to_u64(),
+        .Some(.Gauge32(n)) => n.to_u64(),
+        .Some(.Integer(n)) if n >= 0 => n.to_u64(),
+        _ => 0u64,
+    }
+}
+
+priv fn value_to_status(v: Option<net.snmp.Value>) -> str {
+    match v {
+        .Some(.Integer(n)) => if_status_name(n),
+        _ => "-",
+    }
+}
+
+priv fn poll_interfaces(
+    client_opts: net.snmp.ClientOptions,
+    max_entries: u64,
+) -> Vec<InterfaceRow> needs { net.snmp.Snmp } fails { Error } {
+    let names: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifName", max_entries)?
+    let descrs: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifDescr", max_entries)?
+    let admins: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifAdminStatus", max_entries)?
+    let opers: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifOperStatus", max_entries)?
+    let speeds: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHighSpeed", max_entries)?
+    let hc_in: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHCInOctets", max_entries)?
+    let hc_out: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHCOutOctets", max_entries)?
+    let in_err: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifInErrors", max_entries)?
+    let out_err: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifOutErrors", max_entries)?
+    let aliases: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifAlias", max_entries)?
+
+    let indices: Vec<u32> = []
+    let source_keys: [u32] = if names.len() > 0 { names.keys_view() } else { descrs.keys_view() }
+    for i in 0..source_keys.len() { indices.push(source_keys[i]) }
+    indices.sort()
+
+    let rows: Vec<InterfaceRow> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() {
+        let idx: u32 = indices[i]
+        let name: str = value_to_text(names.lookup(idx))
+        let final_name: str = if name.len() > 0 { name } else { value_to_text(descrs.lookup(idx)) }
+        rows.push(InterfaceRow {
+            index: idx,
+            name: final_name,
+            admin: value_to_status(admins.lookup(idx)),
+            oper: value_to_status(opers.lookup(idx)),
+            speed_mbps: value_to_u64(speeds.lookup(idx)).to_u32(),
+            in_octets: value_to_u64(hc_in.lookup(idx)),
+            out_octets: value_to_u64(hc_out.lookup(idx)),
+            in_errors: value_to_u64(in_err.lookup(idx)).to_u32(),
+            out_errors: value_to_u64(out_err.lookup(idx)).to_u32(),
+            alias: value_to_text(aliases.lookup(idx)),
+        })
+    }
+    rows
+}
+
+/// Executes a parsed [[CliConfig]] (dry-run BER preview or live SNMP exchange).
+pub fn execute(
+    config: CliConfig,
+) -> PollReport needs { std.sys.Env, std.sys.Dns, std.sys.Clock, net.snmp.Snmp } fails { Error } {
+    let agent: std.sys.SocketAddr = resolve_target(config.target, config.port_override)?
+    let community: str = resolve_community(config.community_source)?
+    let ver_label: str = match config.version { .V1 => "v1", .V2c => "v2c" }
+
+    let resolved_oids: Vec<net.snmp.Oid> = match config.command {
+        .SysInfo => sysinfo_oids()?,
+        .Ifaces => [resolve_oid("ifName")?],
+        _ => {
+            let out: Vec<net.snmp.Oid> = Vec.with_capacity(config.oids.len())
+            for i in 0..config.oids.len() { out.push(resolve_oid(config.oids[i])?) }
+            out
+        },
+    }
+
+    let req_wire: Vec<u8> = encode_preview_pdu(config, community, resolved_oids)?
+    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+    let val_opts: ValueFormatOptions = ValueFormatOptions {
+        numeric_oids: config.numeric_oids,
+        raw_ticks: config.raw_ticks,
+    }
+
+    if config.run_mode is .DryRun {
+        let preview_vbs: Vec<FormattedVarBind> = Vec.with_capacity(resolved_oids.len())
+        for i in 0..resolved_oids.len() {
+            preview_vbs.push(format_varbind(net.snmp.VarBind { oid: resolved_oids[i].copy_owned(), value: .Null }, val_opts))
+        }
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: ver_label,
+            dry_run: true,
+            ok: true,
+            request_bytes: .Some(req_wire.len()),
+            request_hex: req_hex,
+            varbinds: preview_vbs,
+        }
+    }
+
+    let client_opts: net.snmp.ClientOptions = net.snmp.ClientOptions {
+        agent,
+        community,
+        version: config.version,
+        timeout_ms: config.timeout_ms,
+        attempts: config.attempts,
+        max_repetitions: config.max_repetitions,
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+
+    if config.command is .Ifaces {
+        let rows: Vec<InterfaceRow> = poll_interfaces(client_opts, config.max_entries)?
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: ver_label,
+            dry_run: false,
+            ok: rows.len() > 0,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_wire.len()),
+            request_hex: req_hex,
+            interfaces: rows,
+        }
+    }
+
+    let raw_vbs: Vec<net.snmp.VarBind> = match config.command {
+        .Get | .SysInfo => net.snmp.Snmp.get(client_opts, resolved_oids) catch { e => fail .Snmp(e) },
+        .GetNext => net.snmp.Snmp.get_next(client_opts, resolved_oids) catch { e => fail .Snmp(e) },
+        .GetBulk => net.snmp.Snmp.get_bulk(client_opts, config.non_repeaters, config.max_repetitions, resolved_oids) catch {
+            e => fail .Snmp(e)
+        },
+        .Walk => net.snmp.walk(client_opts, resolved_oids[0].copy_owned(), config.max_entries) catch {
+            e => fail .Snmp(e)
+        },
+        _ => [],
+    }
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+
+    let formatted: Vec<FormattedVarBind> = Vec.with_capacity(raw_vbs.len())
+    let any_ok: bool = false
+    for i in 0..raw_vbs.len() {
+        let fvb: FormattedVarBind = format_varbind(raw_vbs[i], val_opts)
+        if !fvb.is_exception { any_ok = true }
+        formatted.push(fvb)
+    }
+
+    PollReport {
+        command: config.command.label(),
+        target: agent.text(),
+        version: ver_label,
+        dry_run: false,
+        ok: any_ok,
+        rtt_us: .Some(rtt_us),
+        request_bytes: .Some(req_wire.len()),
+        request_hex: req_hex,
+        varbinds: formatted,
+    }
+}

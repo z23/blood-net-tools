@@ -1,0 +1,59 @@
+/// Entrypoint for `snmpcli`: wires `std.sys.Host` and `net.snmp.Snmp.Live` around `run_cli`.
+namespace snmpcli
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => fail .Io("stdout write failed: ${kind}")
+    }
+}
+
+/// Testable CLI driver accepting explicit `args` and returning the process exit code.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Clock, net.snmp.Snmp } {
+    let config: CliConfig = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln(format_error(e))
+            return error_exit_code(e)
+        }
+    }
+
+    if config.command is .Help {
+        write_stdout(render_help()) catch {
+            e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE }
+        }
+        return EXIT_OK
+    }
+
+    if config.command is .Mibs {
+        write_stdout(render_mibs_catalog(config.mibs_filter)) catch {
+            e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE }
+        }
+        return EXIT_OK
+    }
+
+    let report: PollReport = execute(config) catch {
+        e => {
+            std.sys.Stdio.eprintln(format_error(e))
+            return error_exit_code(e)
+        }
+    }
+
+    let rendered: str = match config.output_format {
+        .Text => render_report_text(report),
+        .Json => render_report_json(report),
+    }
+
+    write_stdout(rendered) catch {
+        e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE }
+    }
+
+    if report.ok { EXIT_OK } else { EXIT_NEGATIVE }
+}
+
+/// Process entrypoint for the `snmpcli` binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.snmp.Snmp.Live } {
+        run_cli(std.os.args())
+    }
+}

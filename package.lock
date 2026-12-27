@@ -1,6 +1,28 @@
 Lock {
   deps: [
     LockedDep {
+      name: "net.cli"
+      url: "https://github.com/z23/blood-net.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.5.0"
+      commit: "904f8b7733b255540413b31f84d51e5e985a7eff"
+      hash: "blake3:94f2ea0f6c5f995deca33447bd608098db83d292a1f4d322b3f40b27eff0fc89"
+      path: "pkg/cli"
+      deps: ["pty", "regex"]
+      caps: [.Clock]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "net.dhcp"
+      url: "https://github.com/z23/blood-net.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.5.0"
+      commit: "904f8b7733b255540413b31f84d51e5e985a7eff"
+      hash: "blake3:d1231c1150ca9e2bf2d03abe8c9bacfef69bb0f8084d1915768a36ab21a98ee6"
+      path: "pkg/dhcp"
+      caps: [.Net, .Random]
+    }
+    LockedDep {
       name: "net.radius"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
@@ -9,6 +31,45 @@ Lock {
       hash: "blake3:66ed3fe52bd0216aae195235f89c22cbec872ab116a63c40c3964790f47216de"
       path: "pkg/radius"
       caps: [.Net, .Random]
+    }
+    LockedDep {
+      name: "net.snmp"
+      url: "https://github.com/z23/blood-net.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.5.0"
+      commit: "904f8b7733b255540413b31f84d51e5e985a7eff"
+      hash: "blake3:6b39b1ee741088a4e289930bfcc6131fa79783ac3da1b9e7058c7d8078df7ab3"
+      path: "pkg/snmp"
+      caps: [.Net, .Random]
+    }
+    LockedDep {
+      name: "net.tacacs"
+      url: "https://github.com/z23/blood-net.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.5.0"
+      commit: "904f8b7733b255540413b31f84d51e5e985a7eff"
+      hash: "blake3:d2f4d9a0d09adfda5f2a98c7aa5f63e3520563e329fe5193045e21c7ff07661b"
+      path: "pkg/tacacs"
+      caps: [.Net, .Random]
+    }
+    LockedDep {
+      name: "pty"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:27e90d5392c16b1be589dd2ece2f2ae52931b243b557d86c0d66fafeb83fca25"
+      path: "pkg/pty"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d"
+      path: "pkg/regex"
     }
   ]
 }

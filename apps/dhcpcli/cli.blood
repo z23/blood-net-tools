@@ -1,0 +1,626 @@
+/// CLI argument parsing, target resolution, packet assembly, and DHCPv4/v6 execution for `dhcpcli`.
+namespace dhcpcli
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u32 = parse_u32_any(raw)?
+    if n == 0u32 || n > 65535u32 { fail .Usage("${flag} must be 1..65535, got '${raw}'") }
+    n.to_u16()
+}
+
+priv fn parse_u8_flag(raw: str, flag: str) -> u8 fails { Error } {
+    let n: u32 = parse_u32_any(raw)?
+    if n > 255u32 { fail .Usage("${flag} must be 0..255, got '${raw}'") }
+    n.to_u8()
+}
+
+priv fn parse_ipv4_flag(raw: str, flag: str) -> std.sys.Ipv4Addr fails { Error } {
+    std.sys.Ipv4Addr.parse(raw.trim()) catch {
+        std.Malformed { .. } => fail .Usage("invalid IPv4 address for ${flag}: '${raw}'")
+    }
+}
+
+priv fn parse_ipv6_flag(raw: str, flag: str) -> std.sys.Ipv6Addr fails { Error } {
+    std.sys.Ipv6Addr.parse(raw.trim()) catch {
+        std.Malformed { .. } => fail .Usage("invalid IPv6 address for ${flag}: '${raw}'")
+    }
+}
+
+/// Parses command-line arguments into a [[CliConfig]].
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = ascii_lower(args[0])
+    let command: Command = match first {
+        "discover" | "v4-discover" => .Discover,
+        "dora" | "v4-dora" => .Dora,
+        "request" | "v4-request" => .Request,
+        "release" | "v4-release" => .Release,
+        "inform" | "v4-inform" => .Inform,
+        "leasequery" | "lq" | "v4-lq" => .LeaseQuery,
+        "solicit" | "v6-solicit" => .Solicit,
+        "sarr" | "v6-sarr" => .Sarr,
+        "options" | "opts" | "dict" => .Options,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected discover, dora, request, release, inform, leasequery, solicit, sarr, options, help)"),
+    }
+
+    let config: CliConfig = CliConfig { command }
+    if command is .Options {
+        if args.len() > 1 {
+            if args[1] == "-h" || args[1] == "--help" { return CliConfig { command: .Help } }
+            config.options_filter = args[1].clone()
+        }
+        return config
+    }
+
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "--port" {
+            config.port_override = .Some(parse_u16_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_any(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "-m" || tok == "--mac" {
+            config.mac = .Some(parse_mac(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--xid" {
+            config.xid = .Some(parse_u32_any(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--broadcast" {
+            config.broadcast = true
+            i += 1
+        } else if tok == "--hops" {
+            config.hops_override = .Some(parse_u8_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--giaddr" {
+            config.giaddr = parse_ipv4_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--ciaddr" || tok == "--client-ip" {
+            config.ciaddr = parse_ipv4_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--requested-ip" {
+            config.requested_ip = .Some(parse_ipv4_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--server-id" {
+            config.server_id = .Some(parse_ipv4_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--ip" {
+            config.query_ip = .Some(parse_ipv4_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--hostname" {
+            config.hostname = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--vendor-class" {
+            config.vendor_class = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--client-id" {
+            config.client_id = .Some(parse_bytes_or_text(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--prl" {
+            config.prl = parse_u8_csv(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--circuit-id" {
+            config.relay_suboptions.push(.CircuitId(parse_bytes_or_text(take_val(args, i, tok)?)?))
+            i += 2
+        } else if tok == "--remote-id" {
+            config.relay_suboptions.push(.RemoteId(parse_bytes_or_text(take_val(args, i, tok)?)?))
+            i += 2
+        } else if tok == "--link-select" {
+            config.relay_suboptions.push(.LinkSelection(parse_ipv4_flag(take_val(args, i, tok)?, tok)?))
+            i += 2
+        } else if tok == "--subscriber-id" {
+            config.relay_suboptions.push(.SubscriberId(take_val(args, i, tok)?))
+            i += 2
+        } else if tok == "--server-id-override" {
+            config.relay_suboptions.push(.ServerIdOverride(parse_ipv4_flag(take_val(args, i, tok)?, tok)?))
+            i += 2
+        } else if tok == "--vrf" {
+            config.relay_suboptions.push(.VrfName(take_val(args, i, tok)?))
+            i += 2
+        } else if tok == "--opt82-raw" {
+            config.relay_suboptions.push(parse_raw_opt82(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--opt" {
+            config.extra_v4_options.push(parse_raw_v4_opt(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--duid" {
+            config.duid = .Some(parse_duid_spec(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--ia-na" {
+            config.use_ia_na = true
+            config.ia_na_id = parse_u32_any(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--no-ia-na" {
+            config.use_ia_na = false
+            i += 1
+        } else if tok == "--ia-pd" {
+            config.use_ia_pd = true
+            config.ia_pd_id = parse_u32_any(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--no-ia-pd" {
+            config.use_ia_pd = false
+            i += 1
+        } else if tok == "--pd-hint" {
+            let hint: u8 = parse_u8_flag(take_val(args, i, tok)?, tok)?
+            if hint > 128u8 { fail .Usage("--pd-hint must be 0..128") }
+            config.pd_hint = hint
+            i += 2
+        } else if tok == "--rapid-commit" {
+            config.rapid_commit = true
+            i += 1
+        } else if tok == "--oro" {
+            config.oro = parse_u16_csv(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--relay-link" {
+            config.relay_link = .Some(parse_ipv6_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--relay-peer" {
+            config.relay_peer = .Some(parse_ipv6_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--relay-hops" {
+            config.relay_hops = parse_u8_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--interface-id" {
+            config.v6_interface_id = .Some(parse_bytes_or_text(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--v6-remote-id" {
+            let spec: str = take_val(args, i, tok)?
+            let colon: u64 = spec.find(":") catch {
+                NotFound {} => fail .Usage("--v6-remote-id must be '<enterprise-id>:<text-or-0xhex>'")
+            }
+            config.v6_remote_id_pen = .Some(parse_u32_any(spec[0..colon].clone())?)
+            config.v6_remote_id_data = .Some(parse_bytes_or_text(spec[colon + 1..spec.len()].clone())?)
+            i += 2
+        } else if tok == "--client-link-mac" {
+            config.v6_client_link_mac = .Some(parse_mac(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--v6-opt" {
+            config.extra_v6_options.push(parse_raw_v6_opt(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--show-request" {
+            config.show_request = true
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'dhcpcli help' for usage)")
+        } else if config.target.len() == 0 {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}' (target already '${config.target}')")
+        }
+    }
+
+    if config.target.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires a DHCP server host[:port]")
+    }
+    config
+}
+
+/// Splits `host`, `host:port`, `[ipv6]:port`, or bare `ipv6` into `(host, port)`.
+pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
+    let trimmed: str = target.trim()
+    if trimmed.len() == 0 { fail .Usage("empty target address") }
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch {
+            NotFound {} => fail .Usage("unclosed '[' in target '${target}'")
+        }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
+            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "target port")?)
+        }
+    } else {
+        let colons: u64 = 0
+        let first_colon: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first_colon = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first_colon].clone()
+            parsed_port = .Some(parse_u16_flag(trimmed[first_colon + 1..trimmed.len()].clone(), "target port")?)
+        } else {
+            host = trimmed
+        }
+    }
+    if host.len() == 0 { fail .Usage("missing host in '${target}'") }
+    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? default_port }
+    (host, port)
+}
+
+/// Resolves `target` into a `std.sys.SocketAddr`, bypassing DNS for IP literals.
+pub fn resolve_target(
+    target: str,
+    default_port: u16,
+    port_override: Option<u16>,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    let (host, port) = split_host_port(target, default_port, port_override)?
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
+        e => fail .Resolve { host: host.clone(), detail: "${e}" }
+    }
+    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses returned" } }
+    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
+        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "invalid address '${addrs[0]}'" }
+    }
+}
+
+priv fn random_u32() -> u32 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4) catch {
+        std.os.Errno { code } => fail .Io("random bytes failed: errno ${code}")
+    }
+    if raw.len() != 4 { return 0x1234_5678u32 }
+    std.bytes.load_u32_be(raw.view_of(), 0)
+}
+
+priv fn random_mac() -> [u8; 6] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(6) catch {
+        std.os.Errno { code } => fail .Io("random MAC failed: errno ${code}")
+    }
+    if raw.len() != 6 { return [0x02u8, 0x00u8, 0x5eu8, 0x00u8, 0x00u8, 0x01u8] }
+    // Locally administered unicast MAC (bit 1 = 1, bit 0 = 0)
+    [(raw[0] & 0xfeu8) | 0x02u8, raw[1], raw[2], raw[3], raw[4], raw[5]]
+}
+
+priv fn apply_v4_overrides(mut pkt: net.dhcp.V4Packet, config: CliConfig) {
+    pkt.broadcast = config.broadcast
+    if config.hops_override is .Some(h) { pkt.hops = h }
+    if config.hostname is .Some(h) { pkt.options.push(.HostName(h.clone())) }
+    if config.vendor_class is .Some(vc) { pkt.options.push(.VendorClassId(vc.clone())) }
+    if config.client_id is .Some(cid) {
+        let replaced: bool = false
+        for i in 0..pkt.options.len() {
+            if pkt.options[i] is .ClientId(_) {
+                pkt.options[i] = .ClientId(cid.clone())
+                replaced = true
+            }
+        }
+        if !replaced { pkt.options.push(.ClientId(cid.clone())) }
+    }
+    if config.prl.len() > 0 {
+        let replaced: bool = false
+        for i in 0..pkt.options.len() {
+            if pkt.options[i] is .ParameterRequestList(_) {
+                pkt.options[i] = .ParameterRequestList(config.prl.clone())
+                replaced = true
+            }
+        }
+        if !replaced { pkt.options.push(.ParameterRequestList(config.prl.clone())) }
+    }
+    for i in 0..config.extra_v4_options.len() {
+        pkt.options.push(config.extra_v4_options[i].clone())
+    }
+}
+
+priv fn build_v4_packet(config: CliConfig) -> net.dhcp.V4Packet needs { std.sys.Random } fails { Error } {
+    let xid: u32 = match config.xid { .Some(x) => x, .None => random_u32()? }
+    let mac: [u8; 6] = match config.mac { .Some(m) => m, .None => random_mac()? }
+
+    let pkt: net.dhcp.V4Packet = match config.command {
+        .Discover | .Dora => {
+            let p: net.dhcp.V4Packet = net.dhcp.build_v4_discover(xid, mac, config.giaddr, config.relay_suboptions)
+            if config.requested_ip is .Some(rip) { p.options.push(.RequestedIp(rip)) }
+            p
+        },
+        .Request => {
+            let .Some(req_ip) = config.requested_ip else {
+                fail .Usage("request requires --requested-ip <ipv4>")
+            }
+            let .Some(srv_id) = config.server_id else {
+                fail .Usage("request requires --server-id <ipv4>")
+            }
+            net.dhcp.build_v4_request(xid, mac, req_ip, srv_id, config.giaddr, config.relay_suboptions)
+        },
+        .Release => {
+            if config.ciaddr == std.sys.Ipv4Addr.UNSPECIFIED {
+                fail .Usage("release requires --client-ip <ipv4> (or --ciaddr)")
+            }
+            let .Some(srv_id) = config.server_id else {
+                fail .Usage("release requires --server-id <ipv4>")
+            }
+            net.dhcp.build_v4_release(xid, mac, config.ciaddr, srv_id)
+        },
+        .Inform => {
+            if config.ciaddr == std.sys.Ipv4Addr.UNSPECIFIED {
+                fail .Usage("inform requires --client-ip <ipv4> (or --ciaddr)")
+            }
+            net.dhcp.build_v4_inform(xid, mac, config.ciaddr)
+        },
+        .LeaseQuery => {
+            if config.query_ip is .Some(qip) {
+                net.dhcp.build_v4_leasequery_ip(xid, qip, config.giaddr)
+            } else if config.mac is .Some(qmac) {
+                net.dhcp.build_v4_leasequery_mac(xid, qmac, config.giaddr)
+            } else {
+                fail .Usage("leasequery requires --ip <ipv4> or --mac <mac>")
+            }
+        },
+        _ => fail .Usage("internal: non-v4 command"),
+    }
+    apply_v4_overrides(mut pkt, config)
+    pkt
+}
+
+priv fn build_v6_message(config: CliConfig) -> net.dhcp.V6Message needs { std.sys.Random } fails { Error } {
+    let txid: u32 = (match config.xid { .Some(x) => x, .None => random_u32()? }) & 0x00ff_ffffu32
+    let mac: [u8; 6] = match config.mac { .Some(m) => m, .None => random_mac()? }
+    let duid: net.dhcp.Duid = match config.duid {
+        .Some(d) => d.clone(),
+        .None => net.dhcp.Duid.ethernet(mac),
+    }
+    let oro: Vec<u16> = if config.oro.len() > 0 {
+        config.oro.clone()
+    } else {
+        [net.dhcp.OPT6_DNS_SERVERS, net.dhcp.OPT6_DOMAIN_SEARCH]
+    }
+    let sol_cfg: net.dhcp.SolicitConfig = net.dhcp.SolicitConfig {
+        transaction_id: txid,
+        client_id: duid,
+        ia_na_id: if config.use_ia_na { .Some(config.ia_na_id) } else { .None },
+        ia_pd_id: if config.use_ia_pd { .Some(config.ia_pd_id) } else { .None },
+        prefix_len_hint: config.pd_hint,
+        rapid_commit: config.rapid_commit,
+        oro,
+    }
+    let inner: net.dhcp.V6Message = net.dhcp.build_v6_solicit(sol_cfg)
+    if config.extra_v6_options.len() > 0 {
+        if inner is .ClientServer { msg_type, transaction_id, options } {
+            let merged: Vec<net.dhcp.V6Option> = options.clone()
+            for i in 0..config.extra_v6_options.len() { merged.push(config.extra_v6_options[i].clone()) }
+            inner = .ClientServer { msg_type, transaction_id, options: merged }
+        }
+    }
+
+    let wants_relay: bool = config.relay_link is .Some(_)
+        || config.relay_peer is .Some(_)
+        || config.v6_interface_id is .Some(_)
+        || config.v6_remote_id_pen is .Some(_)
+        || config.v6_client_link_mac is .Some(_)
+    if !wants_relay { return inner }
+
+    let link_addr: std.sys.Ipv6Addr = config.relay_link ?? std.sys.Ipv6Addr.UNSPECIFIED
+    let peer_addr: std.sys.Ipv6Addr = config.relay_peer ?? std.sys.Ipv6Addr.UNSPECIFIED
+    let relay_opts: Vec<net.dhcp.V6Option> = []
+    if config.v6_interface_id is .Some(iid) {
+        relay_opts.push(.InterfaceId(iid.clone()))
+    }
+    if config.v6_remote_id_pen is .Some(pen) && config.v6_remote_id_data is .Some(rdata) {
+        relay_opts.push(.RemoteId { enterprise_id: pen, data: rdata.clone() })
+    }
+    if config.v6_client_link_mac is .Some(lmac) {
+        relay_opts.push(.ClientLinkLayerAddr {
+            link_type: 1u16,
+            addr: [lmac[0], lmac[1], lmac[2], lmac[3], lmac[4], lmac[5]],
+        })
+    }
+    net.dhcp.wrap_v6_relay_forw(config.relay_hops, link_addr, peer_addr, inner, relay_opts) catch {
+        e => fail .Dhcp(e)
+    }
+}
+
+priv fn lease_v4_summary(lease: net.dhcp.LeaseV4) -> LeaseV4Summary {
+    let routers: Vec<str> = Vec.with_capacity(lease.routers.len())
+    for i in 0..lease.routers.len() { routers.push(lease.routers[i].text()) }
+    let dns: Vec<str> = Vec.with_capacity(lease.dns_servers.len())
+    for i in 0..lease.dns_servers.len() { dns.push(lease.dns_servers[i].text()) }
+    let routes: Vec<str> = Vec.with_capacity(lease.static_routes.len())
+    for i in 0..lease.static_routes.len() {
+        let r: net.dhcp.StaticRoute = lease.static_routes[i]
+        routes.push("${r.dst.text()}/${r.prefix_len} via ${r.router.text()}")
+    }
+    LeaseV4Summary {
+        ip: lease.ip.text(),
+        server_id: match lease.server_id { .Some(ip) => .Some(ip.text()), .None => .None },
+        subnet_mask: match lease.subnet_mask { .Some(ip) => .Some(ip.text()), .None => .None },
+        routers,
+        dns_servers: dns,
+        domain_name: lease.domain_name.clone(),
+        domain_search: lease.domain_search.clone(),
+        lease_time_secs: lease.lease_time_secs,
+        renewal_time_secs: lease.renewal_time_secs,
+        rebinding_time_secs: lease.rebinding_time_secs,
+        mtu: lease.mtu,
+        static_routes: routes,
+    }
+}
+
+priv fn lease_v6_summary(lease: net.dhcp.LeaseV6) -> LeaseV6Summary {
+    let addrs: Vec<str> = Vec.with_capacity(lease.addresses.len())
+    for i in 0..lease.addresses.len() {
+        let a: net.dhcp.AssignedAddrV6 = lease.addresses[i]
+        addrs.push("${a.addr.text()} (iaid=${a.iaid}, pref=${a.preferred_lifetime}s, valid=${a.valid_lifetime}s)")
+    }
+    let prefixes: Vec<str> = Vec.with_capacity(lease.prefixes.len())
+    for i in 0..lease.prefixes.len() {
+        let p: net.dhcp.DelegatedPrefix = lease.prefixes[i]
+        prefixes.push("${p.prefix.text()}/${p.prefix_len} (iaid=${p.iaid}, pref=${p.preferred_lifetime}s, valid=${p.valid_lifetime}s)")
+    }
+    let dns: Vec<str> = Vec.with_capacity(lease.dns_servers.len())
+    for i in 0..lease.dns_servers.len() { dns.push(lease.dns_servers[i].text()) }
+    LeaseV6Summary {
+        server_duid: match lease.server_id { .Some(d) => .Some(format_duid(d)), .None => .None },
+        addresses: addrs,
+        prefixes,
+        dns_servers: dns,
+        domain_search: lease.domain_search.clone(),
+    }
+}
+
+priv fn is_positive_v4_reply(command: Command, pkt: net.dhcp.V4Packet) -> bool {
+    let mt: Option<net.dhcp.V4MessageType> = pkt.message_type()
+    match command {
+        .Discover => mt is .Some(.Offer),
+        .Dora | .Request | .Inform => mt is .Some(.Ack),
+        .LeaseQuery => mt is .Some(.LeaseActive),
+        .Release => true,
+        _ => true,
+    }
+}
+
+/// Executes a parsed [[CliConfig]] (dry-run preview or live DHCPv4/v6 exchange).
+pub fn execute(
+    config: CliConfig,
+) -> ExchangeReport needs { std.sys.Dns, std.sys.Random, std.sys.Clock, net.dhcp.Dhcp } fails { Error } {
+    let server: std.sys.SocketAddr = resolve_target(
+        config.target,
+        config.command.default_port(),
+        config.port_override,
+    )?
+
+    if config.command.is_v6() {
+        let req_msg: net.dhcp.V6Message = build_v6_message(config)?
+        let req_wire: Vec<u8> = net.dhcp.encode_v6(req_msg) catch { e => fail .Dhcp(e) }
+        let req_summary: PacketSummary = summarize_v6(req_msg, req_wire.view_of(), config.show_hex)
+        if config.run_mode is .DryRun {
+            return ExchangeReport {
+                command: config.command.label(),
+                target: server.text(),
+                dry_run: true,
+                ok: true,
+                request: req_summary,
+            }
+        }
+        let started_ns: u64 = std.sys.Clock.now()
+        if config.command is .Sarr {
+            let lease: net.dhcp.LeaseV6 = net.dhcp.Dhcp.sarr_v6(server, req_msg, config.timeout_ms) catch {
+                e => fail .Dhcp(e)
+            }
+            let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+            let resp_wire: Vec<u8> = net.dhcp.encode_v6(lease.reply) catch { e => fail .Dhcp(e) }
+            let resp_summary: PacketSummary = summarize_v6(lease.reply, resp_wire.view_of(), config.show_hex)
+            let ok: bool = lease.addresses.len() > 0 || lease.prefixes.len() > 0
+            return ExchangeReport {
+                command: config.command.label(),
+                target: server.text(),
+                dry_run: false,
+                ok,
+                rtt_us: .Some(rtt_us),
+                lease_v6: .Some(lease_v6_summary(lease)),
+                request: req_summary,
+                response: .Some(resp_summary),
+            }
+        }
+        let reply_msg: net.dhcp.V6Message = net.dhcp.Dhcp.exchange_v6(server, req_msg, config.timeout_ms) catch {
+            e => fail .Dhcp(e)
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+        let resp_wire: Vec<u8> = net.dhcp.encode_v6(reply_msg) catch { e => fail .Dhcp(e) }
+        let resp_summary: PacketSummary = summarize_v6(reply_msg, resp_wire.view_of(), config.show_hex)
+        let inner: net.dhcp.V6Message = net.dhcp.unwrap_v6_inner(reply_msg) catch { e => fail .Dhcp(e) }
+        let ok: bool = inner is .ClientServer { msg_type: .Advertise | .Reply, .. }
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: false,
+            ok,
+            rtt_us: .Some(rtt_us),
+            request: req_summary,
+            response: .Some(resp_summary),
+        }
+    }
+
+    // DHCPv4 path
+    let req_pkt: net.dhcp.V4Packet = build_v4_packet(config)?
+    let req_wire: Vec<u8> = net.dhcp.encode_v4(req_pkt) catch { e => fail .Dhcp(e) }
+    let req_summary: PacketSummary = summarize_v4(req_pkt, req_wire.view_of(), config.show_hex)
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: true,
+            ok: true,
+            request: req_summary,
+        }
+    }
+
+    let started_ns: u64 = std.sys.Clock.now()
+    if config.command is .Dora {
+        let lease: net.dhcp.LeaseV4 = net.dhcp.Dhcp.dora_v4(server, req_pkt, config.timeout_ms) catch {
+            e => fail .Dhcp(e)
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+        let ack_wire: Vec<u8> = net.dhcp.encode_v4(lease.ack) catch { e => fail .Dhcp(e) }
+        let resp_summary: PacketSummary = summarize_v4(lease.ack, ack_wire.view_of(), config.show_hex)
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: false,
+            ok: true,
+            rtt_us: .Some(rtt_us),
+            lease_v4: .Some(lease_v4_summary(lease)),
+            request: req_summary,
+            response: .Some(resp_summary),
+        }
+    }
+
+    // RFC 2131 DHCPRELEASE has no server reply; fire via exchange_v4 only if not Release, or handle timeout gracefully.
+    if config.command is .Release {
+        let res = try net.dhcp.Dhcp.exchange_v4(server, req_pkt, 200u32)
+        let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+        match res {
+            .Ok(reply) => {
+                let rw: Vec<u8> = net.dhcp.encode_v4(reply) catch { e => fail .Dhcp(e) }
+                return ExchangeReport {
+                    command: config.command.label(),
+                    target: server.text(),
+                    dry_run: false,
+                    ok: true,
+                    rtt_us: .Some(rtt_us),
+                    request: req_summary,
+                    response: .Some(summarize_v4(reply, rw.view_of(), config.show_hex)),
+                }
+            },
+            .Err(.Timeout) => return ExchangeReport {
+                command: config.command.label(),
+                target: server.text(),
+                dry_run: false,
+                ok: true,
+                rtt_us: .Some(rtt_us),
+                note: .Some("DHCPRELEASE sent (RFC 2131 servers do not send a reply)"),
+                request: req_summary,
+            },
+            .Err(e) => fail .Dhcp(e),
+        }
+    }
+
+    let reply_pkt: net.dhcp.V4Packet = net.dhcp.Dhcp.exchange_v4(server, req_pkt, config.timeout_ms) catch {
+        e => fail .Dhcp(e)
+    }
+    let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+    let resp_wire: Vec<u8> = net.dhcp.encode_v4(reply_pkt) catch { e => fail .Dhcp(e) }
+    let resp_summary: PacketSummary = summarize_v4(reply_pkt, resp_wire.view_of(), config.show_hex)
+    ExchangeReport {
+        command: config.command.label(),
+        target: server.text(),
+        dry_run: false,
+        ok: is_positive_v4_reply(config.command, reply_pkt),
+        rtt_us: .Some(rtt_us),
+        request: req_summary,
+        response: .Some(resp_summary),
+    }
+}

@@ -1,0 +1,196 @@
+/// Unit, dry-run, mock, and live TCP loopback integration tests for `taccli`.
+namespace taccli
+
+test "command line splits cleanly into RFC 8907 shell cmd/cmd-arg AV pairs" {
+    let avs: Vec<str> = build_cmd_av_pairs("show   bgp   ipv4 unicast summary")
+    assert avs.len() == 6
+    assert avs[0] == "service=shell"
+    assert avs[1] == "cmd=show"
+    assert avs[2] == "cmd-arg=bgp"
+    assert avs[3] == "cmd-arg=ipv4"
+    assert avs[4] == "cmd-arg=unicast"
+    assert avs[5] == "cmd-arg=summary"
+}
+
+test "dry-run JSON and mock TACACS+ check flow" {
+    let mock: net.tacacs.MockState = net.tacacs.MockState {
+        authen: net.tacacs.AuthenReply { status: .Pass, server_msg: "Welcome ops" },
+        author: net.tacacs.AuthorResponse { status: .PassAdd, args: ["priv-lvl=15", "task=#root-lr"] },
+        acct: net.tacacs.AcctReply { status: .Success },
+    }
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Dns.Memory,
+        std.sys.Random.Live,
+        std.sys.Clock.Fixed,
+        net.tacacs.Tacacs.Mock(mock),
+    } {
+        std.sys.DnsTable.set("tacacs.isp.lab", ["192.0.2.49"])
+        std.sys.Env.Test.set("TACACS_SECRET", "lab-tac-key")
+
+        let rc_dry: u8 = run_cli([
+            "author", "tacacs.isp.lab",
+            "-u", "brendan",
+            "--cmd", "show subscriber session all",
+            "--session-id", "12345",
+            "--dry-run", "--json", "--hex",
+        ])
+        assert rc_dry == EXIT_OK
+        let dry_txt: str = std.sys.Stdio.Capture.stdout_text()?
+        let rep: ExchangeReport = std.json.decode<ExchangeReport>(dry_txt)?
+        assert rep.dry_run && rep.ok
+        assert rep.target == "192.0.2.49:49"
+        assert rep.request.args.len() == 5
+        assert rep.request.body_hex is .Some(_)
+        assert rep.request.wire_hex is .Some(_)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_check: u8 = run_cli(["check", "tacacs.isp.lab", "-u", "brendan", "-p", "hunter2", "--shell"])
+        assert rc_check == EXIT_OK
+        let check_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert check_out.contains("RESULT PASS")
+        assert check_out.contains("priv-lvl=15")
+        assert check_out.contains("task=#root-lr")
+    }
+}
+
+priv fn serve_fake_tacacs(listener: std.os.Fd, secret: str) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    // Serve 4 TCP sessions:
+    // 1) ASCII authen (START -> GETPASS -> CONTINUE -> PASS)
+    // 2) PAP authen with wrong password -> FAIL
+    // 3) Author for "show bgp summary" -> PASS_ADD (priv-lvl=15)
+    // 4) Acct STOP -> SUCCESS
+    for _ in 0..4u64 {
+        let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("accept: ${e}") }
+        defer std.sys.Net.close_quiet(move conn)
+
+        let (hdr, body) = net.tacacs.read_packet_from_fd(conn, secret, false, 5000u32) catch {
+            e => fail .Tacacs(e)
+        }
+        match hdr.kind {
+            .Authen => {
+                let start: net.tacacs.AuthenStart = net.tacacs.decode_authen_start(body.view_of()) catch {
+                    e => fail .Tacacs(e)
+                }
+                if start.authen_type is .Ascii {
+                    let ask: Vec<u8> = net.tacacs.encode_authen_reply(net.tacacs.AuthenReply {
+                        status: .GetPass, no_echo: true, server_msg: "Password: ",
+                    }) catch { e => fail .Tacacs(e) }
+                    let ask_hdr: net.tacacs.Header = net.tacacs.Header {
+                        version: hdr.version, kind: .Authen, seq_no: 2u8, flags: 0u8, session_id: hdr.session_id,
+                    }
+                    let ask_wire: Vec<u8> = net.tacacs.encode_packet(ask_hdr, ask.view_of(), secret) catch { e => fail .Tacacs(e) }
+                    std.sys.Net.send(conn, ask_wire.view_of()) catch { e => fail .Io("send: ${e}") }
+
+                    let (chdr, cbody) = net.tacacs.read_packet_from_fd(conn, secret, false, 5000u32) catch {
+                        e => fail .Tacacs(e)
+                    }
+                    let cont: net.tacacs.AuthenContinue = net.tacacs.decode_authen_continue(cbody.view_of()) catch {
+                        e => fail .Tacacs(e)
+                    }
+                    let st: net.tacacs.AuthenStatus = if cont.user_msg == "ops-pass" { .Pass } else { .Fail }
+                    let rep_b: Vec<u8> = net.tacacs.encode_authen_reply(net.tacacs.AuthenReply {
+                        status: st, server_msg: "ASCII login ok",
+                    }) catch { e => fail .Tacacs(e) }
+                    let rhdr: net.tacacs.Header = net.tacacs.Header {
+                        version: chdr.version, kind: .Authen, seq_no: 4u8, flags: 0u8, session_id: hdr.session_id,
+                    }
+                    let rwire: Vec<u8> = net.tacacs.encode_packet(rhdr, rep_b.view_of(), secret) catch { e => fail .Tacacs(e) }
+                    std.sys.Net.send(conn, rwire.view_of()) catch { e => fail .Io("send: ${e}") }
+                } else {
+                    let pw_str: str = std.text.from_utf8_slice(start.data.view_of()) catch {
+                        std.Malformed { .. } => fail .Io("non-utf8 pap")
+                    }
+                    let st: net.tacacs.AuthenStatus = if pw_str == "ops-pass" { .Pass } else { .Fail }
+                    let rep_b: Vec<u8> = net.tacacs.encode_authen_reply(net.tacacs.AuthenReply {
+                        status: st, server_msg: "Bad PAP password",
+                    }) catch { e => fail .Tacacs(e) }
+                    let rhdr: net.tacacs.Header = net.tacacs.Header {
+                        version: hdr.version, kind: .Authen, seq_no: 2u8, flags: 0u8, session_id: hdr.session_id,
+                    }
+                    let rwire: Vec<u8> = net.tacacs.encode_packet(rhdr, rep_b.view_of(), secret) catch { e => fail .Tacacs(e) }
+                    std.sys.Net.send(conn, rwire.view_of()) catch { e => fail .Io("send: ${e}") }
+                }
+            },
+            .Author => {
+                let req: net.tacacs.AuthorRequest = net.tacacs.decode_author_request(body.view_of()) catch {
+                    e => fail .Tacacs(e)
+                }
+                assert req.args.contains("cmd=show")
+                assert req.args.contains("cmd-arg=bgp")
+                let rep_b: Vec<u8> = net.tacacs.encode_author_response(net.tacacs.AuthorResponse {
+                    status: .PassAdd,
+                    args: ["priv-lvl=15", "timeout=600"],
+                    server_msg: "Authorized",
+                }) catch { e => fail .Tacacs(e) }
+                let rhdr: net.tacacs.Header = net.tacacs.Header {
+                    version: hdr.version, kind: .Author, seq_no: 2u8, flags: 0u8, session_id: hdr.session_id,
+                }
+                let rwire: Vec<u8> = net.tacacs.encode_packet(rhdr, rep_b.view_of(), secret) catch { e => fail .Tacacs(e) }
+                std.sys.Net.send(conn, rwire.view_of()) catch { e => fail .Io("send: ${e}") }
+            },
+            .Acct => {
+                let req: net.tacacs.AcctRequest = net.tacacs.decode_acct_request(body.view_of()) catch {
+                    e => fail .Tacacs(e)
+                }
+                assert req.flags == net.tacacs.ACCT_FLAG_STOP
+                let rep_b: Vec<u8> = net.tacacs.encode_acct_reply(net.tacacs.AcctReply {
+                    status: .Success, server_msg: "Logged",
+                }) catch { e => fail .Tacacs(e) }
+                let rhdr: net.tacacs.Header = net.tacacs.Header {
+                    version: hdr.version, kind: .Acct, seq_no: 2u8, flags: 0u8, session_id: hdr.session_id,
+                }
+                let rwire: Vec<u8> = net.tacacs.encode_packet(rhdr, rep_b.view_of(), secret) catch { e => fail .Tacacs(e) }
+                std.sys.Net.send(conn, rwire.view_of()) catch { e => fail .Io("send: ${e}") }
+            },
+        }
+    }
+    0u8
+}
+
+test "live TCP loopback TACACS+ server verifies ASCII, PAP fail, command Author, and Acct STOP" {
+    provide { std.sys.Host, net.tacacs.Tacacs.Live, std.tasks.PoolTasks } {
+        let secret: str = "live-tacacs-key"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_tacacs(listener, secret)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Env.Test.set("TACACS_SECRET", secret)
+
+                    // 1. ASCII interactive authen -> PASS
+                    let rc1: u8 = run_cli(["authen", target.clone(), "-u", "ops", "-p", "ops-pass", "--ascii"])
+                    assert rc1 == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("RESULT PASS")
+
+                    // 2. PAP authen wrong password -> FAIL (exit 2)
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc2: u8 = run_cli(["authen", target.clone(), "-u", "ops", "-p", "wrong", "--pap"])
+                    assert rc2 == EXIT_DENIED
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("Bad PAP password")
+
+                    // 3. Command author -> PASS_ADD with priv-lvl=15
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc3: u8 = run_cli(["author", target.clone(), "-u", "ops", "--cmd", "show bgp summary"])
+                    assert rc3 == EXIT_OK
+                    let out3: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert out3.contains("PassAdd")
+                    assert out3.contains("priv-lvl=15")
+
+                    // 4. Accounting STOP -> SUCCESS
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc4: u8 = run_cli(["acct", target.clone(), "-u", "ops", "--stop", "--task-id", "42", "--cmd", "clear bgp 198.51.100.1"])
+                    assert rc4 == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("Success")
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}

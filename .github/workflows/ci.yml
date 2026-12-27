@@ -25,6 +25,16 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
-      - run: blood build radcli.main -o /tmp/radcli
-      - run: /tmp/radcli dict 6wind
-      - run: /tmp/radcli coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
+      - run: |
+          mkdir -p /tmp/blood-net-tools-bin
+          blood build radcli.main  -o /tmp/blood-net-tools-bin/radcli
+          blood build dhcpcli.main -o /tmp/blood-net-tools-bin/dhcpcli
+          blood build taccli.main  -o /tmp/blood-net-tools-bin/taccli
+          blood build snmpcli.main -o /tmp/blood-net-tools-bin/snmpcli
+          blood build sshcli.main  -o /tmp/blood-net-tools-bin/sshcli
+      - run: |
+          /tmp/blood-net-tools-bin/radcli  coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
+          /tmp/blood-net-tools-bin/dhcpcli dora 192.0.2.50 --mac aabb.ccdd.eeff --giaddr 100.64.0.1 --circuit-id "olt01:1/1/01:100" --vrf INTERNET --dry-run
+          /tmp/blood-net-tools-bin/taccli  author 192.0.2.49 -u ops --cmd "show bgp summary" --dry-run --hex
+          /tmp/blood-net-tools-bin/snmpcli get 198.51.100.1 sysDescr.0 sysUpTime.0 --dry-run --hex
+          /tmp/blood-net-tools-bin/sshcli  run 198.51.100.1 --platform asr9k -u ops --no-password --dry-run "show subscriber session all summary"

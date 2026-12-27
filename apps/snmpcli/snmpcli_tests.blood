@@ -1,0 +1,149 @@
+/// Unit, mock MIB, and live UDP loopback SNMPv2c integration tests for `snmpcli`.
+namespace snmpcli
+
+test "symbolic OID resolution, reverse symbolization, and TimeTicks formatting" {
+    let o1: net.snmp.Oid = resolve_oid("sysUpTime.0")?
+    assert "${o1}" == "1.3.6.1.2.1.1.3.0"
+    assert symbolize_oid(o1) == .Some("SNMPv2-MIB::sysUpTime.0")
+
+    let o2: net.snmp.Oid = resolve_oid("IF-MIB::ifHCInOctets.101")?
+    assert "${o2}" == "1.3.6.1.2.1.31.1.1.1.6.101"
+    assert symbolize_oid(o2) == .Some("IF-MIB::ifHCInOctets.101")
+
+    assert format_timeticks(9006150u32) == "1d 01:01:01.50 (9006150)"
+
+    let mac_vb: net.snmp.VarBind = net.snmp.VarBind {
+        oid: resolve_oid("ifPhysAddress.1")?,
+        value: .OctetString([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+    }
+    let fmac: FormattedVarBind = format_varbind(mac_vb, ValueFormatOptions {})
+    assert fmac.value_type == "MAC-Address"
+    assert fmac.value == "aa:bb:cc:dd:ee:ff"
+
+    let bgp_vb: net.snmp.VarBind = net.snmp.VarBind {
+        oid: resolve_oid("bgpPeerState.198.51.100.1")?,
+        value: .Integer(6),
+    }
+    assert format_varbind(bgp_vb, ValueFormatOptions {}).value == "6 (established)"
+}
+
+test "mock MIB tests sysinfo, ifaces table, walk, and dry-run BER JSON" {
+    let mib: Vec<net.snmp.VarBind> = [
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.1.1.0")?, value: .OctetString(std.bytes.of_str("Cisco IOS XR 7.9.2")) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.1.2.0")?, value: .Oid(net.snmp.Oid.parse("1.3.6.1.4.1.9.1")?) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(8640000u32) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.1.4.0")?, value: .OctetString(std.bytes.of_str("noc@isp.example")) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.1.5.0")?, value: .OctetString(std.bytes.of_str("bng-syd01")) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.1.6.0")?, value: .OctetString(std.bytes.of_str("SYD-EQX-SY3")) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.2.2.1.7.1")?, value: .Integer(1) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.2.2.1.8.1")?, value: .Integer(1) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.2.2.1.14.1")?, value: .Counter32(0u32) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.2.2.1.20.1")?, value: .Counter32(0u32) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.31.1.1.1.1.1")?, value: .OctetString(std.bytes.of_str("Hu0/0/0/0")) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.31.1.1.1.6.1")?, value: .Counter64(123456789012u64) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.31.1.1.1.10.1")?, value: .Counter64(987654321098u64) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.31.1.1.1.15.1")?, value: .Gauge32(100000u32) },
+        net.snmp.VarBind { oid: net.snmp.Oid.parse("1.3.6.1.2.1.31.1.1.1.18.1")?, value: .OctetString(std.bytes.of_str("CORE:SYD-MEL-100G")) },
+    ]
+
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Fixed,
+        net.snmp.Snmp.Mock(mib),
+    } {
+        std.sys.DnsTable.set("bng-syd01.isp.lab", ["198.51.100.1"])
+
+        // 1. sysinfo
+        let rc_sys: u8 = run_cli(["sysinfo", "bng-syd01.isp.lab"])
+        assert rc_sys == EXIT_OK
+        let sys_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert sys_out.contains("bng-syd01")
+        assert sys_out.contains("1d 00:00:00.00")
+
+        // 2. ifaces table (JSON)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_if: u8 = run_cli(["ifaces", "bng-syd01.isp.lab", "--json"])
+        assert rc_if == EXIT_OK
+        let if_json: str = std.sys.Stdio.Capture.stdout_text()?
+        let rep: PollReport = std.json.decode<PollReport>(if_json)?
+        assert rep.ok && rep.interfaces.len() == 1
+        assert rep.interfaces[0].name == "Hu0/0/0/0"
+        assert rep.interfaces[0].speed_mbps == 100000u32
+        assert rep.interfaces[0].alias == "CORE:SYD-MEL-100G"
+
+        // 3. Dry-run BER hex preview
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dry: u8 = run_cli(["get", "198.51.100.1", "sysDescr.0", "--dry-run", "--hex"])
+        assert rc_dry == EXIT_OK
+        let dry_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert dry_out.contains("BER-Hex:")
+    }
+}
+
+priv fn serve_fake_snmp(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let o_descr: net.snmp.Oid = resolve_oid("sysDescr.0")?
+    let o_name: net.snmp.Oid = resolve_oid("sysName.0")?
+
+    // Serve 2 UDP requests: GET sysDescr.0, then GETBULK walk under system
+    for _ in 0..2u64 {
+        buffer.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buffer, net.snmp.MAX_PACKET_LEN) catch {
+            e => fail .Io("snmp recv: ${e}")
+        }
+        let req: net.snmp.Message = net.snmp.decode_message(buffer.view_of()) catch { e => fail .Snmp(e) }
+        let reply_vbs: Vec<net.snmp.VarBind> = match req.pdu.kind {
+            .GetRequest => [net.snmp.VarBind {
+                oid: o_descr.copy_owned(),
+                value: .OctetString(std.bytes.of_str("6WIND VSR 3.16")),
+            }],
+            .GetBulkRequest => [
+                net.snmp.VarBind { oid: o_descr.copy_owned(), value: .OctetString(std.bytes.of_str("6WIND VSR 3.16")) },
+                net.snmp.VarBind { oid: o_name.copy_owned(), value: .OctetString(std.bytes.of_str("vbng-mel01")) },
+                net.snmp.VarBind { oid: o_name.copy_owned(), value: .EndOfMibView },
+            ],
+            _ => [],
+        }
+        let resp: net.snmp.Message = net.snmp.Message {
+            version: req.version,
+            community: req.community,
+            pdu: net.snmp.Pdu { kind: .Response, request_id: req.pdu.request_id, varbinds: reply_vbs },
+        }
+        let wire: Vec<u8> = net.snmp.encode_message(resp) catch { e => fail .Snmp(e) }
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("snmp send: ${e}") }
+    }
+    0u8
+}
+
+test "live UDP loopback SNMPv2c agent serves GET and GETBULK walk" {
+    provide { std.sys.Host, net.snmp.Snmp.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_snmp(fd)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Env.Test.set("SNMP_COMMUNITY", "isp-ro")
+
+                    let rc_get: u8 = run_cli(["get", target.clone(), "sysDescr.0"])
+                    assert rc_get == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("6WIND VSR 3.16")
+
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_walk: u8 = run_cli(["walk", target.clone(), "system"])
+                    assert rc_walk == EXIT_OK
+                    let walk_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert walk_out.contains("6WIND VSR 3.16")
+                    assert walk_out.contains("vbng-mel01")
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}
