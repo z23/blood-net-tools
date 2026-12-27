@@ -1,0 +1,1008 @@
+/// Bidirectional RADIUS attribute & VSA dictionary (RFC 2865/2866/2868/2869/3162/4818/5176/6911,
+/// Cisco ASR 9000 IOS-XR BNG, and 6WIND VSR vBNG), plus `radclient`-style attribute parser.
+namespace radcli
+
+/// Wire encoding / presentation kind for a RADIUS attribute value.
+@derive(std.Eq, std.Show, Copy)
+pub enum ValueKind {
+    Text,
+    U32,
+    Ipv4,
+    Ipv6,
+    Ipv6Prefix,
+    Octets,
+}
+
+/// Standard RFC attribute metadata.
+@derive(std.Eq, std.Show)
+pub struct StandardAttrDef {
+    pub kind: u8,
+    pub name: str,
+    pub value_kind: ValueKind,
+}
+
+/// Vendor-Specific Attribute (Type 26) metadata.
+@derive(std.Eq, std.Show)
+pub struct VsaAttrDef {
+    pub vendor_id: u32,
+    pub vendor_name: str,
+    pub vendor_type: u8,
+    pub name: str,
+    pub value_kind: ValueKind,
+}
+
+/// Lowercases ASCII letters in `text`.
+pub fn ascii_lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+/// Encodes `data` as lowercase hexadecimal without a `0x` prefix.
+pub fn hex_encode(data: [u8]) -> str {
+    let out: str = std.text.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
+        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+    }
+    out
+}
+
+/// Decodes a hex string (with optional `0x` / `0X` prefix and optional `:` / `-` / whitespace separators).
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let clean: str = input.trim()
+    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") {
+        clean[2..clean.len()].clone()
+    } else {
+        clean
+    }
+    let digits: Vec<u8> = []
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ':' || b == '-' || b == ' ' || b == '\t' {
+            continue
+        }
+        let .Some(n) = parse_hex_nibble(b) else {
+            fail .ParseAttr { line: 0, detail: "invalid hex character in '${input}'" }
+        }
+        digits.push(n)
+    }
+    if digits.len() % 2 != 0 {
+        fail .ParseAttr { line: 0, detail: "odd number of hex digits in '${input}'" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(digits.len() / 2)
+    let i: u64 = 0
+    while i < digits.len() {
+        out.push((digits[i] << 4u8) | digits[i + 1])
+        i += 2
+    }
+    out
+}
+
+/// Returns the vendor name for a known IANA Private Enterprise Number.
+pub fn vendor_name(vendor_id: u32) -> Option<str> {
+    match vendor_id {
+        9u32 => .Some("Cisco"),
+        2011u32 => .Some("Huawei"),
+        2352u32 => .Some("Ericsson"),
+        2636u32 => .Some("Juniper"),
+        4874u32 => .Some("Juniper-ERX"),
+        6527u32 => .Some("Nokia"),
+        7336u32 => .Some("6WIND"),
+        14988u32 => .Some("MikroTik"),
+        30065u32 => .Some("Arista"),
+        _ => .None,
+    }
+}
+
+/// Resolves a vendor name or numeric PEN into a `u32` Enterprise ID.
+pub fn parse_vendor_id(token: str) -> u32 fails { Error } {
+    let lower: str = ascii_lower(token.trim())
+    match lower {
+        "cisco" | "asr9k" => 9u32,
+        "huawei" => 2011u32,
+        "ericsson" | "redback" => 2352u32,
+        "juniper" | "junos" => 2636u32,
+        "juniper-erx" | "erx" | "unisphere" => 4874u32,
+        "nokia" | "alcatel" | "alu" | "timetra" => 6527u32,
+        "6wind" | "sixwind" | "vsr" => 7336u32,
+        "mikrotik" | "mt" => 14988u32,
+        "arista" => 30065u32,
+        _ => {
+            let parsed: u64 = std.num.parse_u64(lower) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    fail .ParseAttr { line: 0, detail: "unknown vendor '${token}'" }
+                }
+            }
+            if parsed > std.u32.MAX_U64 {
+                fail .ParseAttr { line: 0, detail: "vendor ID '${token}' exceeds u32" }
+            }
+            parsed.to_u32()
+        },
+    }
+}
+
+/// Returns the full built-in table of standard RFC RADIUS attributes.
+pub fn standard_attributes() -> Vec<StandardAttrDef> {
+    [
+        StandardAttrDef { kind: net.radius.ATTR_USER_NAME, name: "User-Name", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_USER_PASSWORD, name: "User-Password", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_CHAP_PASSWORD, name: "CHAP-Password", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_NAS_IP_ADDRESS, name: "NAS-IP-Address", value_kind: .Ipv4 },
+        StandardAttrDef { kind: net.radius.ATTR_NAS_PORT, name: "NAS-Port", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_SERVICE_TYPE, name: "Service-Type", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_FRAMED_PROTOCOL, name: "Framed-Protocol", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_FRAMED_IP_ADDRESS, name: "Framed-IP-Address", value_kind: .Ipv4 },
+        StandardAttrDef { kind: net.radius.ATTR_FRAMED_IP_NETMASK, name: "Framed-IP-Netmask", value_kind: .Ipv4 },
+        StandardAttrDef { kind: ATTR_FRAMED_ROUTING, name: "Framed-Routing", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_FILTER_ID, name: "Filter-Id", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_FRAMED_MTU, name: "Framed-MTU", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_FRAMED_COMPRESSION, name: "Framed-Compression", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_LOGIN_IP_HOST, name: "Login-IP-Host", value_kind: .Ipv4 },
+        StandardAttrDef { kind: net.radius.ATTR_REPLY_MESSAGE, name: "Reply-Message", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_FRAMED_ROUTE, name: "Framed-Route", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_STATE, name: "State", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_CLASS, name: "Class", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_SESSION_TIMEOUT, name: "Session-Timeout", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_IDLE_TIMEOUT, name: "Idle-Timeout", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_TERMINATION_ACTION, name: "Termination-Action", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_CALLED_STATION_ID, name: "Called-Station-Id", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_CALLING_STATION_ID, name: "Calling-Station-Id", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_NAS_IDENTIFIER, name: "NAS-Identifier", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_PROXY_STATE, name: "Proxy-State", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_ACCT_STATUS_TYPE, name: "Acct-Status-Type", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_DELAY_TIME, name: "Acct-Delay-Time", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_ACCT_INPUT_OCTETS, name: "Acct-Input-Octets", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_ACCT_OUTPUT_OCTETS, name: "Acct-Output-Octets", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_ACCT_SESSION_ID, name: "Acct-Session-Id", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_ACCT_AUTHENTIC, name: "Acct-Authentic", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_ACCT_SESSION_TIME, name: "Acct-Session-Time", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_INPUT_PACKETS, name: "Acct-Input-Packets", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_OUTPUT_PACKETS, name: "Acct-Output-Packets", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_ACCT_TERMINATE_CAUSE, name: "Acct-Terminate-Cause", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_MULTI_SESSION_ID, name: "Acct-Multi-Session-Id", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_ACCT_LINK_COUNT, name: "Acct-Link-Count", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_INPUT_GIGAWORDS, name: "Acct-Input-Gigawords", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_OUTPUT_GIGAWORDS, name: "Acct-Output-Gigawords", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_EVENT_TIMESTAMP, name: "Event-Timestamp", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_CHAP_CHALLENGE, name: "CHAP-Challenge", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_NAS_PORT_TYPE, name: "NAS-Port-Type", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_TUNNEL_TYPE, name: "Tunnel-Type", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_TUNNEL_MEDIUM_TYPE, name: "Tunnel-Medium-Type", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_TUNNEL_CLIENT_ENDPOINT, name: "Tunnel-Client-Endpoint", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_TUNNEL_SERVER_ENDPOINT, name: "Tunnel-Server-Endpoint", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_MESSAGE_AUTHENTICATOR, name: "Message-Authenticator", value_kind: .Octets },
+        StandardAttrDef { kind: ATTR_TUNNEL_ASSIGNMENT_ID, name: "Tunnel-Assignment-Id", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_TUNNEL_PREFERENCE, name: "Tunnel-Preference", value_kind: .U32 },
+        StandardAttrDef { kind: ATTR_ACCT_INTERIM_INTERVAL, name: "Acct-Interim-Interval", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_NAS_PORT_ID, name: "NAS-Port-Id", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_FRAMED_POOL, name: "Framed-Pool", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_NAS_IPV6_ADDRESS, name: "NAS-IPv6-Address", value_kind: .Ipv6 },
+        StandardAttrDef { kind: ATTR_FRAMED_INTERFACE_ID, name: "Framed-Interface-Id", value_kind: .Octets },
+        StandardAttrDef { kind: net.radius.ATTR_FRAMED_IPV6_PREFIX, name: "Framed-IPv6-Prefix", value_kind: .Ipv6Prefix },
+        StandardAttrDef { kind: ATTR_FRAMED_IPV6_ROUTE, name: "Framed-IPv6-Route", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_FRAMED_IPV6_POOL, name: "Framed-IPv6-Pool", value_kind: .Text },
+        StandardAttrDef { kind: net.radius.ATTR_ERROR_CAUSE, name: "Error-Cause", value_kind: .U32 },
+        StandardAttrDef { kind: net.radius.ATTR_DELEGATED_IPV6_PREFIX, name: "Delegated-IPv6-Prefix", value_kind: .Ipv6Prefix },
+        StandardAttrDef { kind: ATTR_FRAMED_IPV6_ADDRESS, name: "Framed-IPv6-Address", value_kind: .Ipv6 },
+        StandardAttrDef { kind: ATTR_DNS_SERVER_IPV6_ADDRESS, name: "DNS-Server-IPv6-Address", value_kind: .Ipv6 },
+        StandardAttrDef { kind: ATTR_ROUTE_IPV6_INFORMATION, name: "Route-IPv6-Information", value_kind: .Ipv6Prefix },
+        StandardAttrDef { kind: ATTR_DELEGATED_IPV6_PREFIX_POOL, name: "Delegated-IPv6-Prefix-Pool", value_kind: .Text },
+        StandardAttrDef { kind: ATTR_STATEFUL_IPV6_ADDRESS_POOL, name: "Stateful-IPv6-Address-Pool", value_kind: .Text },
+    ]
+}
+
+/// Returns the built-in Vendor-Specific Attribute dictionary (Cisco ASR 9000 IOS-XR BNG
+/// and 6WIND VSR vBNG).
+pub fn vsa_attributes() -> Vec<VsaAttrDef> {
+    [
+        // Cisco ASR 9000 / IOS-XR BNG (PEN 9)
+        VsaAttrDef { vendor_id: net.radius.VENDOR_CISCO, vendor_name: "Cisco", vendor_type: CISCO_ATTR_AVPAIR, name: "Cisco-AVPair", value_kind: .Text },
+        VsaAttrDef { vendor_id: net.radius.VENDOR_CISCO, vendor_name: "Cisco", vendor_type: CISCO_ATTR_ACCOUNT_INFO, name: "Cisco-Account-Info", value_kind: .Text },
+        VsaAttrDef { vendor_id: net.radius.VENDOR_CISCO, vendor_name: "Cisco", vendor_type: CISCO_ATTR_SERVICE_INFO, name: "Cisco-Service-Info", value_kind: .Text },
+        VsaAttrDef { vendor_id: net.radius.VENDOR_CISCO, vendor_name: "Cisco", vendor_type: CISCO_ATTR_COMMAND_CODE, name: "Cisco-Command-Code", value_kind: .Octets },
+        VsaAttrDef { vendor_id: net.radius.VENDOR_CISCO, vendor_name: "Cisco", vendor_type: CISCO_ATTR_CONTROL_INFO, name: "Cisco-Control-Info", value_kind: .Text },
+        // 6WIND VSR vBNG (PEN 7336)
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_AVPAIR, name: "6WIND-AVPair", value_kind: .Text },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_LIMIT, name: "6WIND-limit", value_kind: .Text },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_IFACE_RPF, name: "6WIND-iface-rpf", value_kind: .U32 },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_QOS_TEMPLATE, name: "6WIND-qos-template-name", value_kind: .Text },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_LI_ACTION, name: "6WIND-LI-Action", value_kind: .U32 },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_LI_IDENTIFIER, name: "6WIND-LI-Identifier", value_kind: .U32 },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_LI_MD_IP, name: "6WIND-LI-Mediation-Device-IP", value_kind: .Text },
+        VsaAttrDef { vendor_id: VENDOR_6WIND, vendor_name: "6WIND", vendor_type: SIXWIND_ATTR_LI_MD_PORT, name: "6WIND-LI-Mediation-Device-Port", value_kind: .U32 },
+    ]
+}
+
+/// Looks up a standard RFC attribute by case-insensitive name.
+pub fn lookup_standard_by_name(name: str) -> Option<StandardAttrDef> {
+    let want: str = ascii_lower(name.trim())
+    for def in standard_attributes() {
+        if ascii_lower(def.name) == want {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a standard RFC attribute by wire type number.
+pub fn lookup_standard_by_id(kind: u8) -> Option<StandardAttrDef> {
+    for def in standard_attributes() {
+        if def.kind == kind {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a known VSA by case-insensitive name.
+pub fn lookup_vsa_by_name(name: str) -> Option<VsaAttrDef> {
+    let want: str = ascii_lower(name.trim())
+    for def in vsa_attributes() {
+        if ascii_lower(def.name) == want {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a known VSA by `(vendor_id, vendor_type)`.
+pub fn lookup_vsa_by_id(vendor_id: u32, vendor_type: u8) -> Option<VsaAttrDef> {
+    for def in vsa_attributes() {
+        if def.vendor_id == vendor_id && def.vendor_type == vendor_type {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+/// Explains an RFC 5176 `Error-Cause` (Type 101) code.
+pub fn error_cause_name(code: u32) -> Option<str> {
+    match code {
+        201u32 => .Some("Residual-Session-Context-Removed"),
+        202u32 => .Some("Invalid-EAP-Packet"),
+        401u32 => .Some("Unsupported-Attribute"),
+        402u32 => .Some("Missing-Attribute"),
+        403u32 => .Some("NAS-Identification-Mismatch"),
+        404u32 => .Some("Invalid-Request"),
+        405u32 => .Some("Unsupported-Service"),
+        406u32 => .Some("Unsupported-Extension"),
+        407u32 => .Some("Invalid-Attribute-Value"),
+        501u32 => .Some("Administratively-Prohibited"),
+        502u32 => .Some("Request-Not-Routable"),
+        503u32 => .Some("Session-Context-Not-Found"),
+        504u32 => .Some("Session-Context-Not-Removable"),
+        505u32 => .Some("Other-Proxy-Processing-Error"),
+        506u32 => .Some("Resources-Unavailable"),
+        507u32 => .Some("Request-Initiated"),
+        508u32 => .Some("Multiple-Session-Selection-Unsupported"),
+        _ => .None,
+    }
+}
+
+/// Named integer decoding for well-known standard attributes.
+pub fn standard_enum_name(kind: u8, value: u32) -> Option<str> {
+    if kind == net.radius.ATTR_ERROR_CAUSE {
+        return error_cause_name(value)
+    }
+    if kind == net.radius.ATTR_SERVICE_TYPE {
+        return match value {
+            1u32 => .Some("Login-User"),
+            2u32 => .Some("Framed-User"),
+            3u32 => .Some("Callback-Login-User"),
+            4u32 => .Some("Callback-Framed-User"),
+            5u32 => .Some("Outbound-User"),
+            6u32 => .Some("Administrative-User"),
+            7u32 => .Some("NAS-Prompt-User"),
+            8u32 => .Some("Authenticate-Only"),
+            10u32 => .Some("Call-Check"),
+            17u32 => .Some("Authorize-Only"),
+            _ => .None,
+        }
+    }
+    if kind == net.radius.ATTR_FRAMED_PROTOCOL {
+        return match value {
+            1u32 => .Some("PPP"),
+            2u32 => .Some("SLIP"),
+            3u32 => .Some("ARAP"),
+            7u32 => .Some("MPP"),
+            _ => .None,
+        }
+    }
+    if kind == net.radius.ATTR_ACCT_STATUS_TYPE {
+        return match value {
+            1u32 => .Some("Start"),
+            2u32 => .Some("Stop"),
+            3u32 => .Some("Interim-Update"),
+            7u32 => .Some("Accounting-On"),
+            8u32 => .Some("Accounting-Off"),
+            _ => .None,
+        }
+    }
+    if kind == net.radius.ATTR_ACCT_TERMINATE_CAUSE {
+        return match value {
+            1u32 => .Some("User-Request"),
+            2u32 => .Some("Lost-Carrier"),
+            3u32 => .Some("Lost-Service"),
+            4u32 => .Some("Idle-Timeout"),
+            5u32 => .Some("Session-Timeout"),
+            6u32 => .Some("Admin-Reset"),
+            7u32 => .Some("Admin-Reboot"),
+            8u32 => .Some("Port-Error"),
+            9u32 => .Some("NAS-Error"),
+            10u32 => .Some("NAS-Request"),
+            11u32 => .Some("NAS-Reboot"),
+            15u32 => .Some("Service-Unavailable"),
+            18u32 => .Some("Host-Request"),
+            _ => .None,
+        }
+    }
+    if kind == net.radius.ATTR_NAS_PORT_TYPE {
+        return match value {
+            0u32 => .Some("Async"),
+            5u32 => .Some("Virtual"),
+            15u32 => .Some("Ethernet"),
+            18u32 => .Some("Wireless-Other"),
+            19u32 => .Some("Wireless-802.11"),
+            32u32 => .Some("PPPoEoA"),
+            33u32 => .Some("PPPoEoE"),
+            34u32 => .Some("PPPoEoVLAN"),
+            35u32 => .Some("PPPoEoQinQ"),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// Named integer decoding for known VSAs (6WIND RPF / Lawful Interception actions).
+pub fn vsa_enum_name(vendor_id: u32, vendor_type: u8, value: u32) -> Option<str> {
+    if vendor_id == VENDOR_6WIND && (vendor_type == SIXWIND_ATTR_IFACE_RPF || vendor_type == SIXWIND_ATTR_LI_ACTION) {
+        return match value {
+            0u32 => .Some("Disable"),
+            1u32 => .Some("Enable"),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// Parses a named or numeric integer value for a standard attribute.
+pub fn parse_standard_u32(kind: u8, raw: str) -> u32 fails { Error } {
+    let lower: str = ascii_lower(raw.trim())
+    if kind == net.radius.ATTR_SERVICE_TYPE {
+        match lower {
+            "login-user" | "login" => return 1u32,
+            "framed-user" | "framed" => return 2u32,
+            "callback-login-user" => return 3u32,
+            "callback-framed-user" => return 4u32,
+            "outbound-user" => return 5u32,
+            "administrative-user" | "admin" => return 6u32,
+            "nas-prompt-user" => return 7u32,
+            "authenticate-only" => return 8u32,
+            "call-check" => return 10u32,
+            "authorize-only" => return 17u32,
+            _ => (),
+        }
+    } else if kind == net.radius.ATTR_FRAMED_PROTOCOL {
+        match lower {
+            "ppp" => return 1u32,
+            "slip" => return 2u32,
+            "arap" => return 3u32,
+            "mpp" => return 7u32,
+            _ => (),
+        }
+    } else if kind == net.radius.ATTR_ACCT_STATUS_TYPE {
+        match lower {
+            "start" => return 1u32,
+            "stop" => return 2u32,
+            "interim" | "interim-update" | "alive" => return 3u32,
+            "on" | "accounting-on" => return 7u32,
+            "off" | "accounting-off" => return 8u32,
+            _ => (),
+        }
+    } else if kind == net.radius.ATTR_NAS_PORT_TYPE {
+        match lower {
+            "async" => return 0u32,
+            "virtual" => return 5u32,
+            "ethernet" => return 15u32,
+            "wireless-802.11" | "wifi" => return 19u32,
+            "pppoeoa" => return 32u32,
+            "pppoeoe" => return 33u32,
+            "pppoeovlan" => return 34u32,
+            "pppoeoqinq" => return 35u32,
+            _ => (),
+        }
+    }
+    parse_u32_strict(raw)?
+}
+
+/// Parses a named or numeric integer value for a known VSA.
+pub fn parse_vsa_u32(vendor_id: u32, vendor_type: u8, raw: str) -> u32 fails { Error } {
+    let lower: str = ascii_lower(raw.trim())
+    if vendor_id == VENDOR_6WIND && (vendor_type == SIXWIND_ATTR_IFACE_RPF || vendor_type == SIXWIND_ATTR_LI_ACTION) {
+        match lower {
+            "disable" | "disabled" | "off" | "false" => return 0u32,
+            "enable" | "enabled" | "on" | "true" => return 1u32,
+            _ => (),
+        }
+    }
+    parse_u32_strict(raw)?
+}
+
+/// Parses a decimal or `0x`-prefixed hexadecimal `u32`.
+pub fn parse_u32_strict(raw: str) -> u32 fails { Error } {
+    let clean: str = raw.trim()
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let bytes: Vec<u8> = hex_decode(clean)?
+        if bytes.len() == 0 || bytes.len() > 4 {
+            fail .ParseAttr { line: 0, detail: "hex integer '${raw}' must be 1..4 bytes" }
+        }
+        let acc: u32 = 0u32
+        for i in 0..bytes.len() {
+            acc = (acc << 8u32) | bytes[i].to_u32()
+        }
+        return acc
+    }
+    let val: u64 = std.num.parse_u64(clean) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail .ParseAttr { line: 0, detail: "invalid u32 value '${raw}'" }
+        }
+    }
+    if val > std.u32.MAX_U64 {
+        fail .ParseAttr { line: 0, detail: "integer '${raw}' exceeds u32 max" }
+    }
+    val.to_u32()
+}
+
+/// Parses an IPv6 CIDR prefix such as `2001:db8:cafe::/48` into `(prefix_len, Ipv6Addr)`.
+pub fn parse_ipv6_prefix(raw: str) -> (u8, std.sys.Ipv6Addr) fails { Error } {
+    let clean: str = raw.trim()
+    let slash: u64 = clean.find("/") catch {
+        NotFound {} => fail .ParseAttr { line: 0, detail: "IPv6 prefix '${raw}' must have /len (e.g. 2001:db8::/48)" }
+    }
+    let addr_text: str = clean[0..slash].clone()
+    let len_text: str = clean[slash + 1..clean.len()].clone()
+    let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse(addr_text) catch {
+        std.Malformed { .. } => fail .ParseAttr { line: 0, detail: "invalid IPv6 address '${addr_text}'" }
+    }
+    let plen: u64 = std.num.parse_u64(len_text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail .ParseAttr { line: 0, detail: "invalid IPv6 prefix length '${len_text}'" }
+        }
+    }
+    if plen > 128 {
+        fail .ParseAttr { line: 0, detail: "IPv6 prefix length ${plen} exceeds 128" }
+    }
+    (plen.to_u8(), ip)
+}
+
+/// Unquotes a double- or single-quoted string value (supporting `\"`, `\\`, `\n`, `\t`).
+pub fn unquote_value(raw: str) -> str fails { Error } {
+    let trimmed: str = raw.trim()
+    if trimmed.len() >= 2 && trimmed.byte(0) == '"' {
+        if trimmed.byte(trimmed.len() - 1) != '"' {
+            fail .ParseAttr { line: 0, detail: "unterminated double-quoted value '${raw}'" }
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len() - 2)
+        let i: u64 = 1
+        let end: u64 = trimmed.len() - 1
+        while i < end {
+            let b: u8 = trimmed.byte(i)
+            if b == '\\' && i + 1 < end {
+                let next: u8 = trimmed.byte(i + 1)
+                match next {
+                    '"' => out.push_byte('"'),
+                    '\\' => out.push_byte('\\'),
+                    'n' => out.push_byte('\n'),
+                    'r' => out.push_byte('\r'),
+                    't' => out.push_byte('\t'),
+                    other => {
+                        out.push_byte('\\')
+                        out.push_byte(other)
+                    },
+                }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return out.to_str() catch {
+            std.Malformed { .. } => fail .ParseAttr { line: 0, detail: "invalid UTF-8 in '${raw}'" }
+        }
+    }
+    if trimmed.len() >= 2 && trimmed.byte(0) == '\'' {
+        if trimmed.byte(trimmed.len() - 1) != '\'' {
+            fail .ParseAttr { line: 0, detail: "unterminated single-quoted value '${raw}'" }
+        }
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    trimmed
+}
+
+/// Encodes raw bytes for a typed value (used for both standard attributes and VSAs).
+priv fn encode_typed_bytes(kind: ValueKind, raw: str, enum_standard: Option<u8>, enum_vsa: Option<(u32, u8)>) -> Vec<u8> fails { Error } {
+    let val: str = unquote_value(raw)?
+    match kind {
+        .Text => std.bytes.of_str(val),
+        .U32 => {
+            let num: u32 = if enum_standard is .Some(sk) {
+                parse_standard_u32(sk, val)?
+            } else if enum_vsa is .Some((vid, vt)) {
+                parse_vsa_u32(vid, vt, val)?
+            } else {
+                parse_u32_strict(val)?
+            }
+            let out: Vec<u8> = Vec.filled(4, 0u8)
+            std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, num)
+            out
+        },
+        .Ipv4 => {
+            let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(val) catch {
+                std.Malformed { .. } => fail .ParseAttr { line: 0, detail: "invalid IPv4 address '${val}'" }
+            }
+            let octs: [u8; 4] = ip.octets()
+            let out: Vec<u8> = Vec.with_capacity(4)
+            for i in 0..4u64 { out.push(octs[i]) }
+            out
+        },
+        .Ipv6 => {
+            let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse(val) catch {
+                std.Malformed { .. } => fail .ParseAttr { line: 0, detail: "invalid IPv6 address '${val}'" }
+            }
+            let octs: [u8; 16] = ip.octets()
+            let out: Vec<u8> = Vec.with_capacity(16)
+            for i in 0..16u64 { out.push(octs[i]) }
+            out
+        },
+        .Ipv6Prefix => {
+            let (plen, ip) = parse_ipv6_prefix(val)?
+            let attr: net.radius.Attribute = net.radius.Attribute.ipv6_prefix(0u8, plen, ip)
+            attr.value
+        },
+        .Octets => {
+            let trimmed: str = raw.trim()
+            if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+                hex_decode(trimmed)?
+            } else {
+                std.bytes.of_str(val)
+            }
+        },
+    }
+}
+
+/// Parses an explicit typed value prefix such as `u32:100`, `ip4:10.0.0.1`, `ip6:::1`, `hex:deadbeef`, `str:foo`.
+priv fn split_explicit_type(raw: str) -> Option<(ValueKind, str)> {
+    let t: str = raw.trim()
+    if t.starts_with("str:") { return .Some((.Text, t[4..t.len()].clone())) }
+    if t.starts_with("text:") { return .Some((.Text, t[5..t.len()].clone())) }
+    if t.starts_with("u32:") { return .Some((.U32, t[4..t.len()].clone())) }
+    if t.starts_with("int:") { return .Some((.U32, t[4..t.len()].clone())) }
+    if t.starts_with("ip4:") { return .Some((.Ipv4, t[4..t.len()].clone())) }
+    if t.starts_with("ipv4:") { return .Some((.Ipv4, t[5..t.len()].clone())) }
+    if t.starts_with("ip6:") { return .Some((.Ipv6, t[4..t.len()].clone())) }
+    if t.starts_with("ipv6:") { return .Some((.Ipv6, t[5..t.len()].clone())) }
+    if t.starts_with("ip6prefix:") { return .Some((.Ipv6Prefix, t[10..t.len()].clone())) }
+    if t.starts_with("hex:") { return .Some((.Octets, "0x${t[4..t.len()]}")) }
+    .None
+}
+
+/// Parses one `--vsa <vendor>:<type>=[fmt:]<value>` specification into a Type-26 VSA.
+pub fn parse_vsa_spec(spec: str) -> net.radius.Attribute fails { Error } {
+    let eq: u64 = spec.find("=") catch {
+        NotFound {} => fail .ParseAttr { line: 0, detail: "VSA '${spec}' must have form <vendor>:<type>=<value>" }
+    }
+    let lhs: str = spec[0..eq].trim()
+    let rhs: str = spec[eq + 1..spec.len()].trim()
+    let colon: u64 = lhs.find(":") catch {
+        NotFound {} => fail .ParseAttr { line: 0, detail: "VSA '${spec}' missing ':type' before '='" }
+    }
+    let vendor_tok: str = lhs[0..colon].trim()
+    let type_tok: str = lhs[colon + 1..lhs.len()].trim()
+    let vendor_id: u32 = parse_vendor_id(vendor_tok)?
+    let vtype_u64: u64 = std.num.parse_u64(type_tok) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail .ParseAttr { line: 0, detail: "invalid VSA attribute type '${type_tok}'" }
+        }
+    }
+    if vtype_u64 > 255 {
+        fail .ParseAttr { line: 0, detail: "VSA attribute type ${vtype_u64} exceeds 255" }
+    }
+    let vendor_type: u8 = vtype_u64.to_u8()
+
+    let payload: Vec<u8> = match split_explicit_type(rhs) {
+        .Some((vk, inner)) => encode_typed_bytes(vk, inner, .None, .Some((vendor_id, vendor_type)))?,
+        .None => match lookup_vsa_by_id(vendor_id, vendor_type) {
+            .Some(def) => encode_typed_bytes(def.value_kind, rhs, .None, .Some((vendor_id, vendor_type)))?,
+            .None => if rhs.starts_with("0x") || rhs.starts_with("0X") {
+                hex_decode(rhs)?
+            } else {
+                std.bytes.of_str(unquote_value(rhs)?)
+            },
+        },
+    }
+    net.radius.Attribute.vsa(vendor_id, vendor_type, payload.view_of()) catch {
+        e => fail .Radius(e)
+    }
+}
+
+/// Parses one `Name = Value` or `Name += Value` attribute assignment.
+/// Supports standard names, known Cisco/6WIND VSA names, `Attr-<N>`, and `VSA-<vendor>-<type>`.
+pub fn parse_attr_assignment(input: str) -> net.radius.Attribute fails { Error } {
+    let trimmed: str = input.trim()
+    let eq: u64 = trimmed.find("=") catch {
+        NotFound {} => fail .ParseAttr { line: 0, detail: "expected 'Name = Value', got '${trimmed}'" }
+    }
+    let name_end: u64 = if eq > 0 && (trimmed.byte(eq - 1) == '+' || trimmed.byte(eq - 1) == ':') {
+        eq - 1
+    } else {
+        eq
+    }
+    let name: str = trimmed[0..name_end].trim()
+    let rhs: str = trimmed[eq + 1..trimmed.len()].trim()
+    if name.len() == 0 {
+        fail .ParseAttr { line: 0, detail: "empty attribute name in '${trimmed}'" }
+    }
+
+    // Standard dictionary lookup
+    if lookup_standard_by_name(name) is .Some(def) {
+        let payload: Vec<u8> = match split_explicit_type(rhs) {
+            .Some((vk, inner)) => encode_typed_bytes(vk, inner, .Some(def.kind), .None)?,
+            .None => encode_typed_bytes(def.value_kind, rhs, .Some(def.kind), .None)?,
+        }
+        return net.radius.Attribute { kind: def.kind, value: move payload }
+    }
+
+    // Known VSA lookup (Cisco-AVPair, 6WIND-limit, etc.)
+    if lookup_vsa_by_name(name) is .Some(vdef) {
+        let payload: Vec<u8> = match split_explicit_type(rhs) {
+            .Some((vk, inner)) => encode_typed_bytes(vk, inner, .None, .Some((vdef.vendor_id, vdef.vendor_type)))?,
+            .None => encode_typed_bytes(vdef.value_kind, rhs, .None, .Some((vdef.vendor_id, vdef.vendor_type)))?,
+        }
+        return net.radius.Attribute.vsa(vdef.vendor_id, vdef.vendor_type, payload.view_of()) catch {
+            e => fail .Radius(e)
+        }
+    }
+
+    // Generic `Attr-<N>` numeric standard attribute
+    let lower: str = ascii_lower(name)
+    if lower.starts_with("attr-") {
+        let num_str: str = lower[5..lower.len()].clone()
+        let num: u64 = std.num.parse_u64(num_str) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                fail .ParseAttr { line: 0, detail: "invalid numeric attribute '${name}'" }
+            }
+        }
+        if num > 255 {
+            fail .ParseAttr { line: 0, detail: "attribute number ${num} exceeds 255" }
+        }
+        let payload: Vec<u8> = match split_explicit_type(rhs) {
+            .Some((vk, inner)) => encode_typed_bytes(vk, inner, .None, .None)?,
+            .None => if rhs.starts_with("0x") || rhs.starts_with("0X") {
+                hex_decode(rhs)?
+            } else {
+                std.bytes.of_str(unquote_value(rhs)?)
+            },
+        }
+        return net.radius.Attribute { kind: num.to_u8(), value: move payload }
+    }
+
+    // Generic `vsa:<vendor>:<type> = <value>` form inside attribute files
+    if lower.starts_with("vsa:") {
+        let rest: str = name[4..name.len()].clone()
+        return parse_vsa_spec("${rest}=${rhs}")?
+    }
+
+    fail .ParseAttr { line: 0, detail: "unknown RADIUS attribute '${name}' (use 'radcli dict', 'Attr-<N>=...', or '--vsa <vendor>:<type>=...')" }
+}
+
+/// Strips an unquoted trailing `#` comment from a line in an attribute file.
+priv fn strip_comment(line: str) -> str {
+    let in_double: bool = false
+    let in_single: bool = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if b == '\\' && in_double && i + 1 < line.len() {
+            i += 2
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '#' && !in_double && !in_single {
+            return line[0..i].trim()
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+/// Parses multi-line `radclient`-compatible attribute text (`Name = Value`, `Name += Value`,
+/// `#` comments, optional trailing commas).
+pub fn parse_attr_lines(text: str) -> Vec<net.radius.Attribute> fails { Error } {
+    let out: Vec<net.radius.Attribute> = []
+    let lines: Vec<str> = text.lines()
+    for idx in 0..lines.len() {
+        let cleaned: str = strip_comment(lines[idx])
+        if cleaned.len() == 0 { continue }
+        let entry: str = if cleaned.ends_with(",") {
+            cleaned[0..cleaned.len() - 1].trim()
+        } else {
+            cleaned
+        }
+        if entry.len() == 0 { continue }
+        let attr: net.radius.Attribute = parse_attr_assignment(entry) catch {
+            Error.ParseAttr { detail, .. } => fail .ParseAttr { line: idx + 1, detail },
+            other => fail other,
+        }
+        out.push(move attr)
+    }
+    out
+}
+
+/// Formats an RFC 3162 / 4818 IPv6 prefix byte slice (`reserved:1, prefix_len:1, prefix:0..16`).
+pub fn format_ipv6_prefix(data: [u8]) -> Option<str> {
+    if data.len() < 2 || data.len() > 18 { return .None }
+    let plen: u8 = data[1]
+    if plen > 128u8 { return .None }
+    let octs: [u8; 16] = [0u8; 16]
+    let copy_len: u64 = data.len() - 2
+    for i in 0..copy_len {
+        octs[i] = data[2 + i]
+    }
+    let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(octs)
+    .Some("${ip.text()}/${plen}")
+}
+
+priv fn is_printable_ascii(data: [u8]) -> bool {
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        if b < 0x20u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+priv fn format_typed_value(
+    kind: ValueKind,
+    data: [u8],
+    enum_standard: Option<u8>,
+    enum_vsa: Option<(u32, u8)>,
+) -> (str, str) {
+    match kind {
+        .Text => match (try std.text.from_utf8_slice(data)).ok() {
+            .Some(text) => ("string", text),
+            .None => ("octets", "0x${hex_encode(data)}"),
+        },
+        .U32 => if data.len() == 4 {
+            let v: u32 = std.bytes.load_u32_be(data, 0)
+            let named: Option<str> = if enum_standard is .Some(sk) {
+                standard_enum_name(sk, v)
+            } else if enum_vsa is .Some((vid, vt)) {
+                vsa_enum_name(vid, vt, v)
+            } else {
+                .None
+            }
+            match named {
+                .Some(label) => ("u32", "${v} (${label})"),
+                .None => ("u32", "${v}"),
+            }
+        } else {
+            ("octets", "0x${hex_encode(data)}")
+        },
+        .Ipv4 => if data.len() == 4 {
+            ("ipv4", std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 0)).text())
+        } else {
+            ("octets", "0x${hex_encode(data)}")
+        },
+        .Ipv6 => if data.len() == 16 {
+            let octs: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 { octs[i] = data[i] }
+            ("ipv6", std.sys.Ipv6Addr.from_octets(octs).text())
+        } else {
+            ("octets", "0x${hex_encode(data)}")
+        },
+        .Ipv6Prefix => match format_ipv6_prefix(data) {
+            .Some(text) => ("ipv6-prefix", text),
+            .None => ("octets", "0x${hex_encode(data)}"),
+        },
+        .Octets => ("octets", "0x${hex_encode(data)}"),
+    }
+}
+
+/// Display options for formatting one RADIUS attribute.
+@derive(std.Eq, std.Show, Copy)
+pub struct FormatOptions {
+    pub include_hex: bool = false,
+    pub redact_secret: bool = false,
+}
+
+/// Formats one RADIUS attribute into a structured display & JSON record.
+pub fn format_attribute(attr: net.radius.Attribute, options: FormatOptions) -> FormattedAttr {
+    let raw_hex: Option<str> = if options.include_hex {
+        .Some(hex_encode(attr.value.view_of()))
+    } else {
+        .None
+    }
+
+    if attr.kind == net.radius.ATTR_VENDOR_SPECIFIC {
+        if (try attr.as_vsa()).ok() is .Some(vsa) {
+            let vname: Option<str> = vendor_name(vsa.vendor_id)
+            match lookup_vsa_by_id(vsa.vendor_id, vsa.vendor_type) {
+                .Some(def) => {
+                    let (vtype, val) = format_typed_value(
+                        def.value_kind,
+                        vsa.value.view_of(),
+                        .None,
+                        .Some((vsa.vendor_id, vsa.vendor_type)),
+                    )
+                    return FormattedAttr {
+                        name: def.name,
+                        kind: attr.kind,
+                        value_type: vtype,
+                        vendor_id: .Some(vsa.vendor_id),
+                        vendor_name: .Some(def.vendor_name),
+                        vendor_type: .Some(vsa.vendor_type),
+                        value: val,
+                        hex: raw_hex,
+                    }
+                },
+                .None => {
+                    let (vtype, val) = if vsa.value.len() > 0 && is_printable_ascii(vsa.value.view_of()) {
+                        match (try std.text.from_utf8_slice(vsa.value.view_of())).ok() {
+                            .Some(text) => ("string", text),
+                            .None => ("octets", "0x${hex_encode(vsa.value.view_of())}"),
+                        }
+                    } else {
+                        ("octets", "0x${hex_encode(vsa.value.view_of())}")
+                    }
+                    let label: str = match vname {
+                        .Some(vn) => "${vn}-Attr-${vsa.vendor_type}",
+                        .None => "VSA-${vsa.vendor_id}-${vsa.vendor_type}",
+                    }
+                    return FormattedAttr {
+                        name: label,
+                        kind: attr.kind,
+                        value_type: vtype,
+                        vendor_id: .Some(vsa.vendor_id),
+                        vendor_name: vname,
+                        vendor_type: .Some(vsa.vendor_type),
+                        value: val,
+                        hex: raw_hex,
+                    }
+                },
+            }
+        }
+    }
+
+    if options.redact_secret && attr.kind == net.radius.ATTR_USER_PASSWORD {
+        return FormattedAttr {
+            name: "User-Password",
+            kind: attr.kind,
+            value_type: "redacted",
+            value: "<PAP encrypted ${attr.value.len()} bytes>",
+            hex: raw_hex,
+        }
+    }
+
+    if attr.kind == net.radius.ATTR_CLASS && attr.value.len() > 0 && is_printable_ascii(attr.value.view_of()) {
+        if (try std.text.from_utf8_slice(attr.value.view_of())).ok() is .Some(text) {
+            return FormattedAttr {
+                name: "Class",
+                kind: attr.kind,
+                value_type: "octets",
+                value: "\"${text}\" (0x${hex_encode(attr.value.view_of())})",
+                hex: raw_hex,
+            }
+        }
+    }
+
+    match lookup_standard_by_id(attr.kind) {
+        .Some(def) => {
+            let (vtype, val) = format_typed_value(def.value_kind, attr.value.view_of(), .Some(def.kind), .None)
+            FormattedAttr {
+                name: def.name,
+                kind: attr.kind,
+                value_type: vtype,
+                value: val,
+                hex: raw_hex,
+            }
+        },
+        .None => FormattedAttr {
+            name: "Attr-${attr.kind}",
+            kind: attr.kind,
+            value_type: "octets",
+            value: "0x${hex_encode(attr.value.view_of())}",
+            hex: raw_hex,
+        },
+    }
+}
+
+/// Extracts a human-readable `Error-Cause` string from `packet`, if present.
+pub fn packet_error_cause(packet: net.radius.Packet) -> Option<str> {
+    let .Some(attr) = packet.find_attr(net.radius.ATTR_ERROR_CAUSE) else { return .None }
+    let .Some(code) = (try attr.as_u32()).ok() else { return .None }
+    match error_cause_name(code) {
+        .Some(name) => .Some("${code} (${name})"),
+        .None => .Some("${code}"),
+    }
+}
+
+priv fn value_kind_label(vk: ValueKind) -> str {
+    match vk {
+        .Text => "string",
+        .U32 => "u32",
+        .Ipv4 => "ipv4",
+        .Ipv6 => "ipv6",
+        .Ipv6Prefix => "ipv6-prefix",
+        .Octets => "octets",
+    }
+}
+
+/// Renders the built-in RADIUS dictionary and BNG preset table for `radcli dict [filter]`.
+pub fn render_dictionary(filter: str) -> str {
+    let needle: str = ascii_lower(filter.trim())
+    let std_lines: Vec<str> = []
+    for def in standard_attributes() {
+        let line: str = "  ${def.kind}\t${def.name} (${value_kind_label(def.value_kind)})\n"
+        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+            std_lines.push(line)
+        }
+    }
+    let vsa_lines: Vec<str> = []
+    for vdef in vsa_attributes() {
+        let line: str = "  ${vdef.vendor_id}:${vdef.vendor_type}\t${vdef.name} [${vdef.vendor_name}] (${value_kind_label(vdef.value_kind)})\n"
+        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+            vsa_lines.push(line)
+        }
+    }
+    let preset_lines: Vec<str> = []
+    for line in preset_help_lines() {
+        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+            preset_lines.push("  ${line}\n")
+        }
+    }
+
+    let out: str = ""
+    if std_lines.len() > 0 {
+        out.push("=== Standard RADIUS Attributes (RFC 2865/2866/2869/3162/4818/5176/6911) ===\n")
+        for i in 0..std_lines.len() { out.push(std_lines[i]) }
+    }
+    if vsa_lines.len() > 0 {
+        if out.len() > 0 { out.push("\n") }
+        out.push("=== Vendor-Specific Attributes (Cisco ASR 9000 IOS-XR BNG & 6WIND VSR vBNG) ===\n")
+        for i in 0..vsa_lines.len() { out.push(vsa_lines[i]) }
+    }
+    if preset_lines.len() > 0 {
+        if out.len() > 0 { out.push("\n") }
+        out.push("=== BNG CoA Presets (--preset <spec>) ===\n")
+        for i in 0..preset_lines.len() { out.push(preset_lines[i]) }
+    }
+    if out.len() == 0 {
+        out.push("No dictionary entries or presets match '${filter}'.\n")
+    }
+    out
+}

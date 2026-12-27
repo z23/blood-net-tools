@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "net.radius"
+      url: "https://github.com/z23/blood-net.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.5.0"
+      commit: "904f8b7733b255540413b31f84d51e5e985a7eff"
+      hash: "blake3:66ed3fe52bd0216aae195235f89c22cbec872ab116a63c40c3964790f47216de"
+      path: "pkg/radius"
+      caps: [.Net, .Random]
+    }
+  ]
+}

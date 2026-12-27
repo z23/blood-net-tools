@@ -1,0 +1,455 @@
+/// Unit, in-memory CLI, and live UDP loopback integration tests for `radcli`.
+namespace radcli
+
+test "dictionary round-trips standard RFC, Cisco ASR 9k, and 6WIND VSR attributes" {
+    let user_attr: net.radius.Attribute = parse_attr_assignment("User-Name = \"alice@isp.net\"")?
+    assert user_attr.kind == net.radius.ATTR_USER_NAME
+    let fmt_user: FormattedAttr = format_attribute(user_attr, FormatOptions {})
+    assert fmt_user.name == "User-Name"
+    assert fmt_user.value_type == "string"
+    assert fmt_user.value == "alice@isp.net"
+
+    let svc_attr: net.radius.Attribute = parse_attr_assignment("service-type = Framed-User")?
+    assert svc_attr.as_u32()? == 2u32
+    let fmt_svc: FormattedAttr = format_attribute(svc_attr, FormatOptions {})
+    assert fmt_svc.value == "2 (Framed-User)"
+
+    let cause_attr: net.radius.Attribute = net.radius.Attribute.u32(net.radius.ATTR_ERROR_CAUSE, 503u32)
+    let fmt_cause: FormattedAttr = format_attribute(cause_attr, FormatOptions {})
+    assert fmt_cause.value == "503 (Session-Context-Not-Found)"
+
+    let pd_attr: net.radius.Attribute = parse_attr_assignment("Delegated-IPv6-Prefix = 2001:db8:cafe::/48")?
+    assert pd_attr.kind == net.radius.ATTR_DELEGATED_IPV6_PREFIX
+    let fmt_pd: FormattedAttr = format_attribute(pd_attr, FormatOptions {})
+    assert fmt_pd.value == "2001:db8:cafe::/48"
+
+    let cisco_attr: net.radius.Attribute = parse_attr_assignment("Cisco-AVPair += \"subscriber:command=account-logoff\"")?
+    let cisco_vsa: net.radius.Vsa = cisco_attr.as_vsa()?
+    assert cisco_vsa.vendor_id == net.radius.VENDOR_CISCO
+    assert cisco_vsa.vendor_type == CISCO_ATTR_AVPAIR
+    let fmt_cisco: FormattedAttr = format_attribute(cisco_attr, FormatOptions {})
+    assert fmt_cisco.name == "Cisco-AVPair"
+    assert fmt_cisco.vendor_name == .Some("Cisco")
+    assert fmt_cisco.value == "subscriber:command=account-logoff"
+
+    let limit_attr: net.radius.Attribute = parse_attr_assignment("6WIND-limit = \"out=500 500 500 500 mbps\"")?
+    let limit_vsa: net.radius.Vsa = limit_attr.as_vsa()?
+    assert limit_vsa.vendor_id == VENDOR_6WIND
+    assert limit_vsa.vendor_type == SIXWIND_ATTR_LIMIT
+    let fmt_limit: FormattedAttr = format_attribute(limit_attr, FormatOptions {})
+    assert fmt_limit.name == "6WIND-limit"
+    assert fmt_limit.vendor_name == .Some("6WIND")
+    assert fmt_limit.value == "out=500 500 500 500 mbps"
+
+    let rpf_attr: net.radius.Attribute = parse_attr_assignment("6WIND-iface-rpf = disable")?
+    let fmt_rpf: FormattedAttr = format_attribute(rpf_attr, FormatOptions {})
+    assert fmt_rpf.value == "0 (Disable)"
+}
+
+test "VSA specs and radclient-style multi-line attribute files parse cleanly" {
+    let v1: net.radius.Attribute = parse_vsa_spec("6wind:24=GOLD_500M")?
+    assert v1.as_vsa()?.vendor_id == VENDOR_6WIND
+    assert v1.as_vsa()?.vendor_type == SIXWIND_ATTR_QOS_TEMPLATE
+    assert format_attribute(v1, FormatOptions {}).value == "GOLD_500M"
+
+    let v2: net.radius.Attribute = parse_vsa_spec("4874:1=str:erx-profile")?
+    let f2: FormattedAttr = format_attribute(v2, FormatOptions {})
+    assert f2.vendor_name == .Some("Juniper-ERX")
+    assert f2.value == "erx-profile"
+
+    let v3: net.radius.Attribute = parse_vsa_spec("cisco:252=hex:04000000")?
+    let f3: FormattedAttr = format_attribute(v3, FormatOptions {})
+    assert f3.name == "Cisco-Command-Code"
+    assert f3.value == "0x04000000"
+
+    let script: str = "# Cisco ASR 9k subscriber CoA payload\nAcct-Session-Id = \"0000ABCD\",\nFramed-IP-Address = 100.64.1.10 # inline comment\nCisco-AVPair += \"ip:sub-qos-policy-out=TIER_500M#1\"\n6WIND-LI-Action = Enable\n"
+    let parsed: Vec<net.radius.Attribute> = parse_attr_lines(script)?
+    assert parsed.len() == 4
+    assert parsed[0].as_str()? == "0000ABCD"
+    assert parsed[1].as_ipv4()? == std.sys.Ipv4Addr.from_octets([100, 64, 1, 10])
+    assert format_attribute(parsed[2], FormatOptions {}).value == "ip:sub-qos-policy-out=TIER_500M#1"
+    assert format_attribute(parsed[3], FormatOptions {}).value == "1 (Enable)"
+}
+
+test "Cisco ASR 9000 and 6WIND VSR CoA presets expand and validate" {
+    let logoff: Vec<net.radius.Attribute> = expand_preset("asr9k-logoff")?
+    assert logoff.len() == 1
+    assert format_attribute(logoff[0], FormatOptions {}).value == "subscriber:command=account-logoff"
+
+    let reauth: Vec<net.radius.Attribute> = expand_preset("asr9k-reauth:last")?
+    assert reauth.len() == 2
+    assert format_attribute(reauth[0], FormatOptions {}).value == "subscriber:command=reauthenticate"
+    assert format_attribute(reauth[1], FormatOptions {}).value == "subscriber:reauthenticate-type=last"
+
+    let act: Vec<net.radius.Attribute> = expand_preset("asr9k-activate:IPV6_TURBO")?
+    assert act.len() == 2
+    assert format_attribute(act[0], FormatOptions {}).value == "subscriber:command=activate-service"
+    assert format_attribute(act[1], FormatOptions {}).value == "subscriber:service-name=IPV6_TURBO"
+
+    let qos_both: Vec<net.radius.Attribute> = expand_preset("asr9k-qos:100M_IN:500M_OUT")?
+    assert qos_both.len() == 2
+    assert format_attribute(qos_both[0], FormatOptions {}).value == "ip:sub-qos-policy-in=100M_IN"
+    assert format_attribute(qos_both[1], FormatOptions {}).value == "ip:sub-qos-policy-out=500M_OUT"
+
+    let qos_out_only: Vec<net.radius.Attribute> = expand_preset("asr9k-qos:-:1G_OUT")?
+    assert qos_out_only.len() == 1
+    assert format_attribute(qos_out_only[0], FormatOptions {}).value == "ip:sub-qos-policy-out=1G_OUT"
+
+    let sw_limit: Vec<net.radius.Attribute> = expand_preset("6wind-limit:in=50 50 50 50 mbps")?
+    assert sw_limit.len() == 1
+    assert format_attribute(sw_limit[0], FormatOptions {}).name == "6WIND-limit"
+    assert format_attribute(sw_limit[0], FormatOptions {}).value == "in=50 50 50 50 mbps"
+
+    let sw_li: Vec<net.radius.Attribute> = expand_preset("6wind-li:enable:77:198.51.100.5:9001")?
+    assert sw_li.len() == 4
+    assert format_attribute(sw_li[0], FormatOptions {}).value == "1 (Enable)"
+    assert format_attribute(sw_li[1], FormatOptions {}).value == "77"
+    assert format_attribute(sw_li[2], FormatOptions {}).value == "198.51.100.5"
+    assert format_attribute(sw_li[3], FormatOptions {}).value == "9001"
+
+    let bad_limit = try expand_preset("6wind-limit:bogus=10 10 10 10 mbps")
+    assert bad_limit.is_err()
+}
+
+test "target host:port splitting and RFC 2865 CHAP digest" {
+    let (h1, p1) = split_host_port("198.51.100.1", 3799u16, .None)?
+    assert h1 == "198.51.100.1" && p1 == 3799u16
+
+    let (h2, p2) = split_host_port("198.51.100.1:1700", 3799u16, .None)?
+    assert h2 == "198.51.100.1" && p2 == 1700u16
+
+    let (h3, p3) = split_host_port("[2001:db8::1]:1700", 3799u16, .None)?
+    assert h3 == "2001:db8::1" && p3 == 1700u16
+
+    let (h4, p4) = split_host_port("2001:db8::1", 3799u16, .Some(1812u16))?
+    assert h4 == "2001:db8::1" && p4 == 1812u16
+
+    // RFC 2865 §5.3 CHAP-Password = chap_id || MD5(chap_id || password || challenge)
+    let chal: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let attrs: Vec<net.radius.Attribute> = build_chap_attrs(7u8, "hunter2", chal)?
+    assert attrs.len() == 2
+    assert attrs[0].kind == net.radius.ATTR_CHAP_PASSWORD
+    assert attrs[0].value.len() == 17
+    assert attrs[0].value[0] == 7u8
+    assert attrs[1].kind == ATTR_CHAP_CHALLENGE
+    assert attrs[1].value.len() == 4
+
+    let expected_input: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected_input.push_byte(7u8)
+    expected_input.push_str("hunter2")
+    expected_input.push_bytes(chal)
+    let expected_md5: [u8; 16] = std.crypto.md5(expected_input.view_of())
+    for i in 0..16u64 {
+        assert attrs[0].value[1 + i] == expected_md5[i]
+    }
+}
+
+test "in-memory CLI handles dry-run JSON, MemFs files, stdin, DNS, and mock CoA/NAK" {
+    let mock_rules: Vec<net.radius.MockRule> = [
+        net.radius.MockRule {
+            code: .Some(.CoaRequest),
+            response: net.radius.Packet {
+                code: .CoaAck,
+                id: 0u8,
+                attrs: [net.radius.Attribute.text(net.radius.ATTR_REPLY_MESSAGE, "QoS updated")],
+            },
+        },
+        net.radius.MockRule {
+            code: .Some(.DisconnectRequest),
+            response: net.radius.Packet {
+                code: .DisconnectNak,
+                id: 0u8,
+                attrs: [net.radius.Attribute.u32(net.radius.ATTR_ERROR_CAUSE, 503u32)],
+            },
+        },
+    ]
+
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Dns.Memory,
+        std.sys.Random.Live,
+        std.sys.Clock.Fixed,
+        net.radius.Radius.Mock(mock_rules),
+    } {
+        std.sys.DnsTable.set("asr9k-bng.lab", ["198.51.100.1"])
+        std.sys.Env.Test.set("RADIUS_SECRET", "bng-shared-key")
+
+        // 1. Dry-run JSON preview (Cisco ASR 9k QoS CoA)
+        let rc_dry: u8 = run_cli([
+            "coa",
+            "asr9k-bng.lab:1700",
+            "--session-id", "00001234",
+            "--preset", "asr9k-qos:100M_IN:500M_OUT",
+            "--id", "42",
+            "--dry-run",
+            "--json",
+            "--hex",
+        ])
+        assert rc_dry == EXIT_OK
+        let dry_out: str = std.sys.Stdio.Capture.stdout_text()?
+        let decoded: ExchangeReport = std.json.decode<ExchangeReport>(dry_out)?
+        assert decoded.dry_run
+        assert decoded.ok
+        assert decoded.target == "198.51.100.1:1700"
+        assert decoded.request.id == 42u8
+        assert decoded.request.attributes.len() == 3
+        assert decoded.request.attributes[1].name == "Cisco-AVPair"
+        assert decoded.request.hex is .Some(_)
+
+        // 2. Mock CoA-ACK using env secret + DNS resolution + file input via MemFs
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.write("/coa.attrs", std.bytes.of_str("Acct-Session-Id = \"SESS-99\"\n6WIND-qos-template-name = \"GOLD_500M\"\n"))?
+        let rc_ack: u8 = run_cli(["coa", "asr9k-bng.lab", "-f", "/coa.attrs"])
+        assert rc_ack == EXIT_OK
+        let ack_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert ack_out.contains("RESULT OK")
+        assert ack_out.contains("CoA-ACK")
+        assert ack_out.contains("QoS updated")
+
+        // 3. Mock Disconnect-NAK via stdin with Error-Cause = 503 -> exit code 2
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("Acct-Session-Id = \"MISSING-01\"\n")
+        let rc_nak: u8 = run_cli(["pod", "asr9k-bng.lab", "--stdin"])
+        assert rc_nak == EXIT_REJECTED
+        let nak_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert nak_out.contains("Disconnect-NAK")
+        assert nak_out.contains("503 (Session-Context-Not-Found)")
+
+        // 4. Safety guard: empty disconnect without --allow-empty fails with EXIT_USAGE
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_empty: u8 = run_cli(["disconnect", "198.51.100.1"])
+        assert rc_empty == EXIT_USAGE
+        let err_out: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("requires at least one session attribute")
+    }
+}
+
+priv fn serve_fake_aaa(srv_fd: std.os.Fd, secret: str) -> u8 needs { std.sys.Net } fails { Error } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(net.radius.MAX_PACKET_LEN)
+    for _ in 0..4u64 {
+        buffer.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buffer, net.radius.MAX_PACKET_LEN) catch {
+            e => fail .Io("aaa recv_from: ${e}")
+        }
+        let req: net.radius.Packet = net.radius.decode_request(buffer.view_of(), secret, true) catch {
+            e => fail .Radius(e)
+        }
+        let reply: net.radius.Packet = match req.code {
+            .StatusServer => net.radius.Packet {
+                code: .AccessAccept,
+                id: req.id,
+                attrs: [net.radius.Attribute.text(net.radius.ATTR_REPLY_MESSAGE, "AAA alive")],
+            },
+            .AccessRequest => {
+                let ok_auth: bool = if req.find_attr(net.radius.ATTR_USER_PASSWORD) is .Some(pw_attr) {
+                    let plain: Vec<u8> = net.radius.pap_reveal_password(pw_attr.value.view_of(), secret, req.authenticator) catch {
+                        e => fail .Radius(e)
+                    }
+                    let text: str = std.text.from_utf8_slice(plain.view_of()) catch {
+                        std.Malformed { .. } => fail .Io("non-utf8 PAP password")
+                    }
+                    text == "s3cr3t!"
+                } else if req.find_attr(net.radius.ATTR_CHAP_PASSWORD) is .Some(chap_pw) {
+                    let chal: Vec<u8> = match req.find_attr(ATTR_CHAP_CHALLENGE) {
+                        .Some(c) => c.value.clone(),
+                        .None => {
+                            let fallback: Vec<u8> = Vec.with_capacity(16)
+                            for i in 0..16u64 { fallback.push(req.authenticator[i]) }
+                            fallback
+                        },
+                    }
+                    let check_in: std.bytes.Bytes = std.bytes.Bytes.new()
+                    check_in.push_byte(chap_pw.value[0])
+                    check_in.push_str("chap-pass")
+                    check_in.push_bytes(chal.view_of())
+                    let want: [u8; 16] = std.crypto.md5(check_in.view_of())
+                    std.crypto.ct_eq(chap_pw.value.view_of()[1..17], want)
+                } else {
+                    false
+                }
+                if ok_auth {
+                    let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:4200::") catch {
+                        std.Malformed { .. } => std.sys.Ipv6Addr.LOCALHOST
+                    }
+                    net.radius.Packet {
+                        code: .AccessAccept,
+                        id: req.id,
+                        attrs: [
+                            net.radius.Attribute.ipv4(net.radius.ATTR_FRAMED_IP_ADDRESS, std.sys.Ipv4Addr.from_octets([100, 64, 55, 7])),
+                            net.radius.Attribute.ipv6_prefix(net.radius.ATTR_DELEGATED_IPV6_PREFIX, 56u8, v6),
+                            cisco_avpair("ip:sub-qos-policy-out=FIBER_1G")?,
+                            sixwind_str_vsa(SIXWIND_ATTR_QOS_TEMPLATE, "FIBER_1G")?,
+                        ],
+                    }
+                } else {
+                    net.radius.Packet {
+                        code: .AccessReject,
+                        id: req.id,
+                        attrs: [net.radius.Attribute.text(net.radius.ATTR_REPLY_MESSAGE, "Bad credentials")],
+                    }
+                }
+            },
+            _ => net.radius.Packet { code: .AccessReject, id: req.id },
+        }
+        let out_wire: Vec<u8> = net.radius.encode_response(reply, req.authenticator, secret, true) catch {
+            e => fail .Radius(e)
+        }
+        let _ = std.sys.Net.send_to(srv_fd, info.addr, out_wire.view_of()) catch {
+            e => fail .Io("aaa send_to: ${e}")
+        }
+    }
+    0u8
+}
+
+test "live UDP loopback AAA server verifies PAP, CHAP, and RFC 5997 Status-Server" {
+    provide { std.sys.Host, net.radius.Radius.Live, std.tasks.PoolTasks } {
+        let secret: str = "live-aaa-secret"
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let srv_port: u16 = std.sys.Net.local_port(srv_fd)?
+        let target: str = "127.0.0.1:${srv_port}"
+
+        scope {
+            let srv_task = fork { serve_fake_aaa(srv_fd, secret)? }
+
+            let client_res = try {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Env.Test.set("RADIUS_SECRET", secret)
+
+                    // 1. PAP Access-Request -> Access-Accept with IPv4, IPv6 PD, Cisco & 6WIND VSAs
+                    let rc_pap: u8 = run_cli(["auth", target.clone(), "--user", "alice@isp.net", "--password", "s3cr3t!", "--nas-id", "bng-syd-01"])
+                    assert rc_pap == EXIT_OK
+                    let pap_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert pap_out.contains("Access-Accept")
+                    assert pap_out.contains("100.64.55.7")
+                    assert pap_out.contains("2001:db8:4200::/56")
+                    assert pap_out.contains("Cisco-AVPair")
+                    assert pap_out.contains("6WIND-qos-template-name")
+
+                    // 2. CHAP Access-Request with correct password -> Access-Accept
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_chap_ok: u8 = run_cli(["auth", target.clone(), "--user", "bob@isp.net", "--password", "chap-pass", "--chap"])
+                    assert rc_chap_ok == EXIT_OK
+                    let chap_ok_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert chap_ok_out.contains("Access-Accept")
+                    assert chap_ok_out.contains("100.64.55.7")
+
+                    // 3. CHAP Access-Request with wrong password -> Access-Reject (exit code 2)
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_chap: u8 = run_cli(["auth", target.clone(), "--user", "bob@isp.net", "--password", "wrong-pw", "--chap"])
+                    assert rc_chap == EXIT_REJECTED
+                    let chap_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert chap_out.contains("Access-Reject")
+                    assert chap_out.contains("Bad credentials")
+
+                    // 4. RFC 5997 Status-Server -> Access-Accept (JSON)
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_status: u8 = run_cli(["status", target.clone(), "--json"])
+                    assert rc_status == EXIT_OK
+                    let status_json: str = std.sys.Stdio.Capture.stdout_text()?
+                    let status_res = try std.json.decode<ExchangeReport>(status_json)
+                    assert status_res is .Ok(status_rep) && status_rep.ok && status_rep.response is .Some(r) && r.message_authenticator
+                }
+            }
+
+            let _ = srv_task.join()?
+            client_res?
+        }
+    }
+}
+
+priv fn serve_fake_bng(bng_fd: std.os.Fd, secret: str) -> u8 needs { std.sys.Net } fails { Error } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(net.radius.MAX_PACKET_LEN)
+    for _ in 0..2u64 {
+        buffer.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(bng_fd, mut buffer, net.radius.MAX_PACKET_LEN) catch {
+            e => fail .Io("bng recv_from: ${e}")
+        }
+        let req: net.radius.Packet = net.radius.decode_request(buffer.view_of(), secret, false) catch {
+            e => fail .Radius(e)
+        }
+        let sess_id: str = match req.find_attr(net.radius.ATTR_ACCT_SESSION_ID) {
+            .Some(a) => a.as_str() catch { std.Malformed { .. } => fail .Io("non-utf8 session id") },
+            .None => "",
+        }
+        let reply: net.radius.Packet = if req.code is .CoaRequest {
+            assert sess_id == "0000A1B2"
+            assert req.find_attr(net.radius.ATTR_EVENT_TIMESTAMP) is .Some(_)
+            assert req.find_vsa(net.radius.VENDOR_CISCO, CISCO_ATTR_AVPAIR) is .Some(_)
+            assert req.find_vsa(VENDOR_6WIND, SIXWIND_ATTR_LIMIT) is .Some(_)
+            net.radius.Packet {
+                code: .CoaAck,
+                id: req.id,
+                attrs: [net.radius.Attribute.text(net.radius.ATTR_REPLY_MESSAGE, "Session updated")],
+            }
+        } else {
+            assert req.code is .DisconnectRequest
+            assert sess_id == "NO-SUCH-SESS"
+            net.radius.Packet {
+                code: .DisconnectNak,
+                id: req.id,
+                attrs: [net.radius.Attribute.u32(net.radius.ATTR_ERROR_CAUSE, 503u32)],
+            }
+        }
+        let out_wire: Vec<u8> = net.radius.encode_response(reply, req.authenticator, secret, false) catch {
+            e => fail .Radius(e)
+        }
+        let _ = std.sys.Net.send_to(bng_fd, info.addr, out_wire.view_of()) catch {
+            e => fail .Io("bng send_to: ${e}")
+        }
+    }
+    0u8
+}
+
+test "live UDP loopback BNG handles Cisco ASR 9k + 6WIND CoA-ACK and Disconnect-NAK" {
+    provide { std.sys.Host, net.radius.Radius.Live, std.tasks.PoolTasks } {
+        let secret: str = "bng-coa-secret"
+        let bng_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move bng_fd)
+        let bng_port: u16 = std.sys.Net.local_port(bng_fd)?
+        let target: str = "127.0.0.1:${bng_port}"
+
+        scope {
+            let bng_task = fork { serve_fake_bng(bng_fd, secret)? }
+
+            let client_res = try {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    // 1. Live CoA-Request with Event-Timestamp + Cisco ASR 9k & 6WIND presets -> CoA-ACK
+                    let rc_coa: u8 = run_cli([
+                        "coa",
+                        target.clone(),
+                        "--secret", secret.clone(),
+                        "--session-id", "0000A1B2",
+                        "--event-timestamp",
+                        "--preset", "asr9k-qos-out:TIER_1G",
+                        "--preset", "6wind-limit:out=1000 1000 1000 1000 mbps",
+                        "--show-request",
+                    ])
+                    assert rc_coa == EXIT_OK
+                    let coa_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert coa_out.contains("RESULT OK")
+                    assert coa_out.contains("CoA-ACK")
+                    assert coa_out.contains("Event-Timestamp")
+
+                    // 2. Live Disconnect-Request for missing session -> Disconnect-NAK with Error-Cause 503
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_pod: u8 = run_cli([
+                        "disconnect",
+                        target.clone(),
+                        "--secret", secret.clone(),
+                        "--session-id", "NO-SUCH-SESS",
+                    ])
+                    assert rc_pod == EXIT_REJECTED
+                    let pod_out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert pod_out.contains("Disconnect-NAK")
+                    assert pod_out.contains("503 (Session-Context-Not-Found)")
+                }
+            }
+
+            let _ = bng_task.join()?
+            client_res?
+        }
+    }
+}

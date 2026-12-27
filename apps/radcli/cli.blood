@@ -1,0 +1,643 @@
+/// Command-line argument parsing, target resolution, CHAP/PAP assembly, and RADIUS execution.
+namespace radcli
+
+priv fn take_flag_value(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() {
+        fail .Usage("flag '${flag}' requires a value")
+    }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let val: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail .Usage("invalid integer for ${flag}: '${raw}'")
+        }
+    }
+    if val == 0 || val > 65535 {
+        fail .Usage("${flag} must be between 1 and 65535, got '${raw}'")
+    }
+    val.to_u16()
+}
+
+priv fn parse_u8_flag(raw: str, flag: str) -> u8 fails { Error } {
+    let val: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail .Usage("invalid integer for ${flag}: '${raw}'")
+        }
+    }
+    if val > 255 {
+        fail .Usage("${flag} must be between 0 and 255, got '${raw}'")
+    }
+    val.to_u8()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let val: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail .Usage("invalid integer for ${flag}: '${raw}'")
+        }
+    }
+    if val > std.u32.MAX_U64 {
+        fail .Usage("${flag} exceeds u32 max: '${raw}'")
+    }
+    val.to_u32()
+}
+
+priv fn parse_octets_or_text(raw: str) -> Vec<u8> fails { Error } {
+    let trimmed: str = raw.trim()
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        hex_decode(trimmed)?
+    } else {
+        std.bytes.of_str(trimmed)
+    }
+}
+
+/// Parses command-line arguments (`std.os.args()`) into a [[CliConfig]].
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 {
+        return CliConfig { command: .Help }
+    }
+    let first: str = ascii_lower(args[0])
+    let command: Command = match first {
+        "auth" | "access" => .Auth,
+        "coa" => .Coa,
+        "disconnect" | "pod" | "dm" => .Disconnect,
+        "acct" | "accounting" => .Acct,
+        "status" | "ping" => .Status,
+        "dict" | "dictionary" => .Dict,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected auth, coa, disconnect, acct, status, dict, help)"),
+    }
+
+    let config: CliConfig = CliConfig { command }
+    if command is .Dict {
+        if args.len() > 1 {
+            if args[1] == "-h" || args[1] == "--help" {
+                return CliConfig { command: .Help }
+            }
+            config.dict_filter = args[1].clone()
+        }
+        return config
+    }
+
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-s" || tok == "--secret" {
+            config.secret_source = .Inline(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--secret-env" {
+            config.secret_source = .EnvVar(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "-u" || tok == "--user" {
+            config.username = .Some(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "-p" || tok == "--password" {
+            config.password_source = .Inline(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--password-env" {
+            config.password_source = .EnvVar(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--chap" {
+            config.auth_mode = .Chap
+            i += 1
+        } else if tok == "--pap" {
+            config.auth_mode = .Pap
+            i += 1
+        } else if tok == "--no-password" || tok == "--mac-auth" {
+            config.auth_mode = .None
+            i += 1
+        } else if tok == "--chap-challenge" {
+            config.auth_mode = .Chap
+            config.chap_challenge_hex = .Some(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--port" {
+            config.port_override = .Some(parse_u16_flag(take_flag_value(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--id" {
+            config.packet_id = .Some(parse_u8_flag(take_flag_value(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_flag_value(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--attempts" {
+            let n: u8 = parse_u8_flag(take_flag_value(args, i, tok)?, tok)?
+            if n == 0u8 { fail .Usage("--attempts must be at least 1") }
+            config.attempts = n
+            i += 2
+        } else if tok == "--message-auth" {
+            config.message_auth = .Require
+            i += 1
+        } else if tok == "--no-message-auth" {
+            config.message_auth = .Disable
+            i += 1
+        } else if tok == "--event-timestamp" {
+            config.add_event_timestamp = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--show-request" {
+            config.show_request = true
+            i += 1
+        } else if tok == "--allow-empty" {
+            config.allow_empty = true
+            i += 1
+        } else if tok == "--session-id" {
+            let v: str = take_flag_value(args, i, tok)?
+            config.inline_attrs.push(net.radius.Attribute.text(net.radius.ATTR_ACCT_SESSION_ID, v))
+            i += 2
+        } else if tok == "--framed-ip" {
+            let v: str = take_flag_value(args, i, tok)?
+            let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(v) catch {
+                std.Malformed { .. } => fail .Usage("invalid IPv4 address for --framed-ip: '${v}'")
+            }
+            config.inline_attrs.push(net.radius.Attribute.ipv4(net.radius.ATTR_FRAMED_IP_ADDRESS, ip))
+            i += 2
+        } else if tok == "--framed-v6-prefix" {
+            let v: str = take_flag_value(args, i, tok)?
+            let (plen, ip) = parse_ipv6_prefix(v)?
+            config.inline_attrs.push(net.radius.Attribute.ipv6_prefix(net.radius.ATTR_FRAMED_IPV6_PREFIX, plen, ip))
+            i += 2
+        } else if tok == "--delegated-v6-prefix" {
+            let v: str = take_flag_value(args, i, tok)?
+            let (plen, ip) = parse_ipv6_prefix(v)?
+            config.inline_attrs.push(net.radius.Attribute.ipv6_prefix(net.radius.ATTR_DELEGATED_IPV6_PREFIX, plen, ip))
+            i += 2
+        } else if tok == "--calling-station" {
+            let v: str = take_flag_value(args, i, tok)?
+            config.inline_attrs.push(net.radius.Attribute.text(net.radius.ATTR_CALLING_STATION_ID, v))
+            i += 2
+        } else if tok == "--called-station" {
+            let v: str = take_flag_value(args, i, tok)?
+            config.inline_attrs.push(net.radius.Attribute.text(net.radius.ATTR_CALLED_STATION_ID, v))
+            i += 2
+        } else if tok == "--nas-ip" {
+            let v: str = take_flag_value(args, i, tok)?
+            let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(v) catch {
+                std.Malformed { .. } => fail .Usage("invalid IPv4 address for --nas-ip: '${v}'")
+            }
+            config.inline_attrs.push(net.radius.Attribute.ipv4(net.radius.ATTR_NAS_IP_ADDRESS, ip))
+            i += 2
+        } else if tok == "--nas-v6" {
+            let v: str = take_flag_value(args, i, tok)?
+            let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse(v) catch {
+                std.Malformed { .. } => fail .Usage("invalid IPv6 address for --nas-v6: '${v}'")
+            }
+            config.inline_attrs.push(net.radius.Attribute.ipv6(net.radius.ATTR_NAS_IPV6_ADDRESS, ip))
+            i += 2
+        } else if tok == "--nas-id" {
+            let v: str = take_flag_value(args, i, tok)?
+            config.inline_attrs.push(net.radius.Attribute.text(net.radius.ATTR_NAS_IDENTIFIER, v))
+            i += 2
+        } else if tok == "--nas-port-id" {
+            let v: str = take_flag_value(args, i, tok)?
+            config.inline_attrs.push(net.radius.Attribute.text(net.radius.ATTR_NAS_PORT_ID, v))
+            i += 2
+        } else if tok == "--class" {
+            let v: str = take_flag_value(args, i, tok)?
+            let bytes: Vec<u8> = parse_octets_or_text(v)?
+            config.inline_attrs.push(net.radius.Attribute { kind: net.radius.ATTR_CLASS, value: move bytes })
+            i += 2
+        } else if tok == "--state" {
+            let v: str = take_flag_value(args, i, tok)?
+            let bytes: Vec<u8> = parse_octets_or_text(v)?
+            config.inline_attrs.push(net.radius.Attribute { kind: net.radius.ATTR_STATE, value: move bytes })
+            i += 2
+        } else if tok == "--service-type" {
+            let v: str = take_flag_value(args, i, tok)?
+            let num: u32 = parse_standard_u32(net.radius.ATTR_SERVICE_TYPE, v)?
+            config.inline_attrs.push(net.radius.Attribute.u32(net.radius.ATTR_SERVICE_TYPE, num))
+            i += 2
+        } else if tok == "--acct-status" {
+            let v: str = take_flag_value(args, i, tok)?
+            let num: u32 = parse_standard_u32(net.radius.ATTR_ACCT_STATUS_TYPE, v)?
+            config.inline_attrs.push(net.radius.Attribute.u32(net.radius.ATTR_ACCT_STATUS_TYPE, num))
+            i += 2
+        } else if tok == "--preset" {
+            config.presets.push(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "-a" || tok == "--attr" {
+            config.raw_attr_specs.push(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--vsa" {
+            config.raw_vsa_specs.push(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "-f" || tok == "--file" {
+            config.attr_input = .File(take_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--stdin" {
+            config.attr_input = .Stdin
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'radcli help' for usage)")
+        } else if config.target.len() == 0 {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected positional argument '${tok}' (target already set to '${config.target}')")
+        }
+    }
+
+    if config.target.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires a target host[:port]")
+    }
+    config
+}
+
+/// Splits a target string (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6`)
+/// into `(host, port)`.
+pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
+    let trimmed: str = target.trim()
+    if trimmed.len() == 0 {
+        fail .Usage("empty target address")
+    }
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch {
+            NotFound {} => fail .Usage("unclosed '[' in target '${target}'")
+        }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' {
+                fail .Usage("expected ':port' after ']' in target '${target}'")
+            }
+            let port_str: str = trimmed[close + 2..trimmed.len()].clone()
+            parsed_port = .Some(parse_u16_flag(port_str, "target port")?)
+        }
+    } else {
+        // Count colons: 0 => bare host/IPv4, 1 => host:port, >=2 => unbracketed IPv6 literal
+        let colons: u64 = 0
+        let first_colon: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first_colon = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first_colon].clone()
+            let port_str: str = trimmed[first_colon + 1..trimmed.len()].clone()
+            parsed_port = .Some(parse_u16_flag(port_str, "target port")?)
+        } else {
+            host = trimmed
+        }
+    }
+
+    if host.len() == 0 {
+        fail .Usage("missing host in target '${target}'")
+    }
+    let port: u16 = match port_override {
+        .Some(p) => p,
+        .None => parsed_port ?? default_port,
+    }
+    (host, port)
+}
+
+/// Resolves `target` into a concrete `std.sys.SocketAddr`, avoiding DNS for IP literals.
+pub fn resolve_target(
+    target: str,
+    default_port: u16,
+    port_override: Option<u16>,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    let (host, port) = split_host_port(target, default_port, port_override)?
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let resolved: Vec<str> = std.sys.Dns.resolve(host) catch {
+        e => fail .Resolve { host: host.clone(), detail: "${e}" }
+    }
+    if resolved.len() == 0 {
+        fail .Resolve { host: host.clone(), detail: "resolver returned no addresses" }
+    }
+    std.sys.SocketAddr.parse_ip(resolved[0], port) catch {
+        std.Malformed { .. } => fail .Resolve {
+            host: host.clone(),
+            detail: "resolver returned invalid address '${resolved[0]}'",
+        }
+    }
+}
+
+/// Resolves the RADIUS shared secret from CLI flags or environment variables.
+pub fn resolve_secret(config: CliConfig) -> str needs { std.sys.Env } fails { Error } {
+    match config.secret_source {
+        .Inline(secret) => {
+            if secret.len() == 0 { fail .SecretMissing("empty shared secret") }
+            secret.clone()
+        },
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(val) if val.len() > 0 => val,
+            _ => if config.run_mode is .DryRun {
+                "dry-run-secret"
+            } else {
+                fail .SecretMissing("environment variable '${name}' is unset or empty")
+            },
+        },
+        .DefaultEnv => match std.sys.Env.var("RADIUS_SECRET") {
+            .Some(val) if val.len() > 0 => val,
+            _ => if config.run_mode is .DryRun {
+                "dry-run-secret"
+            } else {
+                fail .SecretMissing("shared secret required: pass --secret, --secret-env <VAR>, or set RADIUS_SECRET")
+            },
+        },
+    }
+}
+
+priv fn resolve_password(source: PasswordSource) -> Option<str> needs { std.sys.Env } fails { Error } {
+    match source {
+        .None => .None,
+        .Inline(pw) => .Some(pw.clone()),
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(val) => .Some(val),
+            .None => fail .Usage("password environment variable '${name}' is not set"),
+        },
+    }
+}
+
+/// Computes RFC 2865 §5.3 CHAP attributes: `CHAP-Password` (Type 3) and `CHAP-Challenge` (Type 60).
+pub fn build_chap_attrs(
+    chap_id: u8,
+    password: str,
+    challenge: [u8],
+) -> Vec<net.radius.Attribute> fails { Error } {
+    if challenge.len() == 0 || challenge.len() > 253 {
+        fail .Usage("CHAP challenge must be 1..253 bytes")
+    }
+    let pw_bytes: [u8] = password
+    let md5_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + pw_bytes.len() + challenge.len())
+    md5_in.push_byte(chap_id)
+    md5_in.push_bytes(pw_bytes)
+    md5_in.push_bytes(challenge)
+    let digest: [u8; 16] = std.crypto.md5(md5_in.view_of())
+
+    let chap_val: Vec<u8> = Vec.with_capacity(17)
+    chap_val.push(chap_id)
+    for i in 0..16u64 { chap_val.push(digest[i]) }
+
+    [
+        net.radius.Attribute { kind: net.radius.ATTR_CHAP_PASSWORD, value: move chap_val },
+        net.radius.Attribute.bytes(ATTR_CHAP_CHALLENGE, challenge),
+    ]
+}
+
+/// Decides whether `Message-Authenticator` (Type 80) is required for `config`.
+pub fn should_use_message_auth(config: CliConfig) -> bool {
+    match config.message_auth {
+        .Require => true,
+        .Disable => false,
+        .Auto => config.command is .Auth | .Status,
+    }
+}
+
+priv fn request_code_for(command: Command) -> net.radius.Code {
+    match command {
+        .Auth => .AccessRequest,
+        .Coa => .CoaRequest,
+        .Disconnect => .DisconnectRequest,
+        .Acct => .AccountingRequest,
+        .Status => .StatusServer,
+        .Dict | .Help => .StatusServer,
+    }
+}
+
+priv fn random_u8() -> u8 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(1) catch {
+        e => fail .Radius(.RandomFailed(e))
+    }
+    if raw.len() == 0 { 1u8 } else { raw[0] }
+}
+
+/// Serializes any decoded RADIUS packet verbatim (preserving its header & authenticator)
+/// for `--hex` inspection.
+pub fn serialize_packet_raw(packet: net.radius.Packet) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(packet.code.to_u8())
+    out.push_byte(packet.id)
+    out.push_u16_be(0u16)
+    out.push_bytes(packet.authenticator)
+    for i in 0..packet.attrs.len() {
+        out.push_byte(packet.attrs[i].kind)
+        out.push_byte((packet.attrs[i].value.len() + 2).to_u8())
+        out.push_bytes(packet.attrs[i].value.view_of())
+    }
+    let total: u64 = out.len()
+    let vec: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    std.bytes.store_u16_be_slice(mut vec.slice_mut(0, 4), 2, total.to_u16())
+    vec
+}
+
+priv fn append_attrs(mut dst: Vec<net.radius.Attribute>, src: Vec<net.radius.Attribute>) {
+    for i in 0..src.len() {
+        dst.push(net.radius.Attribute {
+            kind: src[i].kind,
+            value: src[i].value.clone(),
+        })
+    }
+}
+
+/// Assembles the outgoing RADIUS request packet and its signed wire representation.
+pub fn build_request(
+    config: CliConfig,
+    secret: str,
+) -> (net.radius.Packet, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { Error } {
+    let code: net.radius.Code = request_code_for(config.command)
+    let pkt_id: u8 = match config.packet_id {
+        .Some(id) => id,
+        .None => random_u8()?,
+    }
+    let req_auth: [u8; 16] = if code.uses_md5_request_auth() {
+        [0u8; 16]
+    } else {
+        net.radius.random_authenticator() catch { e => fail .Radius(e) }
+    }
+
+    let attrs: Vec<net.radius.Attribute> = []
+
+    if config.username is .Some(user) {
+        attrs.push(net.radius.Attribute.text(net.radius.ATTR_USER_NAME, user))
+    }
+
+    if config.command is .Auth {
+        let maybe_pw: Option<str> = resolve_password(config.password_source)?
+        match config.auth_mode {
+            .Pap => if maybe_pw is .Some(pw) {
+                let hidden: Vec<u8> = net.radius.pap_hide_password(pw, secret, req_auth) catch {
+                    e => fail .Radius(e)
+                }
+                attrs.push(net.radius.Attribute { kind: net.radius.ATTR_USER_PASSWORD, value: move hidden })
+            },
+            .Chap => {
+                let .Some(pw) = maybe_pw else {
+                    fail .Usage("--chap requires --password or --password-env")
+                }
+                let challenge: Vec<u8> = match config.chap_challenge_hex {
+                    .Some(hex_str) => hex_decode(hex_str)?,
+                    .None => std.sys.Random.bytes(16) catch { e => fail .Radius(.RandomFailed(e)) },
+                }
+                let chap_attrs: Vec<net.radius.Attribute> = build_chap_attrs(pkt_id, pw, challenge.view_of())?
+                append_attrs(mut attrs, chap_attrs)
+            },
+            .None => (),
+        }
+    }
+
+    append_attrs(mut attrs, config.inline_attrs)
+
+    if config.add_event_timestamp {
+        let secs_i64: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let secs: u32 = if secs_i64 < 0i64 { 0u32 } else { secs_i64.to_u32() }
+        attrs.push(net.radius.Attribute.u32(net.radius.ATTR_EVENT_TIMESTAMP, secs))
+    }
+
+    for i in 0..config.presets.len() {
+        let expanded: Vec<net.radius.Attribute> = expand_preset(config.presets[i])?
+        append_attrs(mut attrs, expanded)
+    }
+
+    for i in 0..config.raw_attr_specs.len() {
+        attrs.push(parse_attr_assignment(config.raw_attr_specs[i])?)
+    }
+
+    for i in 0..config.raw_vsa_specs.len() {
+        attrs.push(parse_vsa_spec(config.raw_vsa_specs[i])?)
+    }
+
+    match config.attr_input {
+        .None => (),
+        .File(path) => {
+            let text: str = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, path: err_path } => fail .Io("failed to read '${err_path}': ${kind}"),
+                std.Malformed { .. } => fail .Io("attribute file '${path}' is not valid UTF-8"),
+            }
+            let parsed: Vec<net.radius.Attribute> = parse_attr_lines(text)?
+            append_attrs(mut attrs, parsed)
+        },
+        .Stdin => {
+            let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1_048_576u64) catch {
+                std.sys.IoError { kind, .. } => fail .Io("failed to read stdin: ${kind}")
+            }
+            let text: str = raw.to_str() catch {
+                std.Malformed { .. } => fail .Io("stdin is not valid UTF-8")
+            }
+            let parsed: Vec<net.radius.Attribute> = parse_attr_lines(text)?
+            append_attrs(mut attrs, parsed)
+        },
+    }
+
+    if (config.command is .Coa | .Disconnect) && attrs.len() == 0 && !config.allow_empty {
+        fail .Usage("${config.command.label()} requires at least one session attribute (--session-id, --framed-ip, --user, --preset, -a, -f, or --stdin); pass --allow-empty to override")
+    }
+
+    let packet: net.radius.Packet = net.radius.Packet { code, id: pkt_id, authenticator: req_auth, attrs }
+    let include_ma: bool = should_use_message_auth(config)
+    let wire: Vec<u8> = net.radius.encode_request(packet, secret, include_ma) catch {
+        e => fail .Radius(e)
+    }
+    (packet, wire)
+}
+
+priv fn summarize_packet(
+    packet: net.radius.Packet,
+    wire_bytes: [u8],
+    has_ma: bool,
+    options: FormatOptions,
+) -> PacketSummary {
+    let formatted: Vec<FormattedAttr> = Vec.with_capacity(packet.attrs.len())
+    for i in 0..packet.attrs.len() {
+        formatted.push(format_attribute(packet.attrs[i], options))
+    }
+    PacketSummary {
+        code: code_label(packet.code),
+        code_num: packet.code.to_u8(),
+        id: packet.id,
+        bytes: wire_bytes.len(),
+        message_authenticator: has_ma,
+        attributes: formatted,
+        hex: if options.include_hex { .Some(hex_encode(wire_bytes)) } else { .None },
+    }
+}
+
+/// Executes a parsed [[CliConfig]] (either `--dry-run` preview or live RADIUS UDP exchange).
+pub fn execute(
+    config: CliConfig,
+) -> ExchangeReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Random, std.sys.Clock, net.radius.Radius } fails { Error } {
+    let server: std.sys.SocketAddr = resolve_target(
+        config.target,
+        config.command.default_port(),
+        config.port_override,
+    )?
+    let secret: str = resolve_secret(config)?
+    let include_ma: bool = should_use_message_auth(config)
+    let (request_pkt, request_wire) = build_request(config, secret)?
+
+    let req_opts: FormatOptions = FormatOptions {
+        include_hex: config.show_hex,
+        redact_secret: !config.show_hex,
+    }
+    let req_summary: PacketSummary = summarize_packet(
+        request_pkt,
+        request_wire.view_of(),
+        include_ma || request_pkt.has_message_authenticator(),
+        req_opts,
+    )
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: true,
+            ok: true,
+            request: req_summary,
+        }
+    }
+
+    let client_options: net.radius.ClientOptions = net.radius.ClientOptions {
+        server,
+        secret,
+        timeout_ms: config.timeout_ms,
+        attempts: config.attempts,
+        require_message_authenticator: include_ma,
+    }
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let reply_pkt: net.radius.Packet = net.radius.Radius.exchange(client_options, request_pkt) catch {
+        e => fail .Radius(e)
+    }
+    let elapsed_ns: u64 = std.sys.Clock.now() - started_ns
+    let rtt_us: u64 = elapsed_ns / 1000u64
+
+    let reply_wire: Vec<u8> = serialize_packet_raw(reply_pkt)
+    let resp_opts: FormatOptions = FormatOptions {
+        include_hex: config.show_hex,
+        redact_secret: false,
+    }
+    let resp_summary: PacketSummary = summarize_packet(
+        reply_pkt,
+        reply_wire.view_of(),
+        reply_pkt.has_message_authenticator(),
+        resp_opts,
+    )
+
+    ExchangeReport {
+        command: config.command.label(),
+        target: server.text(),
+        dry_run: false,
+        ok: is_positive_reply(config.command, reply_pkt.code),
+        rtt_us: .Some(rtt_us),
+        error_cause: packet_error_cause(reply_pkt),
+        request: req_summary,
+        response: .Some(resp_summary),
+    }
+}
