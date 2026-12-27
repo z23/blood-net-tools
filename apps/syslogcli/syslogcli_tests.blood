@@ -1,0 +1,60 @@
+/// Unit decode, dry-run, and live UDP loopback RFC 5424/3164 Syslog tests for `syslogcli`.
+namespace syslogcli
+
+test "syslogcli decodes RFC 5424/3164 and ships/filters messages over live UDP loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.syslog.Syslog.Live } {
+        // 1. Offline decode of Cisco IOS-style RFC 3164 + RFC 5424 with SD
+        provide { std.sys.Stdio.Capture } {
+            let bsd: str = "<189>Oct 11 22:14:15 core-rtr1 bgpd[42]: %BGP-5-ADJCHANGE: neighbor 198.51.100.1 Up"
+            assert run_cli(["decode", bsd]) == EXIT_OK
+            let txt1: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt1.contains("local7.notice")
+            assert txt1.contains("core-rtr1")
+            assert txt1.contains("ADJCHANGE")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["send", "192.0.2.10:514", "link flap", "--facility", "local7", "--severity", "warning", "--sd", "origin@32473:router=bng01,vrf=inet", "--dry-run", "--hex"]) == EXIT_OK
+            let txt2: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt2.contains("[dry-run]")
+            assert txt2.contains("origin@32473")
+            assert txt2.contains("hex:")
+        }
+
+        // 2. Live UDP loopback send + filtered listen (drops debug, delivers warning)
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx_fd)
+        let port: u16 = std.sys.Net.local_port(rx_fd)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let sender = fork {
+                provide { std.sys.Stdio.Capture } {
+                    let rc1: u8 = run_cli(["send", target.clone(), "noisy debug", "--severity", "debug"])
+                    assert rc1 == EXIT_OK
+                    let rc2: u8 = run_cli(["send", target.clone(), "BGP session reset", "--facility", "local7", "--severity", "warning", "--hostname", "bng01", "--sd", "origin@32473:vrf=inet"])
+                    assert rc2 == EXIT_OK
+                }
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig {
+                        command: .Listen,
+                        min_severity: .Some(.Warning),
+                        max_messages: 1u64,
+                        timeout_ms: 5000u32,
+                        output_format: .Json,
+                    }
+                    let n: u64 = run_syslog_collector(rx_fd, cfg)?
+                    assert n == 1u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("BGP session reset")
+                    assert out.contains("origin@32473")
+                    assert !out.contains("noisy debug")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}

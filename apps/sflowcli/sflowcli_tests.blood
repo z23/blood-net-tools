@@ -1,0 +1,102 @@
+/// Unit decode and live UDP loopback sFlow v5 collector tests for `sflowcli`.
+namespace sflowcli
+
+priv fn build_sample_eth_ipv4_tcp() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Dst MAC (6) + Src MAC (6)
+    b.push_bytes([0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55])
+    b.push_bytes([0x66u8, 0x77, 0x88, 0x99, 0xaa, 0xbb])
+    // 802.1Q VLAN 100 + Ethertype IPv4 (0x0800)
+    b.push_u16_be(0x8100u16)
+    b.push_u16_be(100u16)
+    b.push_u16_be(0x0800u16)
+    // IPv4 header (20 bytes): ver=4/ihl=5, len=40, proto=6 (TCP), src=198.51.100.1, dst=203.0.113.8
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x28, 0x00, 0x01, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00])
+    b.push_bytes([198u8, 51, 100, 1])
+    b.push_bytes([203u8, 0, 113, 8])
+    // TCP header (20 bytes): sport=51234, dport=443, flags=0x10 (ACK)
+    b.push_u16_be(51234u16)
+    b.push_u16_be(443u16)
+    b.push_u32_be(1u32)
+    b.push_u32_be(1u32)
+    b.push_bytes([0x50u8, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00])
+    b.into_vec()
+}
+
+test "sflowcli decodes sampled Ethernet/IPv4/TCP headers, BGP gateway, and interface counters over live UDP" {
+    let dg: net.sflow.Datagram = net.sflow.Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])),
+        sub_agent_id: 0u32,
+        sequence_number: 7u32,
+        uptime_ms: 900_000u32,
+        samples: [
+            .Flow {
+                sequence_number: 1u32, source_id_type: 0u32, source_id_index: 10u32,
+                sampling_rate: 1000u32, sample_pool: 1000u32, drops: 0u32,
+                input_if: 10u32, output_if: 20u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
+                        frame_length: 1500u32, stripped: 4u32,
+                        header: build_sample_eth_ipv4_tcp(),
+                    },
+                    .ExtendedGateway {
+                        next_hop: .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 254])),
+                        my_as: 65001u32, src_as: 65001u32, src_peer_as: 65002u32,
+                        dst_as_path: [65002u32, 13335u32],
+                        communities: [(65001u32 << 16) | 100u32],
+                        local_pref: 150u32,
+                    },
+                ],
+            },
+            .Counter {
+                sequence_number: 2u32, source_id_type: 0u32, source_id_index: 10u32,
+                records: [
+                    .GenericInterface(net.sflow.InterfaceCounters {
+                        if_index: 10u32, if_speed: 100_000_000_000u64, if_status: 3u32,
+                        in_octets: 987654321u64, out_octets: 123456789u64,
+                    }),
+                ],
+            },
+        ],
+    }
+    let wire: Vec<u8> = net.sflow.encode_datagram(dg)
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Offline hex decode
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_encode(wire.view_of())]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("vlan=100 198.51.100.1:51234 -> 203.0.113.8:443 TCP(6)")
+            assert txt.contains("as_path=[65002 13335]")
+            assert txt.contains("comm=65001:100")
+            assert txt.contains("speed=100G status=up/up")
+        }
+
+        // 2. Live UDP loopback collector
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx_fd)
+        let port: u16 = std.sys.Net.local_port(rx_fd)?
+
+        scope {
+            let sender = fork {
+                let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move tx_fd)
+                std.sys.Net.send_to(tx_fd, std.sys.SocketAddr.localhost(port), wire.view_of())?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig { command: .Listen, max_datagrams: 1u64, timeout_ms: 5000u32, output_format: .Json }
+                    let n: u64 = run_sflow_collector(rx_fd, cfg)?
+                    assert n == 1u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("192.0.2.1")
+                    assert out.contains("198.51.100.1:51234 -> 203.0.113.8:443")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}

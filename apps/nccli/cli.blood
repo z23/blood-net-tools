@@ -1,0 +1,532 @@
+/// CLI parsing, RPC assembly, NETCONF 1.0/1.1 execution, formatting, and help for `nccli`.
+namespace nccli
+
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+pub fn ascii_lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn hex_encode(data: [u8]) -> str {
+    let out: str = std.text.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
+        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+    }
+    out
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
+    n.to_u32()
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u32 = parse_u32_flag(raw, flag)?
+    if n == 0u32 || n > 65535u32 { fail .Usage("${flag} must be 1..65535") }
+    n.to_u16()
+}
+
+priv fn parse_datastore(raw: str, flag: str) -> net.netconf.Datastore fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "running" => .Running,
+        "candidate" => .Candidate,
+        "startup" => .Startup,
+        _ => fail .Usage("${flag} must be running, candidate, or startup (got '${raw}')"),
+    }
+}
+
+pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fails { Error } {
+    let trimmed: str = target.trim()
+    if trimmed.len() == 0 { fail .Usage("empty target host") }
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '[' in '${target}'") }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
+            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "port")?)
+        }
+    } else {
+        let colons: u64 = 0
+        let first: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first].clone()
+            parsed_port = .Some(parse_u16_flag(trimmed[first + 1..trimmed.len()].clone(), "port")?)
+        } else {
+            host = trimmed
+        }
+    }
+    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? net.netconf.PORT_SSH }
+    (host, port)
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let command: Command = match ascii_lower(args[0]) {
+        "caps" | "capabilities" | "hello" => .Caps,
+        "get" => .Get,
+        "get-config" | "getconfig" => .GetConfig,
+        "edit-config" | "edit" => .EditConfig,
+        "validate" => .Validate,
+        "commit" => .Commit,
+        "discard" | "discard-changes" => .Discard,
+        "lock" => .Lock,
+        "unlock" => .Unlock,
+        "rpc" => .Rpc,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected caps, get, get-config, edit-config, validate, commit, discard, lock, unlock, rpc, help)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-u" || tok == "--user" {
+            config.user = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "-i" || tok == "--identity" {
+            config.identity_file = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--port" {
+            config.port_override = .Some(parse_u16_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--insecure-host-key" {
+            config.strict_host_key = false
+            i += 1
+        } else if tok == "--legacy-ssh" {
+            config.legacy_ssh = true
+            i += 1
+        } else if tok == "--ssh-opt" {
+            config.ssh_options.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--ssh-binary" {
+            config.ssh_binary = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--exec-cmd" {
+            config.exec_program = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--exec-arg" {
+            config.exec_args.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--source" {
+            config.source_ds = parse_datastore(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--target" {
+            config.target_ds = parse_datastore(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--xpath" {
+            config.xpath_filter = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--subtree" {
+            config.subtree_filter = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--filter-file" {
+            config.filter_file = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--xml" {
+            config.payload = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-f" || tok == "--file" {
+            config.payload = .File(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--stdin" {
+            config.payload = .Stdin
+            i += 1
+        } else if tok == "--default-op" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.default_op = match v {
+                "merge" => .Some(.Merge),
+                "replace" => .Some(.Replace),
+                "none" => .Some(.None),
+                _ => fail .Usage("--default-op must be merge, replace, or none"),
+            }
+            i += 2
+        } else if tok == "--error-opt" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.error_opt = match v {
+                "stop" | "stop-on-error" => .Some(.StopOnError),
+                "continue" | "continue-on-error" => .Some(.ContinueOnError),
+                "rollback" | "rollback-on-error" => .Some(.RollbackOnError),
+                _ => fail .Usage("--error-opt must be stop, continue, or rollback"),
+            }
+            i += 2
+        } else if tok == "--confirmed" {
+            config.confirmed_secs = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--lock" {
+            config.auto_lock = true
+            i += 1
+        } else if tok == "--validate" {
+            config.auto_validate = true
+            i += 1
+        } else if tok == "--commit" {
+            config.auto_commit = true
+            i += 1
+        } else if tok == "--framing" {
+            let f: str = take_val(args, i, tok)?
+            config.dry_framing = match f {
+                "1.0" | "eom" => .Eom,
+                "1.1" | "chunked" => .Chunked,
+                _ => fail .Usage("--framing must be 1.0 or 1.1"),
+            }
+            i += 2
+        } else if tok == "--filter" {
+            config.cap_filter = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--raw" {
+            config.raw_xml = true
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'nccli help' for usage)")
+        } else if config.target.len() == 0 && config.exec_program is .None {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected positional argument '${tok}'")
+        }
+    }
+    if config.target.len() == 0 && config.exec_program is .None {
+        fail .Usage("command '${config.command.label()}' requires a target host[:port] (or --exec-cmd)")
+    }
+    config
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: ep } => fail .Io("failed to read '${ep}': ${kind}"),
+        std.Malformed { .. } => fail .Io("file '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn resolve_filter(config: CliConfig) -> net.netconf.Filter needs { std.sys.Fs } fails { Error } {
+    if config.xpath_filter is .Some(xp) { return .Xpath(xp.clone()) }
+    if config.subtree_filter is .Some(st) { return .Subtree(st.clone()) }
+    if config.filter_file is .Some(path) { return .Subtree(read_text_file(path)?) }
+    .None
+}
+
+priv fn resolve_payload(input: PayloadInput, label: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    match input {
+        .None => fail .Usage("${label} requires --xml <xml>, -f <file>, or --stdin"),
+        .Inline(s) => s.clone(),
+        .File(path) => read_text_file(path)?,
+        .Stdin => {
+            let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(4_194_304u64) catch {
+                std.sys.IoError { kind, .. } => fail .Io("failed to read stdin: ${kind}")
+            }
+            raw.to_str() catch { std.Malformed { .. } => fail .Io("stdin is not valid UTF-8") }
+        },
+    }
+}
+
+priv fn build_rpc_sequence(config: CliConfig) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let out: Vec<(str, str)> = []
+    match config.command {
+        .Caps | .Help => (),
+        .Get => out.push(("get", net.netconf.body_get(resolve_filter(config)?))),
+        .GetConfig => out.push(("get-config", net.netconf.body_get_config(config.source_ds, resolve_filter(config)?))),
+        .EditConfig => {
+            let xml_body: str = resolve_payload(config.payload, "edit-config")?
+            if config.auto_lock { out.push(("lock", net.netconf.body_lock(config.target_ds))) }
+            out.push(("edit-config", net.netconf.body_edit_config(config.target_ds, xml_body, config.default_op, config.error_opt)))
+            if config.auto_validate { out.push(("validate", net.netconf.body_validate(config.target_ds))) }
+            if config.auto_commit || config.confirmed_secs is .Some(_) {
+                let secs: u32 = config.confirmed_secs ?? 0u32
+                out.push(("commit", net.netconf.body_commit(config.confirmed_secs is .Some(_), secs)))
+            }
+            if config.auto_lock { out.push(("unlock", net.netconf.body_unlock(config.target_ds))) }
+        },
+        .Validate => out.push(("validate", net.netconf.body_validate(config.source_ds))),
+        .Commit => {
+            let secs: u32 = config.confirmed_secs ?? 0u32
+            out.push(("commit", net.netconf.body_commit(config.confirmed_secs is .Some(_), secs)))
+        },
+        .Discard => out.push(("discard-changes", net.netconf.body_discard_changes())),
+        .Lock => out.push(("lock", net.netconf.body_lock(config.target_ds))),
+        .Unlock => out.push(("unlock", net.netconf.body_unlock(config.target_ds))),
+        .Rpc => out.push(("rpc", resolve_payload(config.payload, "rpc")?)),
+    }
+    out
+}
+
+priv fn build_transport_cmd(config: CliConfig) -> (std.sys.Command, Vec<str>) fails { Error } {
+    match config.exec_program {
+        .Some(prog) => {
+            let cmd: std.sys.Command = std.sys.command(prog)
+            let argv: Vec<str> = [prog.clone()]
+            for i in 0..config.exec_args.len() {
+                std.sys.arg(mut cmd, config.exec_args[i])
+                argv.push(config.exec_args[i].clone())
+            }
+            (cmd, argv)
+        },
+        .None => {
+            let (host, port) = split_host_port(config.target, config.port_override)?
+            let extra: Vec<str> = []
+            if config.legacy_ssh {
+                extra.push("-o")
+                extra.push("KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1")
+                extra.push("-o")
+                extra.push("HostKeyAlgorithms=+ssh-rsa")
+                extra.push("-o")
+                extra.push("PubkeyAcceptedAlgorithms=+ssh-rsa")
+            }
+            for i in 0..config.ssh_options.len() {
+                extra.push("-o")
+                extra.push(config.ssh_options[i].clone())
+            }
+            let opts: net.netconf.SshOptions = net.netconf.SshOptions {
+                host, port, user: config.user.clone(), identity_file: config.identity_file.clone(),
+                ssh_binary: config.ssh_binary.clone(), extra_args: extra,
+                timeout_ms: config.timeout_ms, strict_host_key_checking: config.strict_host_key,
+            }
+            let cmd: std.sys.Command = net.netconf.build_ssh_command(opts)
+            let argv: Vec<str> = [cmd.program.clone()]
+            for i in 0..cmd.args.len() { argv.push(cmd.args[i].clone()) }
+            (cmd, argv)
+        },
+    }
+}
+
+priv fn convert_reply(name: str, reply: net.netconf.RpcReply, include_raw: bool) -> StepReply {
+    let errs: Vec<RpcErrorItem> = Vec.with_capacity(reply.errors.len())
+    for i in 0..reply.errors.len() {
+        let e: net.netconf.RpcError = reply.errors[i]
+        errs.push(RpcErrorItem {
+            error_type: e.error_type.clone(),
+            error_tag: e.error_tag.clone(),
+            error_severity: e.error_severity.clone(),
+            error_path: if e.error_path.len() > 0 { .Some(e.error_path.clone()) } else { .None },
+            error_message: if e.error_message.len() > 0 { .Some(e.error_message.clone()) } else { .None },
+        })
+    }
+    StepReply {
+        rpc: name.clone(),
+        message_id: reply.message_id.clone(),
+        ok: reply.is_ok(),
+        data_xml: if reply.data_xml.len() > 0 { .Some(reply.data_xml.clone()) } else { .None },
+        raw_xml: if include_raw { .Some(reply.raw_xml.clone()) } else { .None },
+        errors: errs,
+    }
+}
+
+/// Executes a parsed [[CliConfig]] (dry-run XML/framing preview or live NETCONF SSH session).
+pub fn execute(
+    config: CliConfig,
+) -> SessionReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    let (cmd, argv) = build_transport_cmd(config)?
+    let target_label: str = if config.target.len() > 0 { config.target.clone() } else { argv[0].clone() }
+    let rpcs: Vec<(str, str)> = build_rpc_sequence(config)?
+
+    let rendered_rpcs: Vec<str> = Vec.with_capacity(rpcs.len())
+    let framed_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..rpcs.len() {
+        let (_, body) = rpcs[i]
+        let full_xml: str = net.netconf.build_rpc("${i + 1}", body)
+        rendered_rpcs.push(full_xml.clone())
+        let frame: Vec<u8> = net.netconf.encode_frame(full_xml, config.dry_framing)
+        framed_bytes.push_bytes(frame.view_of())
+    }
+
+    if config.run_mode is .DryRun {
+        let fr_str: str = match config.dry_framing { .Eom => "1.0 (eom)", .Chunked => "1.1 (chunked)" }
+        return SessionReport {
+            command: config.command.label(),
+            target: target_label,
+            dry_run: true,
+            ok: true,
+            framing: .Some(fr_str),
+            ssh_command: argv,
+            request_rpcs: rendered_rpcs,
+            framed_hex: if config.show_hex { .Some(hex_encode(framed_bytes.view_of())) } else { .None },
+        }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let sess: net.netconf.Session = net.netconf.Session.connect_command(cmd, config.timeout_ms) catch {
+        e => fail .Netconf(e)
+    }
+
+    let hello_sid: Option<u64> = sess.server_hello().session_id
+    let fr_str: str = match sess.framing() { .Eom => "1.0 (eom)", .Chunked => "1.1 (chunked)" }
+    let caps: Vec<str> = []
+    let needle: str = ascii_lower(config.cap_filter.trim())
+    for i in 0..sess.server_hello().capabilities.len() {
+        let c: str = sess.server_hello().capabilities[i].clone()
+        if needle.len() == 0 || ascii_lower(c).contains(needle) { caps.push(c) }
+    }
+
+    let replies: Vec<StepReply> = []
+    let all_ok: bool = true
+    let exec_res: Result<(), Error> = try {
+        for i in 0..rpcs.len() {
+            let (name, body) = rpcs[i]
+            let rep: net.netconf.RpcReply = sess.rpc(body) catch {
+                net.netconf.Error.RpcFailed(errs) => {
+                    let fake: net.netconf.RpcReply = net.netconf.RpcReply { message_id: "${i + 1}", errors: errs }
+                    all_ok = false
+                    replies.push(convert_reply(name, fake, config.raw_xml))
+                    break
+                },
+                other => fail .Netconf(other),
+            }
+            if !rep.is_ok() { all_ok = false }
+            replies.push(convert_reply(name, rep, config.raw_xml))
+        }
+    }
+    let _close = try net.netconf.Session.close(move sess)
+    exec_res?
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+
+    SessionReport {
+        command: config.command.label(),
+        target: target_label,
+        dry_run: false,
+        ok: all_ok,
+        session_id: hello_sid,
+        framing: .Some(fr_str),
+        rtt_us: .Some(rtt_us),
+        ssh_command: argv,
+        capabilities: if config.command is .Caps { caps } else { [] },
+        request_rpcs: rendered_rpcs,
+        framed_hex: if config.show_hex { .Some(hex_encode(framed_bytes.view_of())) } else { .None },
+        replies,
+    }
+}
+
+priv fn format_rtt(rtt_us: u64) -> str {
+    let whole: u64 = rtt_us / 1000u64
+    let frac: u64 = (rtt_us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+pub fn render_report_text(report: SessionReport) -> str {
+    let out: str = ""
+    if report.dry_run {
+        let fr: str = report.framing ?? "1.1"
+        out.push("DRY-RUN ${report.command} -> ${report.target} (framing=${fr}, not connected)\n")
+        out.push("  SSH: ${std.text.join(report.ssh_command, " ")}\n")
+        for i in 0..report.request_rpcs.len() {
+            out.push("  RPC #${i + 1}: ${report.request_rpcs[i]}\n")
+        }
+        if report.framed_hex is .Some(h) { out.push("  Framed-Hex: ${h}\n") }
+        return out
+    }
+    let rtt_str: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
+    let sid_str: str = match report.session_id { .Some(id) => "${id}", .None => "-" }
+    let fr: str = report.framing ?? "-"
+    let tag: str = if report.ok { "OK" } else { "RPC-ERROR" }
+    out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  session=${sid_str}  framing=${fr}  rtt=${rtt_str}\n")
+
+    if report.capabilities.len() > 0 {
+        out.push("Capabilities (${report.capabilities.len()}):\n")
+        for i in 0..report.capabilities.len() { out.push("  ${report.capabilities[i]}\n") }
+    }
+    for i in 0..report.replies.len() {
+        let r: StepReply = report.replies[i]
+        out.push("--- ${r.rpc} (msg-id=${r.message_id}, ok=${r.ok}) ---\n")
+        for j in 0..r.errors.len() {
+            let e: RpcErrorItem = r.errors[j]
+            let msg: str = e.error_message ?? ""
+            out.push("  RPC-ERROR [${e.error_severity}/${e.error_type}/${e.error_tag}]: ${msg}\n")
+        }
+        if r.raw_xml is .Some(raw) {
+            out.push("${raw}\n")
+        } else if r.data_xml is .Some(data) {
+            out.push("${data}\n")
+        } else if r.ok {
+            out.push("  <ok/>\n")
+        }
+    }
+    out
+}
+
+pub fn render_report_json(report: SessionReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+    "${text}\n"
+}
+
+pub fn format_error(err: Error) -> str {
+    match err {
+        .Usage(m) => "usage error: ${m}",
+        .Netconf(ne) => "NETCONF error: ${ne}",
+        .Io(m) => "I/O error: ${m}",
+    }
+}
+
+pub fn error_exit_code(err: Error) -> u8 {
+    match err {
+        .Usage(_) | .Io(_) => EXIT_USAGE,
+        .Netconf(.RpcFailed(_)) => EXIT_RPC_ERR,
+        .Netconf(_) => EXIT_TRANSPORT,
+    }
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("nccli — RFC 6241 / 6242 NETCONF over SSH client (1.0 EOM & 1.1 Chunked framing)\n\n")
+    out.push("USAGE:\n")
+    out.push("  nccli <command> <host[:port]> [options...]\n\n")
+    out.push("COMMANDS (default SSH port 830):\n")
+    out.push("  caps             Connect and print server capabilities, session-id & framing\n")
+    out.push("  get              Send <get> (--xpath, --subtree, or --filter-file)\n")
+    out.push("  get-config       Send <get-config> (--source running|candidate|startup)\n")
+    out.push("  edit-config      Send <edit-config> (--target candidate|running, --xml|-f|--stdin, --lock, --validate, --commit, --confirmed <s >)\n")
+    out.push("  validate         Validate a datastore (--source candidate)\n")
+    out.push("  commit           Commit candidate (--confirmed <secs>)\n")
+    out.push("  discard          Send <discard-changes>\n")
+    out.push("  lock / unlock    Lock or unlock a datastore (--target candidate|running)\n")
+    out.push("  rpc              Send an arbitrary raw XML RPC body (--xml|-f|--stdin)\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -u, --user <name>        SSH username\n")
+    out.push("  -i, --identity <path>    SSH private key path\n")
+    out.push("  --port <u16>             NETCONF SSH port (default: 830)\n")
+    out.push("  --timeout-ms <u32>       RPC timeout in ms (default: 15000)\n")
+    out.push("  --insecure-host-key      Disable strict host-key checking\n")
+    out.push("  --legacy-ssh             Enable legacy DH-SHA1 KEX & ssh-rsa\n")
+    out.push("  --ssh-opt <Key=Val>      Repeatable OpenSSH -o option\n")
+    out.push("  --default-op <m|r|n>     edit-config default-operation (merge|replace|none)\n")
+    out.push("  --error-opt <s|c|r>      edit-config error-option (stop|continue|rollback)\n")
+    out.push("  --framing <1.0|1.1>      Framing mode for --dry-run preview (default: 1.1)\n")
+    out.push("  --exec-cmd <prog>        Use a local command transport instead of ssh\n")
+    out.push("  --dry-run / --hex / --raw / --json\n")
+    out
+}

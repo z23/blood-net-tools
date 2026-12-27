@@ -1,0 +1,530 @@
+/// `syslogcli` — RFC 5424 & RFC 3164 Syslog sender, live UDP collector/tailer, and line decoder.
+namespace syslogcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_NET: u8 = 2
+pub const EXIT_USAGE: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Send,
+    Listen,
+    Decode,
+    Help,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WireFormat {
+    Rfc5424,
+    Rfc3164,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode {
+    Live,
+    DryRun,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+pub struct CliConfig {
+    pub command: Command = .Help,
+    pub target: str = "",
+    pub listen_ip: str = "0.0.0.0",
+    pub port_override: Option<u16> = .None,
+    pub wire_format: WireFormat = .Rfc5424,
+    pub facility: net.syslog.Facility = .Local7,
+    pub severity: net.syslog.Severity = .Notice,
+    pub min_severity: Option<net.syslog.Severity> = .None,
+    pub filter_facility: Option<net.syslog.Facility> = .None,
+    pub contains_filter: Option<str> = .None,
+    pub hostname: Option<str> = .None,
+    pub app_name: Option<str> = .Some("syslogcli"),
+    pub proc_id: Option<str> = .None,
+    pub msg_id: Option<str> = .None,
+    pub timestamp: Option<str> = .None,
+    pub sd_specs: Vec<str> = [],
+    pub message_text: str = "",
+    pub max_messages: u64 = 0,
+    pub timeout_ms: u32 = 0,
+    pub run_mode: RunMode = .Live,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Show)
+pub enum Error {
+    Usage(str),
+    Resolve { host: str, detail: str },
+    Io(str),
+    Syslog(net.syslog.Error),
+}
+
+@derive(std.Json)
+pub struct SdElementOut {
+    pub id: str,
+    pub params: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct SyslogEventOut {
+    pub action: str,
+    pub peer: str,
+    pub dry_run: bool = false,
+    pub pri: u8,
+    pub version: u8,
+    pub facility: str,
+    pub severity: str,
+    pub timestamp: Option<str> = .None,
+    pub hostname: Option<str> = .None,
+    pub app_name: Option<str> = .None,
+    pub proc_id: Option<str> = .None,
+    pub msg_id: Option<str> = .None,
+    pub structured_data: Vec<SdElementOut> = [],
+    pub msg: str,
+    pub wire_text: Option<str> = .None,
+    pub wire_hex: Option<str> = .None,
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0x0fu8 {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        out.push(hex_nibble(bytes[i] >> 4))
+        out.push(hex_nibble(bytes[i]))
+    }
+    out
+}
+
+priv fn facility_label(f: net.syslog.Facility) -> str {
+    match f {
+        .Kern => "kern", .User => "user", .Mail => "mail", .Daemon => "daemon",
+        .Auth => "auth", .Syslog => "syslog", .Lpr => "lpr", .News => "news",
+        .Uucp => "uucp", .Cron => "cron", .Authpriv => "authpriv", .Ftp => "ftp",
+        .Ntp => "ntp", .Audit => "audit", .Alert => "alert", .Clock => "clock",
+        .Local0 => "local0", .Local1 => "local1", .Local2 => "local2", .Local3 => "local3",
+        .Local4 => "local4", .Local5 => "local5", .Local6 => "local6", .Local7 => "local7",
+    }
+}
+
+priv fn severity_label(s: net.syslog.Severity) -> str {
+    match s {
+        .Emerg => "emerg", .Alert => "alert", .Crit => "crit", .Err => "err",
+        .Warning => "warning", .Notice => "notice", .Info => "info", .Debug => "debug",
+    }
+}
+
+priv fn parse_facility(raw: str) -> net.syslog.Facility fails { Error } {
+    if (try std.num.parse_u32(raw)).ok() is .Some(n) {
+        if n <= 23u32 {
+            return net.syslog.Facility.from_u8(n.to_u8()) catch { e => fail .Syslog(e) }
+        }
+        fail .Usage("facility code must be 0..23, got '${raw}'")
+    }
+    match raw.lower() {
+        "kern" => .Kern, "user" => .User, "mail" => .Mail, "daemon" => .Daemon,
+        "auth" | "security" => .Auth, "syslog" => .Syslog, "lpr" => .Lpr, "news" => .News,
+        "uucp" => .Uucp, "cron" => .Cron, "authpriv" => .Authpriv, "ftp" => .Ftp,
+        "ntp" => .Ntp, "audit" => .Audit, "alert" => .Alert, "clock" => .Clock,
+        "local0" => .Local0, "local1" => .Local1, "local2" => .Local2, "local3" => .Local3,
+        "local4" => .Local4, "local5" => .Local5, "local6" => .Local6, "local7" => .Local7,
+        _ => fail .Usage("unknown facility '${raw}'"),
+    }
+}
+
+priv fn parse_severity(raw: str) -> net.syslog.Severity fails { Error } {
+    if (try std.num.parse_u32(raw)).ok() is .Some(n) {
+        if n <= 7u32 {
+            return net.syslog.Severity.from_u8(n.to_u8()) catch { e => fail .Syslog(e) }
+        }
+        fail .Usage("severity code must be 0..7, got '${raw}'")
+    }
+    match raw.lower() {
+        "emerg" | "emergency" | "panic" => .Emerg,
+        "alert" => .Alert,
+        "crit" | "critical" => .Crit,
+        "err" | "error" => .Err,
+        "warn" | "warning" => .Warning,
+        "notice" => .Notice,
+        "info" | "informational" => .Info,
+        "debug" => .Debug,
+        _ => fail .Usage("unknown severity '${raw}'"),
+    }
+}
+
+/// Parses `--sd id:k1=v1,k2=v2` into an RFC 5424 `SdElement`.
+priv fn parse_sd_spec(spec: str) -> net.syslog.SdElement fails { Error } {
+    let .Some(colon) = (try spec.find(":")).ok() else {
+        return net.syslog.SdElement { id: spec.clone(), params: [] }
+    }
+    let id: str = spec[0..colon].clone()
+    if id.len() == 0 { fail .Usage("empty SD-ID in '${spec}'") }
+    let rest: str = spec[(colon + 1)..spec.len()].clone()
+    let params: Vec<net.syslog.SdParam> = []
+    if rest.len() > 0 {
+        let parts: Vec<str> = std.text.split(rest, ",")
+        for i in 0..parts.len() {
+            let p: str = parts[i]
+            let .Some(eq) = (try p.find("=")).ok() else { fail .Usage("expected key=val in --sd '${spec}'") }
+            params.push(net.syslog.SdParam {
+                name: p[0..eq].clone(),
+                value: p[(eq + 1)..p.len()].clone(),
+            })
+        }
+    }
+    net.syslog.SdElement { id, params }
+}
+
+priv fn encode_rfc3164(msg: net.syslog.Message) -> str {
+    let pri: u8 = net.syslog.pri_value(msg.facility, msg.severity)
+    let out: str = "<${pri}>"
+    match msg.timestamp {
+        .Some(ts) => { out.push(ts); out.push(" ") },
+        .None => out.push("Jan  1 00:00:00 "),
+    }
+    match msg.hostname {
+        .Some(h) => { out.push(h); out.push(" ") },
+        .None => out.push("localhost "),
+    }
+    if msg.app_name is .Some(app) {
+        out.push(app)
+        if msg.proc_id is .Some(pid) { out.push("[${pid}]") }
+        out.push(": ")
+    }
+    out.push(msg.msg)
+    out
+}
+
+priv fn message_to_event(
+    action: str,
+    peer: str,
+    msg: net.syslog.Message,
+    wire: str,
+    config: CliConfig,
+) -> SyslogEventOut {
+    let sd_out: Vec<SdElementOut> = []
+    for i in 0..msg.structured_data.len() {
+        let el: net.syslog.SdElement = msg.structured_data[i]
+        let ps: Vec<str> = []
+        for j in 0..el.params.len() { ps.push("${el.params[j].name}=${el.params[j].value}") }
+        sd_out.push(SdElementOut { id: el.id.clone(), params: ps })
+    }
+    let raw: [u8] = wire
+    SyslogEventOut {
+        action: action.clone(),
+        peer: peer.clone(),
+        dry_run: config.run_mode is .DryRun,
+        pri: net.syslog.pri_value(msg.facility, msg.severity),
+        version: msg.version,
+        facility: facility_label(msg.facility),
+        severity: severity_label(msg.severity),
+        timestamp: msg.timestamp.clone(),
+        hostname: msg.hostname.clone(),
+        app_name: msg.app_name.clone(),
+        proc_id: msg.proc_id.clone(),
+        msg_id: msg.msg_id.clone(),
+        structured_data: sd_out,
+        msg: msg.msg.clone(),
+        wire_text: if config.run_mode is .DryRun || config.show_hex { .Some(wire.clone()) } else { .None },
+        wire_hex: if config.show_hex { .Some(hex_encode(raw)) } else { .None },
+    }
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("missing value for ${flag}") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    std.num.parse_u32(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer '${raw}' for ${flag}")
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = args[0]
+    if first == "-h" || first == "--help" || first == "help" { return CliConfig { command: .Help } }
+
+    let command: Command = match first {
+        "send" => .Send,
+        "listen" => .Listen,
+        "decode" => .Decode,
+        _ => fail .Usage("unknown command '${first}' (expected: send, listen, decode)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    let msg_parts: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" { return CliConfig { command: .Help } }
+        else if tok == "--listen" { config.listen_ip = take_val(args, i, tok)?; i += 2 }
+        else if tok == "--port" || tok == "-p" {
+            let p: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if p > 65535u32 { fail .Usage("--port must be 0..65535") }
+            config.port_override = .Some(p.to_u16()); i += 2
+        }
+        else if tok == "--facility" || tok == "-f" {
+            let fac: net.syslog.Facility = parse_facility(take_val(args, i, tok)?)?
+            config.facility = fac
+            config.filter_facility = .Some(fac)
+            i += 2
+        }
+        else if tok == "--severity" || tok == "-s" { config.severity = parse_severity(take_val(args, i, tok)?)?; i += 2 }
+        else if tok == "--min-severity" { config.min_severity = .Some(parse_severity(take_val(args, i, tok)?)?); i += 2 }
+        else if tok == "--contains" { config.contains_filter = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--hostname" { config.hostname = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--app" { config.app_name = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--procid" { config.proc_id = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--msgid" { config.msg_id = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--timestamp" { config.timestamp = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--sd" { config.sd_specs.push(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--rfc3164" { config.wire_format = .Rfc3164; i += 1 }
+        else if tok == "--count" { config.max_messages = parse_u32_flag(take_val(args, i, tok)?, tok)?.to_u64(); i += 2 }
+        else if tok == "--timeout-ms" { config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--dry-run" { config.run_mode = .DryRun; i += 1 }
+        else if tok == "--hex" { config.show_hex = true; i += 1 }
+        else if tok == "--json" { config.output_format = .Json; i += 1 }
+        else if tok.starts_with("-") { fail .Usage("unknown flag '${tok}'") }
+        else if command is .Send && config.target.len() == 0 { config.target = tok.clone(); i += 1 }
+        else { msg_parts.push(tok.clone()); i += 1 }
+    }
+    if msg_parts.len() > 0 {
+        let joined: str = ""
+        for j in 0..msg_parts.len() {
+            if j > 0 { joined.push(" ") }
+            joined.push(msg_parts[j])
+        }
+        config.message_text = joined
+    }
+    if command is .Send {
+        if config.target.len() == 0 { fail .Usage("send requires <target[:port]> <message>") }
+        if config.message_text.len() == 0 { fail .Usage("send requires a message body") }
+    }
+    if command is .Decode && config.message_text.len() == 0 {
+        fail .Usage("decode requires a raw RFC 5424 or RFC 3164 syslog line")
+    }
+    config
+}
+
+priv fn resolve_target(config: CliConfig) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    if (try std.sys.SocketAddr.parse(config.target)).ok() is .Some(sa) {
+        return match config.port_override { .Some(p) => sa.with_port(p), .None => sa }
+    }
+    let port: u16 = config.port_override ?? net.syslog.PORT_UDP
+    if (try std.sys.IpAddr.parse(config.target)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(config.target) catch {
+        e => fail .Resolve { host: config.target.clone(), detail: "${e}" }
+    }
+    if addrs.len() == 0 { fail .Resolve { host: config.target.clone(), detail: "no addresses" } }
+    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
+        std.Malformed { .. } => fail .Resolve { host: config.target.clone(), detail: "bad address" }
+    }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+}
+
+priv fn emit_event(ev: SyslogEventOut, fmt: OutputFormat) needs { std.sys.Stdio } {
+    if fmt is .Json {
+        write_line(std.json.encode(ev))
+        return
+    }
+    let head: str = "[${ev.facility}.${ev.severity} pri=${ev.pri} v${ev.version}]"
+    if ev.dry_run { head.push(" [dry-run]") }
+    head.push(" peer=${ev.peer}")
+    if ev.timestamp is .Some(ts) { head.push(" ts=${ts}") }
+    if ev.hostname is .Some(h) { head.push(" host=${h}") }
+    if ev.app_name is .Some(a) {
+        head.push(" app=${a}")
+        if ev.proc_id is .Some(p) { head.push("[${p}]") }
+    }
+    if ev.msg_id is .Some(m) { head.push(" msgid=${m}") }
+    for i in 0..ev.structured_data.len() {
+        let el: SdElementOut = ev.structured_data[i]
+        head.push(" [${el.id}")
+        for j in 0..el.params.len() { head.push(" ${el.params[j]}") }
+        head.push("]")
+    }
+    if ev.msg.len() > 0 { head.push(" -- ${ev.msg}") }
+    write_line(head)
+    if ev.wire_text is .Some(w) { write_line("  wire: ${w}") }
+    if ev.wire_hex is .Some(h) { write_line("  hex:  ${h}") }
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io("poll: ${e}") }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if reg is .Err(e) {
+        let _c = try std.sys.Poll.close(mut poller)
+        fail .Io("poll reg: ${e}")
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let timeout_opt: Option<u64> = if timeout_ms > 0u32 { .Some(timeout_ms.to_u64() * 1_000_000) } else { .None }
+    let w = try std.sys.Poll.wait(mut poller, mut evs, timeout_opt)
+    std.sys.Poll.close(mut poller) catch { e => fail .Io("poll close: ${e}") }
+    match w { .Ok(n) => n > 0, .Err(e) => fail .Io("poll wait: ${e}") }
+}
+
+pub fn run_syslog_collector(
+    fd: std.os.Fd,
+    config: CliConfig,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io("nonblock: ${e}") }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let handled: u64 = 0
+    while config.max_messages == 0u64 || handled < config.max_messages {
+        if !wait_readable(fd.borrow(), config.timeout_ms)? { break }
+        rx.clear()
+        let info_opt: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut rx, 65535)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => fail .Io("recv: ${e}"),
+        }
+        let .Some(info) = info_opt else { continue }
+        let line: str = std.text.from_utf8_slice(rx.view_of()) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("warn: non-UTF-8 syslog datagram from ${info.addr.text()}")
+                continue
+            }
+        }
+        let trimmed: str = line.trim_end()
+        let msg: net.syslog.Message = net.syslog.decode_auto(trimmed) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: malformed syslog from ${info.addr.text()}: ${e}")
+                continue
+            }
+        }
+        if config.min_severity is .Some(min_sev) && msg.severity.to_u8() > min_sev.to_u8() { continue }
+        if config.filter_facility is .Some(want_fac) && msg.facility != want_fac { continue }
+        if config.contains_filter is .Some(needle) && !trimmed.contains(needle) { continue }
+
+        let ev: SyslogEventOut = message_to_event("recv", info.addr.text(), msg, trimmed, config)
+        emit_event(ev, config.output_format)
+        handled += 1
+    }
+    handled
+}
+
+priv fn execute_send(config: CliConfig) -> SyslogEventOut needs { std.sys.Dns, std.sys.Net, net.syslog.Syslog } fails { Error } {
+    let dst: std.sys.SocketAddr = resolve_target(config)?
+    let sds: Vec<net.syslog.SdElement> = []
+    for i in 0..config.sd_specs.len() { sds.push(parse_sd_spec(config.sd_specs[i])?) }
+    let ver: u8 = if config.wire_format is .Rfc3164 { 0u8 } else { 1u8 }
+    let msg: net.syslog.Message = net.syslog.Message {
+        facility: config.facility,
+        severity: config.severity,
+        version: ver,
+        timestamp: config.timestamp.clone(),
+        hostname: config.hostname.clone(),
+        app_name: config.app_name.clone(),
+        proc_id: config.proc_id.clone(),
+        msg_id: config.msg_id.clone(),
+        structured_data: sds,
+        msg: config.message_text.clone(),
+    }
+    let wire: str = match config.wire_format {
+        .Rfc5424 => net.syslog.encode_rfc5424(msg),
+        .Rfc3164 => encode_rfc3164(msg),
+    }
+    if config.run_mode is .Live {
+        match config.wire_format {
+            .Rfc5424 => {
+                net.syslog.Syslog.send(dst, msg) catch { e => fail .Syslog(e) }
+            },
+            .Rfc3164 => {
+                let bind_addr: std.sys.SocketAddr = match dst {
+                    .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+                    .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+                }
+                let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io("bind: ${e}") }
+                defer std.sys.Net.close_quiet(move fd)
+                let raw: [u8] = wire
+                let _ = std.sys.Net.send_to(fd, dst, raw) catch { e => fail .Io("send: ${e}") }
+            },
+        }
+    }
+    message_to_event("send", dst.text(), msg, wire, config)
+}
+
+pub fn usage_text() -> str {
+    "syslogcli — RFC 5424 & RFC 3164 Syslog sender, live UDP tailer & parser\n\nUSAGE:\n  syslogcli send <target[:port]> <message...> [--facility <local7>] [--severity <notice>] [--hostname <h>] [--app <a>] [--procid <p>] [--msgid <m>] [--sd id:k=v,...] [--rfc3164] [--dry-run] [--hex] [--json]\n  syslogcli listen [--listen <ip>] [--port <514>] [--min-severity <lvl>] [--facility <f>] [--contains <str>] [--count <n>] [--timeout-ms <ms>] [--hex] [--json]\n  syslogcli decode <raw-line> [--hex] [--json]\n"
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, net.syslog.Syslog } {
+    let config: CliConfig = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return EXIT_USAGE
+        }
+    }
+    if config.command is .Help {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+        return EXIT_OK
+    }
+    if config.command is .Decode {
+        let msg: net.syslog.Message = net.syslog.decode_auto(config.message_text) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return EXIT_ERROR
+            }
+        }
+        emit_event(message_to_event("decode", "offline", msg, config.message_text, config), config.output_format)
+        return EXIT_OK
+    }
+    if config.command is .Send {
+        let res = try execute_send(config)
+        return match res {
+            .Ok(ev) => { emit_event(ev, config.output_format); EXIT_OK },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e}")
+                match e { .Usage(_) => EXIT_USAGE, _ => EXIT_NET }
+            },
+        }
+    }
+
+    let port: u16 = config.port_override ?? net.syslog.PORT_UDP
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(config.listen_ip, port) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid --listen IP '${config.listen_ip}'")
+            return EXIT_USAGE
+        }
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: bind ${bind_addr.text()}: ${e}")
+            return EXIT_NET
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let res = try run_syslog_collector(fd, config)
+    match res {
+        .Ok(_) => EXIT_OK,
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e}"); EXIT_NET },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.syslog.Syslog.Live } {
+        run_cli(std.os.args())
+    }
+}

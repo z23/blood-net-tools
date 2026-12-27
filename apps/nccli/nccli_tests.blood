@@ -1,0 +1,52 @@
+/// Unit, dry-run, and live NETCONF 1.1 subprocess integration tests for `nccli`.
+namespace nccli
+
+test "dry-run builds lock/edit-config/validate/commit/unlock XML and chunked framing hex" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let rc: u8 = run_cli([
+            "edit-config", "bng-syd01.isp.net",
+            "-u", "ops",
+            "--target", "candidate",
+            "--xml", "<system><hostname>bng-syd01</hostname></system>",
+            "--default-op", "merge",
+            "--error-opt", "rollback",
+            "--lock", "--validate", "--confirmed", "120",
+            "--dry-run", "--hex", "--json",
+        ])
+        assert rc == EXIT_OK
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let rep: SessionReport = std.json.decode<SessionReport>(out)?
+        assert rep.dry_run && rep.ok
+        assert rep.request_rpcs.len() == 5
+        assert rep.request_rpcs[0].contains("<lock>")
+        assert rep.request_rpcs[1].contains("<error-option>rollback-on-error</error-option>")
+        assert rep.request_rpcs[3].contains("<confirm-timeout>120</confirm-timeout>")
+        assert rep.request_rpcs[4].contains("<unlock>")
+        assert rep.framed_hex is .Some(_)
+    }
+}
+
+test "live subprocess NETCONF 1.1 session negotiates chunked framing and runs get-config" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let script: str = "printf '<hello xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities><session-id>91</session-id></hello>]]>]]>'; dd bs=1 count=1 >/dev/null 2>&1; r1='<rpc-reply message-id=\"1\"><data><interfaces><name>Hu0/0/0/0</name></interfaces></data></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r1}\" \"$$r1\"; r2='<rpc-reply message-id=\"2\"><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r2}\" \"$$r2\""
+
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli([
+                "get-config",
+                "--exec-cmd", "/bin/sh",
+                "--exec-arg", "-c",
+                "--exec-arg", script,
+                "--source", "running",
+                "--json",
+            ])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            let rep: SessionReport = std.json.decode<SessionReport>(txt)?
+            assert rep.ok && rep.session_id == .Some(91u64)
+            assert rep.framing == .Some("1.1 (chunked)")
+            assert rep.replies.len() == 1
+            assert rep.replies[0].data_xml == .Some("<interfaces><name>Hu0/0/0/0</name></interfaces>")
+        }
+    }
+}

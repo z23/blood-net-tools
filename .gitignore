@@ -10,3 +10,13 @@ target/
 /taccli
 /snmpcli
 /sshcli
+/nccli
+/rccli
+/gnmicli
+/dnscli
+/bgpcli
+/bfdcli
+/flowcli
+/sflowcli
+/syslogcli
+/nlcli

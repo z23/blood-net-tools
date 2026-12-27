@@ -1,0 +1,533 @@
+/// `flowcli` — IPFIX (RFC 7011), NetFlow v9, and NetFlow v5 collector and wire decoder.
+namespace flowcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_NET: u8 = 2
+pub const EXIT_USAGE: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Listen,
+    Decode,
+    Fields,
+    Help,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+pub struct CliConfig {
+    pub command: Command = .Listen,
+    pub listen_ip: str = "0.0.0.0",
+    pub port: u16 = net.ipfix.PORT_NETFLOW,
+    pub exporter_filter: Option<str> = .None,
+    pub max_packets: u64 = 0,
+    pub timeout_ms: u32 = 0,
+    pub templates_only: bool = false,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+    pub decode_hex: str = "",
+    pub fields_filter: str = "",
+}
+
+@derive(std.Show)
+pub enum Error {
+    Usage(str),
+    Io(str),
+    Ipfix(net.ipfix.Error),
+    Hex(str),
+}
+
+@derive(std.Json)
+pub struct FlowFieldOut {
+    pub id: u16,
+    pub name: str,
+    pub enterprise: Option<u32> = .None,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct FlowRecordOut {
+    pub protocol: str,
+    pub exporter: str,
+    pub domain_id: u32 = 0,
+    pub template_id: u16 = 0,
+    pub summary: str,
+    pub fields: Vec<FlowFieldOut> = [],
+}
+
+@derive(std.Json)
+pub struct PacketSummaryOut {
+    pub protocol: str,
+    pub exporter: str,
+    pub domain_id: u32 = 0,
+    pub sequence: u32 = 0,
+    pub templates_learned: u64 = 0,
+    pub records_decoded: u64 = 0,
+    pub skipped_templates: Vec<u16> = [],
+    pub records: Vec<FlowRecordOut> = [],
+    pub wire_hex: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct IeEntry {
+    pub id: u16,
+    pub name: str,
+    pub kind: str,
+    pub description: str,
+}
+
+priv fn ie_catalog() -> Vec<IeEntry> {
+    [
+        IeEntry { id: 1, name: "octetDeltaCount", kind: "uint", description: "Octets in flow since previous report" },
+        IeEntry { id: 2, name: "packetDeltaCount", kind: "uint", description: "Packets in flow since previous report" },
+        IeEntry { id: 4, name: "protocolIdentifier", kind: "uint", description: "IP protocol number (6=TCP, 17=UDP, 1=ICMP)" },
+        IeEntry { id: 5, name: "ipClassOfService", kind: "uint", description: "IPv4 ToS / DSCP+ECN byte" },
+        IeEntry { id: 6, name: "tcpControlBits", kind: "uint", description: "Cumulative TCP header flags" },
+        IeEntry { id: 7, name: "sourceTransportPort", kind: "uint", description: "Source TCP/UDP port" },
+        IeEntry { id: 8, name: "sourceIPv4Address", kind: "ipv4", description: "Source IPv4 address" },
+        IeEntry { id: 9, name: "sourceIPv4PrefixLength", kind: "uint", description: "Source IPv4 BGP/FIB prefix mask bits" },
+        IeEntry { id: 10, name: "ingressInterface", kind: "uint", description: "Ingress SNMP ifIndex" },
+        IeEntry { id: 11, name: "destinationTransportPort", kind: "uint", description: "Destination TCP/UDP port" },
+        IeEntry { id: 12, name: "destinationIPv4Address", kind: "ipv4", description: "Destination IPv4 address" },
+        IeEntry { id: 13, name: "destinationIPv4PrefixLength", kind: "uint", description: "Destination IPv4 BGP/FIB prefix mask bits" },
+        IeEntry { id: 14, name: "egressInterface", kind: "uint", description: "Egress SNMP ifIndex" },
+        IeEntry { id: 15, name: "ipNextHopIPv4Address", kind: "ipv4", description: "Immediate IPv4 next-hop" },
+        IeEntry { id: 16, name: "bgpSourceAsNumber", kind: "uint", description: "BGP source ASN" },
+        IeEntry { id: 17, name: "bgpDestinationAsNumber", kind: "uint", description: "BGP destination ASN" },
+        IeEntry { id: 18, name: "bgpNextHopIPv4Address", kind: "ipv4", description: "BGP IPv4 next-hop" },
+        IeEntry { id: 21, name: "flowEndSysUpTime", kind: "uint", description: "SysUpTime ms of last packet in flow" },
+        IeEntry { id: 22, name: "flowStartSysUpTime", kind: "uint", description: "SysUpTime ms of first packet in flow" },
+        IeEntry { id: 27, name: "sourceIPv6Address", kind: "ipv6", description: "Source IPv6 address" },
+        IeEntry { id: 28, name: "destinationIPv6Address", kind: "ipv6", description: "Destination IPv6 address" },
+        IeEntry { id: 29, name: "sourceIPv6PrefixLength", kind: "uint", description: "Source IPv6 prefix mask bits" },
+        IeEntry { id: 30, name: "destinationIPv6PrefixLength", kind: "uint", description: "Destination IPv6 prefix mask bits" },
+        IeEntry { id: 58, name: "vlanId", kind: "uint", description: "Ingress 802.1Q VLAN ID" },
+        IeEntry { id: 60, name: "ipVersion", kind: "uint", description: "IP version (4 or 6)" },
+        IeEntry { id: 61, name: "flowDirection", kind: "uint", description: "0=ingress, 1=egress" },
+        IeEntry { id: 62, name: "ipNextHopIPv6Address", kind: "ipv6", description: "Immediate IPv6 next-hop" },
+        IeEntry { id: 63, name: "bgpNextHopIPv6Address", kind: "ipv6", description: "BGP IPv6 next-hop" },
+        IeEntry { id: 136, name: "flowEndReason", kind: "uint", description: "1=idle, 2=active, 3=end, 4=forced, 5=lack" },
+        IeEntry { id: 152, name: "flowStartMilliseconds", kind: "uint", description: "UTC epoch ms of flow start" },
+        IeEntry { id: 153, name: "flowEndMilliseconds", kind: "uint", description: "UTC epoch ms of flow end" },
+    ]
+}
+
+priv fn ie_name(id: u16, ent: Option<u32>) -> str {
+    if ent is .Some(pen) { return "pen${pen}.ie${id}" }
+    let cat: Vec<IeEntry> = ie_catalog()
+    for i in 0..cat.len() {
+        if cat[i].id == id { return cat[i].name.clone() }
+    }
+    "ie${id}"
+}
+
+priv fn proto_label(p: u8) -> str {
+    match p {
+        1u8 => "ICMP(1)",
+        6u8 => "TCP(6)",
+        17u8 => "UDP(17)",
+        47u8 => "GRE(47)",
+        50u8 => "ESP(50)",
+        58u8 => "ICMPv6(58)",
+        89u8 => "OSPF(89)",
+        132u8 => "SCTP(132)",
+        _ => "proto(${p})",
+    }
+}
+
+priv fn tcp_flags_label(bits: u8) -> str {
+    let parts: Vec<str> = []
+    if (bits & 0x01u8) != 0u8 { parts.push("FIN") }
+    if (bits & 0x02u8) != 0u8 { parts.push("SYN") }
+    if (bits & 0x04u8) != 0u8 { parts.push("RST") }
+    if (bits & 0x08u8) != 0u8 { parts.push("PSH") }
+    if (bits & 0x10u8) != 0u8 { parts.push("ACK") }
+    if (bits & 0x20u8) != 0u8 { parts.push("URG") }
+    if parts.len() == 0 { return "0x00" }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(",") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0x0fu8 {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        out.push(hex_nibble(bytes[i] >> 4))
+        out.push(hex_nibble(bytes[i]))
+    }
+    out
+}
+
+priv fn nibble_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let raw: [u8] = input
+    let clean: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == ':' { continue }
+        clean.push(b)
+    }
+    if (clean.len() % 2) != 0 { fail .Hex("odd number of hex digits") }
+    let out: Vec<u8> = Vec.with_capacity(clean.len() / 2)
+    let i: u64 = 0
+    while i < clean.len() {
+        let .Some(hi) = nibble_val(clean[i]) else { fail .Hex("invalid hex character") }
+        let .Some(lo) = nibble_val(clean[i + 1]) else { fail .Hex("invalid hex character") }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn field_value_text(v: net.ipfix.FieldValue) -> str {
+    match v {
+        .Uint(n) => "${n}",
+        .Ipv4(ip) => ip.text(),
+        .Ipv6(ip) => ip.text(),
+        .Bytes(bs) => "0x${hex_encode(bs.view_of())}",
+    }
+}
+
+priv fn format_v5_record(exporter: str, r: net.ipfix.NetflowV5Record) -> FlowRecordOut {
+    let summary: str = "${r.src_addr.text()}:${r.src_port} -> ${r.dst_addr.text()}:${r.dst_port} ${proto_label(r.protocol)} pkts=${r.packets} bytes=${r.octets} in=${r.input_if} out=${r.output_if}"
+    if r.src_as != 0u16 || r.dst_as != 0u16 { summary.push(" as=${r.src_as}->${r.dst_as}") }
+    if r.tcp_flags != 0u8 { summary.push(" flags=${tcp_flags_label(r.tcp_flags)}") }
+    let fields: Vec<FlowFieldOut> = [
+        FlowFieldOut { id: 8, name: "sourceIPv4Address", value: r.src_addr.text() },
+        FlowFieldOut { id: 12, name: "destinationIPv4Address", value: r.dst_addr.text() },
+        FlowFieldOut { id: 7, name: "sourceTransportPort", value: "${r.src_port}" },
+        FlowFieldOut { id: 11, name: "destinationTransportPort", value: "${r.dst_port}" },
+        FlowFieldOut { id: 4, name: "protocolIdentifier", value: "${r.protocol}" },
+        FlowFieldOut { id: 2, name: "packetDeltaCount", value: "${r.packets}" },
+        FlowFieldOut { id: 1, name: "octetDeltaCount", value: "${r.octets}" },
+        FlowFieldOut { id: 10, name: "ingressInterface", value: "${r.input_if}" },
+        FlowFieldOut { id: 14, name: "egressInterface", value: "${r.output_if}" },
+        FlowFieldOut { id: 15, name: "ipNextHopIPv4Address", value: r.next_hop.text() },
+        FlowFieldOut { id: 16, name: "bgpSourceAsNumber", value: "${r.src_as}" },
+        FlowFieldOut { id: 17, name: "bgpDestinationAsNumber", value: "${r.dst_as}" },
+    ]
+    FlowRecordOut { protocol: "netflow-v5", exporter: exporter.clone(), summary, fields }
+}
+
+priv fn format_data_record(proto: str, exporter: str, domain_id: u32, rec: net.ipfix.DataRecord) -> FlowRecordOut {
+    let src_ip: str = ""
+    let dst_ip: str = ""
+    let src_port: str = ""
+    let dst_port: str = ""
+    let ip_proto: Option<u8> = .None
+    let pkts: str = ""
+    let octets: str = ""
+    let src_as: str = ""
+    let dst_as: str = ""
+    let in_if: str = ""
+    let out_if: str = ""
+    let fields: Vec<FlowFieldOut> = []
+
+    for i in 0..rec.fields.len() {
+        let f: net.ipfix.DataField = rec.fields[i]
+        let nm: str = ie_name(f.element_id, f.enterprise_id)
+        let val: str = field_value_text(f.value)
+        fields.push(FlowFieldOut { id: f.element_id, name: nm, enterprise: f.enterprise_id, value: val.clone() })
+        if f.enterprise_id is .None {
+            if f.element_id == net.ipfix.IE_SOURCE_IPV4_ADDRESS || f.element_id == net.ipfix.IE_SOURCE_IPV6_ADDRESS { src_ip = val }
+            else if f.element_id == net.ipfix.IE_DESTINATION_IPV4_ADDRESS || f.element_id == net.ipfix.IE_DESTINATION_IPV6_ADDRESS { dst_ip = val }
+            else if f.element_id == net.ipfix.IE_SOURCE_TRANSPORT_PORT { src_port = val }
+            else if f.element_id == net.ipfix.IE_DESTINATION_TRANSPORT_PORT { dst_port = val }
+            else if f.element_id == net.ipfix.IE_PROTOCOL_IDENTIFIER {
+                if f.value is .Uint(p) { ip_proto = .Some(p.to_u8()) }
+            }
+            else if f.element_id == net.ipfix.IE_PACKET_DELTA_COUNT { pkts = val }
+            else if f.element_id == net.ipfix.IE_OCTET_DELTA_COUNT { octets = val }
+            else if f.element_id == net.ipfix.IE_BGP_SOURCE_AS_NUMBER { src_as = val }
+            else if f.element_id == net.ipfix.IE_BGP_DESTINATION_AS_NUMBER { dst_as = val }
+            else if f.element_id == net.ipfix.IE_INGRESS_INTERFACE { in_if = val }
+            else if f.element_id == net.ipfix.IE_EGRESS_INTERFACE { out_if = val }
+        }
+    }
+
+    let summary: str = ""
+    if src_ip.len() > 0 || dst_ip.len() > 0 {
+        summary.push(if src_ip.len() > 0 { src_ip } else { "?" })
+        if src_port.len() > 0 { summary.push(":${src_port}") }
+        summary.push(" -> ")
+        summary.push(if dst_ip.len() > 0 { dst_ip } else { "?" })
+        if dst_port.len() > 0 { summary.push(":${dst_port}") }
+        if ip_proto is .Some(p) { summary.push(" ${proto_label(p)}") }
+        if pkts.len() > 0 { summary.push(" pkts=${pkts}") }
+        if octets.len() > 0 { summary.push(" bytes=${octets}") }
+        if in_if.len() > 0 || out_if.len() > 0 { summary.push(" in=${in_if} out=${out_if}") }
+        if src_as.len() > 0 || dst_as.len() > 0 { summary.push(" as=${src_as}->${dst_as}") }
+    } else {
+        for i in 0..fields.len() {
+            if i > 0 { summary.push(" ") }
+            summary.push("${fields[i].name}=${fields[i].value}")
+        }
+    }
+
+    FlowRecordOut {
+        protocol: proto.clone(), exporter: exporter.clone(),
+        domain_id, template_id: rec.template_id, summary, fields,
+    }
+}
+
+pub fn decode_packet_summary(
+    raw: [u8],
+    exporter: str,
+    mut cache: net.ipfix.TemplateCache,
+    show_hex: bool,
+) -> PacketSummaryOut fails { Error } {
+    let pkt: net.ipfix.Packet = net.ipfix.decode_packet(raw, mut cache) catch { e => fail .Ipfix(e) }
+    let wire_hex: Option<str> = if show_hex { .Some(hex_encode(raw)) } else { .None }
+    match pkt {
+        .V5(v5) => {
+            let recs: Vec<FlowRecordOut> = []
+            for i in 0..v5.records.len() { recs.push(format_v5_record(exporter, v5.records[i])) }
+            PacketSummaryOut {
+                protocol: "netflow-v5", exporter: exporter.clone(),
+                sequence: v5.header.flow_sequence,
+                records_decoded: recs.len(), records: recs, wire_hex,
+            }
+        },
+        .Flow(msg) => {
+            let proto: str = if msg.version == net.ipfix.VERSION_IPFIX { "ipfix-v10" } else { "netflow-v9" }
+            let recs: Vec<FlowRecordOut> = []
+            for i in 0..msg.records.len() {
+                recs.push(format_data_record(proto, exporter, msg.domain_id, msg.records[i]))
+            }
+            PacketSummaryOut {
+                protocol: proto, exporter: exporter.clone(),
+                domain_id: msg.domain_id, sequence: msg.sequence_number,
+                templates_learned: msg.templates.len(),
+                records_decoded: recs.len(),
+                skipped_templates: msg.skipped_template_ids,
+                records: recs, wire_hex,
+            }
+        },
+    }
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("missing value for ${flag}") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    std.num.parse_u32(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer '${raw}' for ${flag}")
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = args[0]
+    if first == "-h" || first == "--help" || first == "help" { return CliConfig { command: .Help } }
+
+    let command: Command = match first {
+        "listen" => .Listen,
+        "decode" => .Decode,
+        "fields" => .Fields,
+        _ => fail .Usage("unknown command '${first}' (expected: listen, decode, fields)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" { return CliConfig { command: .Help } }
+        else if tok == "--listen" { config.listen_ip = take_val(args, i, tok)?; i += 2 }
+        else if tok == "--port" || tok == "-p" {
+            let p: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if p > 65535u32 { fail .Usage("--port must be 0..65535") }
+            config.port = p.to_u16(); i += 2
+        }
+        else if tok == "--ipfix" { config.port = net.ipfix.PORT_IPFIX; i += 1 }
+        else if tok == "--exporter" { config.exporter_filter = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--count" { config.max_packets = parse_u32_flag(take_val(args, i, tok)?, tok)?.to_u64(); i += 2 }
+        else if tok == "--timeout-ms" { config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--templates-only" { config.templates_only = true; i += 1 }
+        else if tok == "--hex" { config.show_hex = true; i += 1 }
+        else if tok == "--json" { config.output_format = .Json; i += 1 }
+        else if tok.starts_with("-") { fail .Usage("unknown flag '${tok}'") }
+        else if command is .Decode { config.decode_hex = tok.clone(); i += 1 }
+        else if command is .Fields { config.fields_filter = tok.clone(); i += 1 }
+        else { fail .Usage("unexpected argument '${tok}'") }
+    }
+    if command is .Decode && config.decode_hex.len() == 0 { fail .Usage("decode requires a hex flow packet") }
+    config
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io("poll: ${e}") }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if reg is .Err(e) {
+        let _c = try std.sys.Poll.close(mut poller)
+        fail .Io("poll reg: ${e}")
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let timeout_opt: Option<u64> = if timeout_ms > 0u32 { .Some(timeout_ms.to_u64() * 1_000_000) } else { .None }
+    let w = try std.sys.Poll.wait(mut poller, mut evs, timeout_opt)
+    std.sys.Poll.close(mut poller) catch { e => fail .Io("poll close: ${e}") }
+    match w { .Ok(n) => n > 0, .Err(e) => fail .Io("poll wait: ${e}") }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+}
+
+priv fn emit_summary(sum: PacketSummaryOut, config: CliConfig) needs { std.sys.Stdio } {
+    if config.output_format is .Json {
+        write_line(std.json.encode(sum))
+        return
+    }
+    write_line("${sum.protocol} exporter=${sum.exporter} domain=${sum.domain_id} seq=${sum.sequence} templates=${sum.templates_learned} records=${sum.records_decoded}")
+    if sum.skipped_templates.len() > 0 {
+        let sk: str = ""
+        for i in 0..sum.skipped_templates.len() {
+            if i > 0 { sk.push(",") }
+            sk.push("${sum.skipped_templates[i]}")
+        }
+        write_line("  waiting for template id(s): ${sk}")
+    }
+    if !config.templates_only {
+        for i in 0..sum.records.len() {
+            write_line("  [t=${sum.records[i].template_id}] ${sum.records[i].summary}")
+        }
+    }
+    if sum.wire_hex is .Some(h) { write_line("  wire=${h}") }
+}
+
+pub fn run_flow_collector(
+    fd: std.os.Fd,
+    config: CliConfig,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io("nonblock: ${e}") }
+    let cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let handled: u64 = 0
+    while config.max_packets == 0u64 || handled < config.max_packets {
+        if !wait_readable(fd.borrow(), config.timeout_ms)? { break }
+        rx.clear()
+        let info_opt: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut rx, 65535)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => fail .Io("recv: ${e}"),
+        }
+        let .Some(info) = info_opt else { continue }
+        let exp_ip: str = info.addr.ip().text()
+        if config.exporter_filter is .Some(want) && want != exp_ip { continue }
+        let sum: PacketSummaryOut = decode_packet_summary(rx.view_of(), exp_ip, mut cache, config.show_hex) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: decode failed from ${exp_ip}: ${e}")
+                continue
+            }
+        }
+        emit_summary(sum, config)
+        handled += 1
+    }
+    handled
+}
+
+priv fn render_fields(filter: str, fmt: OutputFormat) -> str {
+    let all: Vec<IeEntry> = ie_catalog()
+    let matched: Vec<IeEntry> = []
+    let needle: str = filter.lower()
+    for i in 0..all.len() {
+        let e: IeEntry = all[i]
+        let ok: bool = needle.len() == 0 ||
+            e.name.lower().contains(needle) ||
+            e.description.lower().contains(needle) ||
+            "${e.id}" == needle
+        if ok { matched.push(e.clone()) }
+    }
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+        std.json.encode_pretty_into(matched, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        return out.to_str() catch { std.Malformed { .. } => "[]" }
+    }
+    let out: str = "ID    NAME                            TYPE  DESCRIPTION\n"
+    for i in 0..matched.len() {
+        let e: IeEntry = matched[i]
+        out.push("${e.id}\t${e.name}\t${e.kind}\t${e.description}\n")
+    }
+    out
+}
+
+pub fn usage_text() -> str {
+    "flowcli — IPFIX (RFC 7011), NetFlow v9, and NetFlow v5 collector & decoder\n\nUSAGE:\n  flowcli listen [--listen <ip>] [--port <2055>] [--ipfix] [--exporter <ip>] [--count <n>] [--timeout-ms <ms>] [--templates-only] [--hex] [--json]\n  flowcli decode <hex> [--hex] [--json]\n  flowcli fields [filter] [--json]\n"
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let config: CliConfig = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return EXIT_USAGE
+        }
+    }
+    if config.command is .Help {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+        return EXIT_OK
+    }
+    if config.command is .Fields {
+        std.sys.Stdio.write_out(render_fields(config.fields_filter, config.output_format)) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+        return EXIT_OK
+    }
+    if config.command is .Decode {
+        let res = try {
+            let raw: Vec<u8> = hex_decode(config.decode_hex)?
+            let cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+            decode_packet_summary(raw.view_of(), "offline", mut cache, config.show_hex)?
+        }
+        return match res {
+            .Ok(sum) => { emit_summary(sum, config); EXIT_OK },
+            .Err(e) => { std.sys.Stdio.eprintln("error: ${e}"); EXIT_ERROR },
+        }
+    }
+
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(config.listen_ip, config.port) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid --listen IP '${config.listen_ip}'")
+            return EXIT_USAGE
+        }
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: bind ${bind_addr.text()}: ${e}")
+            return EXIT_NET
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let res = try run_flow_collector(fd, config)
+    match res {
+        .Ok(_) => EXIT_OK,
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e}"); EXIT_NET },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

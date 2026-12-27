@@ -1,0 +1,98 @@
+/// Unit and live UDP loopback NetFlow v5 + stateful IPFIX v10 collector tests for `flowcli`.
+namespace flowcli
+
+test "flowcli decodes IPFIX/NFv5 and caches templates across live UDP datagrams" {
+    let tmpl: net.ipfix.Template = net.ipfix.Template {
+        id: 256u16,
+        fields: [
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_TRANSPORT_PORT, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_TRANSPORT_PORT, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_PROTOCOL_IDENTIFIER, length: 1u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_PACKET_DELTA_COUNT, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_BGP_DESTINATION_AS_NUMBER, length: 4u16 },
+        ],
+    }
+    let rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+        template_id: 256u16,
+        fields: [
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 5])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_TRANSPORT_PORT, value: .Uint(54321u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_TRANSPORT_PORT, value: .Uint(443u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_PROTOCOL_IDENTIFIER, value: .Uint(6u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_PACKET_DELTA_COUNT, value: .Uint(120u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, value: .Uint(144000u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_BGP_DESTINATION_AS_NUMBER, value: .Uint(13335u64) },
+        ],
+    }
+    let enc_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+    enc_cache.insert(42u32, tmpl.clone())
+    let tmpl_wire: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message { domain_id: 42u32, sequence_number: 1u32, templates: [tmpl.clone()] },
+        enc_cache,
+    )?
+    let data_wire: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message { domain_id: 42u32, sequence_number: 2u32, records: [rec.clone()] },
+        enc_cache,
+    )?
+    let combined_wire: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message { domain_id: 42u32, sequence_number: 3u32, templates: [tmpl], records: [rec] },
+        enc_cache,
+    )?
+    let nf5_wire: Vec<u8> = net.ipfix.encode_netflow_v5(net.ipfix.NetflowV5Packet {
+        header: net.ipfix.NetflowV5Header { count: 1u16, flow_sequence: 9u32 },
+        records: [net.ipfix.NetflowV5Record {
+            src_addr: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+            dst_addr: std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]),
+            next_hop: std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]),
+            input_if: 1u16, output_if: 2u16, packets: 50u32, octets: 3200u32,
+            src_port: 51000u16, dst_port: 53u16, protocol: 17u8, src_as: 65001u16, dst_as: 13335u16,
+        }],
+    })?
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Offline fields + decode
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["fields", "bgp"]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("bgpDestinationAsNumber")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", hex_encode(combined_wire.view_of())]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("198.51.100.10:54321 -> 203.0.113.5:443")
+            assert txt.contains("bytes=144000")
+        }
+
+        // 2. Live UDP loopback collector: NFv5 + separate IPFIX template & data packets
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx_fd)
+        let port: u16 = std.sys.Net.local_port(rx_fd)?
+
+        scope {
+            let sender = fork {
+                let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move tx_fd)
+                let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+                std.sys.Net.send_to(tx_fd, dst, nf5_wire.view_of())?
+                std.sys.Net.send_to(tx_fd, dst, tmpl_wire.view_of())?
+                std.sys.Net.send_to(tx_fd, dst, data_wire.view_of())?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig { command: .Listen, max_packets: 3u64, timeout_ms: 5000u32 }
+                    let n: u64 = run_flow_collector(rx_fd, cfg)?
+                    assert n == 3u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("netflow-v5")
+                    assert out.contains("10.0.0.1:51000 -> 1.1.1.1:53")
+                    assert out.contains("198.51.100.10:54321 -> 203.0.113.5:443")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}

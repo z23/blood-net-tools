@@ -1,0 +1,64 @@
+/// Unit, dry-run, offline wire decode, and live UDP loopback DNS integration tests for `dnscli`.
+namespace dnscli
+
+priv fn serve_fake_dns(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..2u64 {
+        buf.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buf, 4096) catch { e => fail .Io("${e}") }
+        let req: net.dns.Message = net.dns.decode_message(buf.view_of()) catch { e => fail .Dns(e) }
+        let q: net.dns.Question = req.questions[0]
+        let answers: Vec<net.dns.Record> = match q.qtype {
+            .A => [net.dns.Record { name: q.name.clone(), rtype: .A, ttl: 300u32, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])) }],
+            .Ptr => [net.dns.Record { name: q.name.clone(), rtype: .Ptr, ttl: 600u32, rdata: .Ptr("bng-syd01.isp.example") }],
+            _ => [],
+        }
+        let resp: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, recursion_desired: true, recursion_available: true, rcode: .NoError },
+            questions: req.questions,
+            answers,
+        }
+        let wire: Vec<u8> = net.dns.encode_message(resp) catch { e => fail .Dns(e) }
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("${e}") }
+    }
+    0u8
+}
+
+test "dnscli handles dry-run hex, offline wire decode, live A query, and live IPv4 PTR" {
+    provide { std.sys.Host, net.dns.Dns.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+        let srv_arg: str = "@127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_dns(fd)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    // 1. Live A query (--short)
+                    let rc1: u8 = run_cli([srv_arg.clone(), "bng-syd01.isp.example", "A", "--short"])
+                    assert rc1 == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()? == "198.51.100.10\n"
+
+                    // 2. Live PTR auto-reversal + JSON
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc2: u8 = run_cli(["ptr", srv_arg.clone(), "198.51.100.10", "--json"])
+                    assert rc2 == EXIT_OK
+                    let ptr_txt: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert ptr_txt.contains("10.100.51.198.in-addr.arpa")
+                    assert ptr_txt.contains("bng-syd01.isp.example")
+
+                    // 3. Dry-run hex -> offline decode roundtrip
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc3: u8 = run_cli(["@1.1.1.1", "example.com", "AAAA", "--dry-run", "--hex", "--json"])
+                    assert rc3 == EXIT_OK
+                    let dry_txt: str = std.sys.Stdio.Capture.stdout_text()?
+                    let dec_res = try std.json.decode<DnsReport>(dry_txt)
+                    assert dec_res is .Ok(rep) && rep.request_hex is .Some(_)
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}

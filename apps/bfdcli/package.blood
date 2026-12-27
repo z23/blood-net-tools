@@ -1,0 +1,18 @@
+Package {
+    name: "bfdcli"
+    entry: "bfdcli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Net, .Random, .Clock]
+    test_caps: [.Stdio, .Env, .Net, .Random, .Clock, .Scheduler]
+    deps: [
+        Dep {
+            name: "net.bfd"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.5.0"
+                path: "pkg/bfd"
+            }
+            caps: [.Net]
+        }
+    ]
+}

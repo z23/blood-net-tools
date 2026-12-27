@@ -1,0 +1,51 @@
+/// Unit, dry-run, and HTTP-stub integration tests for `rccli`.
+namespace rccli
+
+test "rccli handles encode-key, dry-run YANG Patch, and full stubbed RESTCONF flows" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. encode-key
+        let rc_key: u8 = run_cli(["encode-key", "GigabitEthernet0/0/1"])
+        assert rc_key == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "GigabitEthernet0%2F0%2F1\n"
+
+        // 2. Dry-run RFC 8072 YANG Patch
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dry: u8 = run_cli([
+            "yang-patch", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--patch-id", "desc-1",
+            "--edit", "merge:/interface=Hu0%2F0:{\"description\":\"Uplink\"}",
+            "--dry-run", "--json",
+        ])
+        assert rc_dry == EXIT_OK
+        let rep_dry: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_dry.dry_run && rep_dry.method == "PATCH"
+        assert rep_dry.media_type == net.restconf.MEDIA_YANG_PATCH_JSON
+
+        // 3. Live stubbed GET + ETag + 404 structured RFC 8040 error
+        http.ClientStubCtrl.on_get(
+            "/restconf/data/ietf-interfaces:interfaces",
+            200,
+            "{\"ietf-interfaces:interfaces\":{\"interface\":[]}}",
+        )
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_get: u8 = run_cli(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--content", "config", "--pretty"])
+        assert rc_get == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("status=200")
+
+        http.ClientStubCtrl.on_delete(
+            "/restconf/data/ietf-interfaces:interfaces/interface=none",
+            404,
+            "{\"ietf-restconf:errors\":{\"error\":[{\"error-type\":\"application\",\"error-tag\":\"data-missing\",\"error-message\":\"Interface not found\"}]}}",
+        )
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_err: u8 = run_cli(["delete", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=none"])
+        assert rc_err == EXIT_PROTOCOL
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("data-missing")
+    }
+}

@@ -1,0 +1,422 @@
+/// `sflowcli` — sFlow v5 collector and wire decoder with L2/L3/L4 header & BGP gateway decoding.
+namespace sflowcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_NET: u8 = 2
+pub const EXIT_USAGE: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Listen,
+    Decode,
+    Help,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SampleFilter {
+    All,
+    FlowsOnly,
+    CountersOnly,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+pub struct CliConfig {
+    pub command: Command = .Listen,
+    pub listen_ip: str = "0.0.0.0",
+    pub port: u16 = net.sflow.PORT_SFLOW,
+    pub agent_filter: Option<str> = .None,
+    pub sample_filter: SampleFilter = .All,
+    pub max_datagrams: u64 = 0,
+    pub timeout_ms: u32 = 0,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+    pub decode_hex: str = "",
+}
+
+@derive(std.Show)
+pub enum Error {
+    Usage(str),
+    Io(str),
+    Sflow(net.sflow.Error),
+    Hex(str),
+}
+
+@derive(std.Json)
+pub struct SampleOut {
+    pub kind: str,
+    pub sequence: u32 = 0,
+    pub source_id: str,
+    pub summary: str,
+    pub details: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct DatagramOut {
+    pub agent: str,
+    pub sub_agent_id: u32 = 0,
+    pub sequence: u32 = 0,
+    pub uptime_ms: u32 = 0,
+    pub sample_count: u64 = 0,
+    pub samples: Vec<SampleOut> = [],
+    pub wire_hex: Option<str> = .None,
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0x0fu8 {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        out.push(hex_nibble(bytes[i] >> 4))
+        out.push(hex_nibble(bytes[i]))
+    }
+    out
+}
+
+priv fn nibble_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let raw: [u8] = input
+    let clean: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == ':' { continue }
+        clean.push(b)
+    }
+    if (clean.len() % 2) != 0 { fail .Hex("odd number of hex digits") }
+    let out: Vec<u8> = Vec.with_capacity(clean.len() / 2)
+    let i: u64 = 0
+    while i < clean.len() {
+        let .Some(hi) = nibble_val(clean[i]) else { fail .Hex("invalid hex character") }
+        let .Some(lo) = nibble_val(clean[i + 1]) else { fail .Hex("invalid hex character") }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn proto_label(p: u8) -> str {
+    match p {
+        1u8 => "ICMP(1)",
+        6u8 => "TCP(6)",
+        17u8 => "UDP(17)",
+        47u8 => "GRE(47)",
+        58u8 => "ICMPv6(58)",
+        _ => "proto(${p})",
+    }
+}
+
+priv fn format_speed(bps: u64) -> str {
+    if bps >= 1_000_000_000u64 && (bps % 1_000_000_000u64) == 0u64 { return "${bps / 1_000_000_000u64}G" }
+    if bps >= 1_000_000u64 && (bps % 1_000_000u64) == 0u64 { return "${bps / 1_000_000u64}M" }
+    "${bps}bps"
+}
+
+priv fn format_header_summary(h: net.sflow.HeaderSummary) -> str {
+    let out: str = ""
+    if h.vlan_id is .Some(v) { out.push("vlan=${v} ") }
+    match (h.src_ip, h.dst_ip) {
+        (.Some(s), .Some(d)) => {
+            out.push(s.text())
+            if h.src_port is .Some(sp) { out.push(":${sp}") }
+            out.push(" -> ")
+            out.push(d.text())
+            if h.dst_port is .Some(dp) { out.push(":${dp}") }
+            if h.ip_proto is .Some(p) { out.push(" ${proto_label(p)}") }
+            if h.tcp_flags is .Some(fl) { out.push(" tcp_flags=0x${hex_encode([fl])}") }
+        },
+        _ => out.push("ethertype=0x${hex_encode([(h.ethertype >> 8).to_u8(), (h.ethertype & 0xffu16).to_u8()])}"),
+    }
+    out
+}
+
+priv fn format_flow_sample(
+    seq: u32,
+    src_type: u32,
+    src_idx: u32,
+    rate: u32,
+    in_if: u32,
+    out_if: u32,
+    records: Vec<net.sflow.FlowRecord>,
+) -> SampleOut {
+    let summary: str = "rate=1:${rate} in=${in_if} out=${out_if}"
+    let details: Vec<str> = []
+    for i in 0..records.len() {
+        match records[i] {
+            .RawPacketHeader { header_protocol, frame_length, header, .. } => {
+                let parsed: str = match (try net.sflow.parse_header_summary(header_protocol, header.view_of())).ok() {
+                    .Some(h) => format_header_summary(h),
+                    .None => "raw_hdr(proto=${header_protocol}, bytes=${header.len()})",
+                }
+                summary.push(" len=${frame_length} ${parsed}")
+            },
+            .ExtendedSwitch { src_vlan, dst_vlan, src_priority, dst_priority } => {
+                details.push("switch vlan=${src_vlan}->${dst_vlan} pcp=${src_priority}->${dst_priority}")
+            },
+            .ExtendedRouter { next_hop, src_mask_len, dst_mask_len } => {
+                details.push("router nh=${next_hop.text()} masks=/${src_mask_len}->/${dst_mask_len}")
+            },
+            .ExtendedGateway { next_hop, my_as, src_as, src_peer_as, dst_as_path, communities, local_pref } => {
+                let path_str: str = ""
+                for j in 0..dst_as_path.len() {
+                    if j > 0 { path_str.push(" ") }
+                    path_str.push("${dst_as_path[j]}")
+                }
+                let line: str = "bgp nh=${next_hop.text()} my_as=${my_as} src_as=${src_as} peer_as=${src_peer_as} lp=${local_pref}"
+                if path_str.len() > 0 { line.push(" as_path=[${path_str}]") }
+                if communities.len() > 0 {
+                    line.push(" comm=")
+                    for j in 0..communities.len() {
+                        if j > 0 { line.push(",") }
+                        let hi: u32 = communities[j] >> 16
+                        let lo: u32 = communities[j] & 0xffffu32
+                        line.push("${hi}:${lo}")
+                    }
+                }
+                details.push(line)
+            },
+            .Unknown { enterprise, format, data } => {
+                details.push("unknown flow record ${enterprise}:${format} (${data.len()} bytes)")
+            },
+        }
+    }
+    SampleOut { kind: "flow", sequence: seq, source_id: "${src_type}:${src_idx}", summary, details }
+}
+
+priv fn format_counter_sample(
+    seq: u32,
+    src_type: u32,
+    src_idx: u32,
+    records: Vec<net.sflow.CounterRecord>,
+) -> SampleOut {
+    let summary: str = ""
+    let details: Vec<str> = []
+    for i in 0..records.len() {
+        match records[i] {
+            .GenericInterface(c) => {
+                let admin: str = if (c.if_status & 0x01u32) != 0u32 { "up" } else { "down" }
+                let oper: str = if (c.if_status & 0x02u32) != 0u32 { "up" } else { "down" }
+                let line: str = "ifIndex=${c.if_index} speed=${format_speed(c.if_speed)} status=${admin}/${oper} in_octets=${c.in_octets} out_octets=${c.out_octets} in_err=${c.in_errors} out_err=${c.out_errors} in_disc=${c.in_discards} out_disc=${c.out_discards}"
+                if summary.len() == 0 { summary = line } else { details.push(line) }
+            },
+            .Unknown { enterprise, format, data } => {
+                details.push("unknown counter record ${enterprise}:${format} (${data.len()} bytes)")
+            },
+        }
+    }
+    SampleOut { kind: "counter", sequence: seq, source_id: "${src_type}:${src_idx}", summary, details }
+}
+
+pub fn decode_datagram_out(raw: [u8], filter: SampleFilter, show_hex: bool) -> DatagramOut fails { Error } {
+    let dg: net.sflow.Datagram = net.sflow.decode_datagram(raw) catch { e => fail .Sflow(e) }
+    let samples: Vec<SampleOut> = []
+    for i in 0..dg.samples.len() {
+        match dg.samples[i] {
+            .Flow { sequence_number, source_id_type, source_id_index, sampling_rate, input_if, output_if, records, .. } => {
+                if !(filter is .CountersOnly) {
+                    samples.push(format_flow_sample(sequence_number, source_id_type, source_id_index, sampling_rate, input_if, output_if, records))
+                }
+            },
+            .Counter { sequence_number, source_id_type, source_id_index, records } => {
+                if !(filter is .FlowsOnly) {
+                    samples.push(format_counter_sample(sequence_number, source_id_type, source_id_index, records))
+                }
+            },
+            .Unknown { enterprise, format, data } => {
+                if filter is .All {
+                    samples.push(SampleOut {
+                        kind: "unknown", source_id: "-",
+                        summary: "enterprise=${enterprise} format=${format} len=${data.len()}",
+                    })
+                }
+            },
+        }
+    }
+    DatagramOut {
+        agent: dg.agent_addr.text(),
+        sub_agent_id: dg.sub_agent_id,
+        sequence: dg.sequence_number,
+        uptime_ms: dg.uptime_ms,
+        sample_count: samples.len(),
+        samples,
+        wire_hex: if show_hex { .Some(hex_encode(raw)) } else { .None },
+    }
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("missing value for ${flag}") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    std.num.parse_u32(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer '${raw}' for ${flag}")
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = args[0]
+    if first == "-h" || first == "--help" || first == "help" { return CliConfig { command: .Help } }
+
+    let command: Command = match first {
+        "listen" => .Listen,
+        "decode" => .Decode,
+        _ => fail .Usage("unknown command '${first}' (expected: listen, decode)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" { return CliConfig { command: .Help } }
+        else if tok == "--listen" { config.listen_ip = take_val(args, i, tok)?; i += 2 }
+        else if tok == "--port" || tok == "-p" {
+            let p: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if p > 65535u32 { fail .Usage("--port must be 0..65535") }
+            config.port = p.to_u16(); i += 2
+        }
+        else if tok == "--agent" { config.agent_filter = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--flows-only" { config.sample_filter = .FlowsOnly; i += 1 }
+        else if tok == "--counters-only" { config.sample_filter = .CountersOnly; i += 1 }
+        else if tok == "--count" { config.max_datagrams = parse_u32_flag(take_val(args, i, tok)?, tok)?.to_u64(); i += 2 }
+        else if tok == "--timeout-ms" { config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--hex" { config.show_hex = true; i += 1 }
+        else if tok == "--json" { config.output_format = .Json; i += 1 }
+        else if tok.starts_with("-") { fail .Usage("unknown flag '${tok}'") }
+        else if command is .Decode { config.decode_hex = tok.clone(); i += 1 }
+        else { fail .Usage("unexpected argument '${tok}'") }
+    }
+    if command is .Decode && config.decode_hex.len() == 0 { fail .Usage("decode requires a hex sFlow v5 datagram") }
+    config
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io("poll: ${e}") }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if reg is .Err(e) {
+        let _c = try std.sys.Poll.close(mut poller)
+        fail .Io("poll reg: ${e}")
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let timeout_opt: Option<u64> = if timeout_ms > 0u32 { .Some(timeout_ms.to_u64() * 1_000_000) } else { .None }
+    let w = try std.sys.Poll.wait(mut poller, mut evs, timeout_opt)
+    std.sys.Poll.close(mut poller) catch { e => fail .Io("poll close: ${e}") }
+    match w { .Ok(n) => n > 0, .Err(e) => fail .Io("poll wait: ${e}") }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+}
+
+priv fn emit_datagram(dg: DatagramOut, fmt: OutputFormat) needs { std.sys.Stdio } {
+    if fmt is .Json {
+        write_line(std.json.encode(dg))
+        return
+    }
+    write_line("sflow-v5 agent=${dg.agent} sub=${dg.sub_agent_id} seq=${dg.sequence} uptime=${dg.uptime_ms}ms samples=${dg.sample_count}")
+    for i in 0..dg.samples.len() {
+        let s: SampleOut = dg.samples[i]
+        write_line("  [${s.kind} seq=${s.sequence} src=${s.source_id}] ${s.summary}")
+        for j in 0..s.details.len() { write_line("    ${s.details[j]}") }
+    }
+    if dg.wire_hex is .Some(h) { write_line("  wire=${h}") }
+}
+
+pub fn run_sflow_collector(
+    fd: std.os.Fd,
+    config: CliConfig,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io("nonblock: ${e}") }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let handled: u64 = 0
+    while config.max_datagrams == 0u64 || handled < config.max_datagrams {
+        if !wait_readable(fd.borrow(), config.timeout_ms)? { break }
+        rx.clear()
+        let info_opt: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut rx, 65535)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => fail .Io("recv: ${e}"),
+        }
+        let .Some(info) = info_opt else { continue }
+        let dg: DatagramOut = decode_datagram_out(rx.view_of(), config.sample_filter, config.show_hex) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: sFlow decode failed from ${info.addr.text()}: ${e}")
+                continue
+            }
+        }
+        if config.agent_filter is .Some(want) && want != dg.agent { continue }
+        emit_datagram(dg, config.output_format)
+        handled += 1
+    }
+    handled
+}
+
+pub fn usage_text() -> str {
+    "sflowcli — sFlow v5 collector and wire decoder\n\nUSAGE:\n  sflowcli listen [--listen <ip>] [--port <6343>] [--agent <ip>] [--flows-only|--counters-only] [--count <n>] [--timeout-ms <ms>] [--hex] [--json]\n  sflowcli decode <hex> [--flows-only|--counters-only] [--hex] [--json]\n"
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let config: CliConfig = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return EXIT_USAGE
+        }
+    }
+    if config.command is .Help {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+        return EXIT_OK
+    }
+    if config.command is .Decode {
+        let res = try {
+            let raw: Vec<u8> = hex_decode(config.decode_hex)?
+            decode_datagram_out(raw.view_of(), config.sample_filter, config.show_hex)?
+        }
+        return match res {
+            .Ok(dg) => { emit_datagram(dg, config.output_format); EXIT_OK },
+            .Err(e) => { std.sys.Stdio.eprintln("error: ${e}"); EXIT_ERROR },
+        }
+    }
+
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(config.listen_ip, config.port) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid --listen IP '${config.listen_ip}'")
+            return EXIT_USAGE
+        }
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: bind ${bind_addr.text()}: ${e}")
+            return EXIT_NET
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let res = try run_sflow_collector(fd, config)
+    match res {
+        .Ok(_) => EXIT_OK,
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e}"); EXIT_NET },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

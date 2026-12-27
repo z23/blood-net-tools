@@ -1,0 +1,122 @@
+/// Unit, dry-run Protobuf hex, and live HTTP/2 gRPC loopback integration tests for `gnmicli`.
+namespace gnmicli
+
+@derive(Copy)
+priv struct FakeGnmiServer {}
+
+impl grpc.ServerHandler for FakeGnmiServer {
+    fn start(mut _h: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        let meta: grpc.Metadata = call.metadata()
+        if (meta.get("username") ?? "") != "ops" || (meta.get("password") ?? "") != "gnmi-pass" {
+            fail grpc.Status.unauthenticated("bad creds")
+        }
+    }
+
+    fn message(mut _h: Self, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        let p: str = call.path()
+        if p == net.gnmi.RPC_CAPABILITIES {
+            let resp: Vec<u8> = net.gnmi.encode_capability_response(net.gnmi.CapabilityResponse {
+                supported_models: [net.gnmi.ModelData { name: "openconfig-interfaces", organization: "OpenConfig", version: "3.0.0" }],
+                supported_encodings: [.JsonIetf, .Proto],
+                gnmi_version: "0.10.0",
+            })
+            call.send_message(move resp)?
+            call.finish(grpc.Status.ok())
+            return
+        }
+        if p == net.gnmi.RPC_GET {
+            let req: net.gnmi.GetRequest = net.gnmi.decode_get_request(payload.view_of()) catch {
+                _ => fail grpc.Status.invalid_argument("bad get")
+            }
+            let tp: net.gnmi.Path = if req.paths.is_empty() { net.gnmi.Path {} } else { req.paths[0].clone() }
+            let resp: Vec<u8> = net.gnmi.encode_get_response(net.gnmi.GetResponse {
+                notifications: [net.gnmi.Notification {
+                    timestamp_ns: 100,
+                    updates: [net.gnmi.Update { path: tp, val: .UintVal(987654u64) }],
+                }],
+            })
+            call.send_message(move resp)?
+            call.finish(grpc.Status.ok())
+            return
+        }
+        if p == net.gnmi.RPC_SET {
+            let req: net.gnmi.SetRequest = net.gnmi.decode_set_request(payload.view_of()) catch {
+                _ => fail grpc.Status.invalid_argument("bad set")
+            }
+            let tp: net.gnmi.Path = if req.updates.is_empty() { net.gnmi.Path {} } else { req.updates[0].path.clone() }
+            let resp: Vec<u8> = net.gnmi.encode_set_response(net.gnmi.SetResponse {
+                results: [net.gnmi.UpdateResult { path: tp, op: .Update }],
+                timestamp_ns: 200,
+            })
+            call.send_message(move resp)?
+            call.finish(grpc.Status.ok())
+            return
+        }
+        call.finish(grpc.Status.unimplemented("unknown rpc"))
+    }
+
+    fn half_close(mut _h: Self, mut _call: grpc.ServerCall) fails { grpc.Status } { () }
+    fn cancel(mut _h: Self, mut _call: grpc.ServerCall, _cause: grpc.CancelCause) { () }
+}
+
+priv fn serve_fake_gnmi(listener: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for _ in 0..3u64 {
+        let peer: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("accept: ${e}") }
+        let sock: http.H2Socket = http.H2Socket.accept(move peer, http.H2Config.streaming()) catch {
+            e => fail .Io("h2 accept: ${e}")
+        }
+        let conn = grpc.ServerConnection.new(move sock, FakeGnmiServer {})
+        let started: u64 = std.sys.Clock.now()
+        while !conn.is_closed() && std.sys.Clock.now() - started < 5_000_000_000u64 {
+            conn.poll(std.sys.Clock.now() + 2_000_000u64)
+        }
+        conn.close()
+    }
+    0u8
+}
+
+test "gnmicli dry-run protobuf hex and live HTTP/2 gRPC loopback caps/get/set" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_gnmi(listener)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Env.Test.set("GNMI_PASSWORD", "gnmi-pass")
+
+                    // 1. Dry-run protobuf hex
+                    let rc_dry: u8 = run_cli([
+                        "get", target.clone(), "/interfaces/interface[name=Hu0/0/0/0]/state/counters/in-octets",
+                        "--dry-run", "--hex", "--json",
+                    ])
+                    assert rc_dry == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("request_hex")
+
+                    // 2. Live Capabilities
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_caps: u8 = run_cli(["caps", target.clone(), "-u", "ops"])
+                    assert rc_caps == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("openconfig-interfaces")
+
+                    // 3. Live Get
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_get: u8 = run_cli(["get", target.clone(), "-u", "ops", "/interfaces/interface[name=Hu0/0/0/0]/state/counters/in-octets"])
+                    assert rc_get == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("987654")
+
+                    // 4. Live Set
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc_set: u8 = run_cli(["set", target.clone(), "-u", "ops", "--update", "/system/config/hostname=str:bng-syd01"])
+                    assert rc_set == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("SET [Update]")
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}

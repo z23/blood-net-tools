@@ -1,0 +1,57 @@
+/// Unit decode and live UDP loopback RFC 5880 BFD FSM negotiation tests for `bfdcli`.
+namespace bfdcli
+
+priv fn run_peer_bfd(fd: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let peer_sess: net.bfd.Session = net.bfd.Session.new(net.bfd.SessionConfig {
+        local_disc: 0x2222_3333u32,
+        desired_min_tx_us: 200_000u32,
+        required_min_rx_us: 200_000u32,
+        detect_mult: 3u8,
+    })
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    for _ in 0..3u64 {
+        buf.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buf, 512) catch { e => fail .Io("${e}") }
+        let pkt: net.bfd.ControlPacket = net.bfd.decode_control(buf.view_of()) catch { e => fail .Bfd(e) }
+        let _evs = peer_sess.receive(pkt, std.sys.Clock.now() / 1000u64)
+        let reply: net.bfd.ControlPacket = peer_sess.build_packet(.None)
+        let wire: Vec<u8> = net.bfd.encode_control(reply) catch { e => fail .Bfd(e) }
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("${e}") }
+        if reply.state is .Up { break }
+    }
+    0u8
+}
+
+test "bfdcli negotiates RFC 5880 Down -> Init -> Up over live UDP loopback and decodes hex" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+        let target: str = "127.0.0.1:${port}"
+
+        scope {
+            let peer = fork { run_peer_bfd(fd)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let rc: u8 = run_cli(["probe", target.clone(), "--my-disc", "111111", "--min-tx-ms", "200", "--min-rx-ms", "200", "--hex"])
+                    assert rc == EXIT_OK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert txt.contains("RESULT UP")
+                    assert txt.contains("Down -> Up")
+                }
+            }
+            let _ = peer.join()?
+            client_res?
+        }
+
+        // Offline hex decode check
+        let sample_wire: Vec<u8> = net.bfd.encode_control(net.bfd.ControlPacket {
+            state: .Up, my_discriminator: 42u32, your_discriminator: 99u32,
+        })?
+        provide { std.sys.Stdio.Capture } {
+            let rc_dec: u8 = run_cli(["decode", hex_encode(sample_wire.view_of())])
+            assert rc_dec == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("state=Up")
+        }
+    }
+}

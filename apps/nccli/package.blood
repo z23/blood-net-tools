@@ -1,0 +1,18 @@
+Package {
+    name: "nccli"
+    entry: "nccli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock]
+    test_caps: [.Stdio, .Env, .Fs, .Process, .Clock]
+    deps: [
+        Dep {
+            name: "net.netconf"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.5.0"
+                path: "pkg/netconf"
+            }
+            caps: [.Process]
+        }
+    ]
+}

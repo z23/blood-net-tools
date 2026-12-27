@@ -1,0 +1,728 @@
+/// OpenConfig gNMI CLI client over gRPC (`gnmicli`: capabilities, get, set, subscribe, --dry-run).
+namespace gnmicli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_RPC_ERR: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { Caps, Get, Set, Subscribe, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode { Live, DryRun }
+
+@derive(std.Eq, std.Show)
+pub enum SecretSource { DefaultEnv, EnvVar(str), Inline(str) }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Gnmi(net.gnmi.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command,
+    pub target: str = "",
+    pub port_override: Option<u16> = .None,
+    pub use_tls: bool = false,
+    pub ca_file: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub password_source: SecretSource = .DefaultEnv,
+    pub timeout_ms: u32 = 10_000,
+    pub prefix: Option<str> = .None,
+    pub paths: Vec<str> = [],
+    pub data_type: net.gnmi.DataType = .All,
+    pub encoding: net.gnmi.Encoding = .JsonIetf,
+    pub set_updates: Vec<str> = [],
+    pub set_replaces: Vec<str> = [],
+    pub set_deletes: Vec<str> = [],
+    pub list_mode: net.gnmi.ListMode = .Stream,
+    pub sub_mode: net.gnmi.SubscriptionMode = .TargetDefined,
+    pub sample_ms: u64 = 5_000,
+    pub max_updates: u64 = 10,
+    pub poll_count: u64 = 1,
+    pub updates_only: bool = false,
+    pub model_filter: str = "",
+    pub show_hex: bool = false,
+    pub run_mode: RunMode = .Live,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelRow {
+    pub name: str,
+    pub organization: str,
+    pub version: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UpdateRow {
+    pub timestamp_ns: i64,
+    pub path: str,
+    @std.Json(rename: "type")
+    pub value_type: str,
+    pub value: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SetResultRow {
+    pub path: str,
+    pub op: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GnmiReport {
+    pub command: str,
+    pub target: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub rtt_us: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub gnmi_version: Option<str> = .None,
+    pub encodings: Vec<str> = [],
+    pub models: Vec<ModelRow> = [],
+    pub updates: Vec<UpdateRow> = [],
+    pub deletes: Vec<str> = [],
+    pub set_results: Vec<SetResultRow> = [],
+    pub synced: bool = false,
+    @std.Json(omit_empty)
+    pub request_bytes: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub request_hex: Option<str> = .None,
+}
+
+pub fn ascii_lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn hex_encode(data: [u8]) -> str {
+    let out: str = std.text.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
+        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+    }
+    out
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u64 = parse_u64_flag(raw, flag)?
+    if n == 0u64 || n > 65535u64 { fail .Usage("${flag} must be 1..65535") }
+    n.to_u16()
+}
+
+pub fn Command.label(command: Command) -> str {
+    match command {
+        .Caps => "caps",
+        .Get => "get",
+        .Set => "set",
+        .Subscribe => "subscribe",
+        .Help => "help",
+    }
+}
+
+pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fails { Error } {
+    let trimmed: str = target.trim()
+    if trimmed.len() == 0 { fail .Usage("empty target") }
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '['") }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port'") }
+            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "port")?)
+        }
+    } else {
+        let colons: u64 = 0
+        let first: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first].clone()
+            parsed_port = .Some(parse_u16_flag(trimmed[first + 1..trimmed.len()].clone(), "port")?)
+        } else {
+            host = trimmed
+        }
+    }
+    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? net.gnmi.DEFAULT_PORT }
+    (host, port)
+}
+
+pub fn parse_typed_value(raw: str) -> net.gnmi.TypedValue fails { Error } {
+    let t: str = raw.trim()
+    if t.starts_with("str:") { return .StringVal(t[4..t.len()].clone()) }
+    if t.starts_with("ascii:") { return .AsciiVal(t[6..t.len()].clone()) }
+    if t.starts_with("json:") { return .JsonVal(std.bytes.of_str(t[5..t.len()].clone())) }
+    if t.starts_with("json_ietf:") { return .JsonIetfVal(std.bytes.of_str(t[10..t.len()].clone())) }
+    if t.starts_with("bool:") {
+        let b: str = ascii_lower(t[5..t.len()].clone())
+        if b == "true" || b == "1" { return .BoolVal(true) }
+        if b == "false" || b == "0" { return .BoolVal(false) }
+        fail .Usage("invalid bool value '${raw}'")
+    }
+    if t.starts_with("int:") {
+        let n: i64 = std.num.parse_i64(t[4..t.len()].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid int value '${raw}'")
+        }
+        return .IntVal(n)
+    }
+    if t.starts_with("uint:") {
+        let n: u64 = parse_u64_flag(t[5..t.len()].clone(), "uint")?
+        return .UintVal(n)
+    }
+    if t.starts_with("{") || t.starts_with("[") {
+        return .JsonIetfVal(std.bytes.of_str(t))
+    }
+    .StringVal(t)
+}
+
+pub fn format_typed_value(v: net.gnmi.TypedValue) -> (str, str) {
+    match v {
+        .Empty => ("empty", ""),
+        .StringVal(s) => ("string", s.clone()),
+        .IntVal(n) => ("int", "${n}"),
+        .UintVal(n) => ("uint", "${n}"),
+        .BoolVal(b) => ("bool", "${b}"),
+        .BytesVal(b) => ("bytes", "0x${hex_encode(b.view_of())}"),
+        .FloatVal(f) => ("float", "${f}"),
+        .DoubleVal(f) => ("double", "${f}"),
+        .DecimalVal { digits, precision } => ("decimal", "${digits}e-${precision}"),
+        .LeafList(items) => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let (_, s) = format_typed_value(items[i])
+                parts.push(s)
+            }
+            ("leaf_list", "[${std.text.join(parts, ", ")}]")
+        },
+        .AnyVal(b) => ("any", "0x${hex_encode(b.view_of())}"),
+        .JsonVal(b) => match (try std.text.from_utf8_slice(b.view_of())).ok() {
+            .Some(s) => ("json", s),
+            .None => ("json", "0x${hex_encode(b.view_of())}"),
+        },
+        .JsonIetfVal(b) => match (try std.text.from_utf8_slice(b.view_of())).ok() {
+            .Some(s) => ("json_ietf", s),
+            .None => ("json_ietf", "0x${hex_encode(b.view_of())}"),
+        },
+        .AsciiVal(s) => ("ascii", s.clone()),
+        .ProtoBytes(b) => ("proto_bytes", "0x${hex_encode(b.view_of())}"),
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let command: Command = match ascii_lower(args[0]) {
+        "caps" | "capabilities" => .Caps,
+        "get" => .Get,
+        "set" => .Set,
+        "subscribe" | "sub" => .Subscribe,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected caps, get, set, subscribe, help)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "--port" {
+            config.port_override = .Some(parse_u16_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--tls" {
+            config.use_tls = true
+            i += 1
+        } else if tok == "--cleartext" {
+            config.use_tls = false
+            i += 1
+        } else if tok == "--ca" {
+            config.use_tls = true
+            config.ca_file = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-u" || tok == "--user" {
+            config.username = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-p" || tok == "--password" {
+            config.password_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--password-env" {
+            config.password_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--timeout-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > std.u32.MAX_U64 { fail .Usage("--timeout-ms exceeds u32") }
+            config.timeout_ms = n.to_u32()
+            i += 2
+        } else if tok == "--prefix" {
+            config.prefix = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--type" || tok == "--data-type" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.data_type = match v {
+                "all" => .All, "config" => .Config, "state" => .State, "operational" => .Operational,
+                _ => fail .Usage("--type must be all, config, state, or operational"),
+            }
+            i += 2
+        } else if tok == "--encoding" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.encoding = match v {
+                "json" => .Json, "json_ietf" | "json-ietf" => .JsonIetf,
+                "proto" => .Proto, "ascii" => .Ascii, "bytes" => .Bytes,
+                _ => fail .Usage("--encoding must be json_ietf, json, proto, ascii, or bytes"),
+            }
+            i += 2
+        } else if tok == "--update" {
+            config.set_updates.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--replace" {
+            config.set_replaces.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--delete" {
+            config.set_deletes.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--mode" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.list_mode = match v {
+                "stream" => .Stream, "once" => .Once, "poll" => .Poll,
+                _ => fail .Usage("--mode must be stream, once, or poll"),
+            }
+            i += 2
+        } else if tok == "--sub-mode" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.sub_mode = match v {
+                "target-defined" | "target_defined" => .TargetDefined,
+                "on-change" | "on_change" => .OnChange,
+                "sample" => .Sample,
+                _ => fail .Usage("--sub-mode must be target-defined, on-change, or sample"),
+            }
+            i += 2
+        } else if tok == "--sample-ms" {
+            config.sample_ms = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--count" {
+            config.max_updates = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--polls" {
+            config.poll_count = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--updates-only" {
+            config.updates_only = true
+            i += 1
+        } else if tok == "--filter" {
+            config.model_filter = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'gnmicli help' for usage)")
+        } else if config.target.len() == 0 {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            config.paths.push(tok.clone())
+            i += 1
+        }
+    }
+    if config.target.len() == 0 { fail .Usage("command '${config.command.label()}' requires a target host[:port]") }
+    if (config.command is .Get | .Subscribe) && config.paths.len() == 0 {
+        fail .Usage("${config.command.label()} requires at least one gNMI path")
+    }
+    if config.command is .Set && config.set_updates.len() == 0 && config.set_replaces.len() == 0 && config.set_deletes.len() == 0 {
+        fail .Usage("set requires at least one --update, --replace, or --delete")
+    }
+    config
+}
+
+priv fn parse_set_pair(spec: str) -> net.gnmi.Update fails { Error } {
+    // Find '=' outside [...] key predicates
+    let depth: i32 = 0
+    let split_at: Option<u64> = .None
+    for i in 0..spec.len() {
+        let b: u8 = spec.byte(i)
+        if b == '[' { depth += 1 }
+        else if b == ']' && depth > 0 { depth -= 1 }
+        else if b == '=' && depth == 0 {
+            split_at = .Some(i)
+            break
+        }
+    }
+    let .Some(eq) = split_at else { fail .Usage("set spec '${spec}' must be '<path>=<value>'") }
+    let p: net.gnmi.Path = net.gnmi.parse_path(spec[0..eq].clone()) catch { e => fail .Gnmi(e) }
+    let v: net.gnmi.TypedValue = parse_typed_value(spec[eq + 1..spec.len()].clone())?
+    net.gnmi.Update { path: p, val: v }
+}
+
+priv fn build_get_req(config: CliConfig) -> net.gnmi.GetRequest fails { Error } {
+    let prefix: Option<net.gnmi.Path> = match config.prefix {
+        .Some(p) => .Some(net.gnmi.parse_path(p) catch { e => fail .Gnmi(e) }),
+        .None => .None,
+    }
+    let paths: Vec<net.gnmi.Path> = Vec.with_capacity(config.paths.len())
+    for i in 0..config.paths.len() {
+        paths.push(net.gnmi.parse_path(config.paths[i]) catch { e => fail .Gnmi(e) })
+    }
+    net.gnmi.GetRequest { prefix, paths, data_type: config.data_type, encoding: config.encoding }
+}
+
+priv fn build_set_req(config: CliConfig) -> net.gnmi.SetRequest fails { Error } {
+    let prefix: Option<net.gnmi.Path> = match config.prefix {
+        .Some(p) => .Some(net.gnmi.parse_path(p) catch { e => fail .Gnmi(e) }),
+        .None => .None,
+    }
+    let updates: Vec<net.gnmi.Update> = Vec.with_capacity(config.set_updates.len())
+    for i in 0..config.set_updates.len() { updates.push(parse_set_pair(config.set_updates[i])?) }
+    let replaces: Vec<net.gnmi.Update> = Vec.with_capacity(config.set_replaces.len())
+    for i in 0..config.set_replaces.len() { replaces.push(parse_set_pair(config.set_replaces[i])?) }
+    let deletes: Vec<net.gnmi.Path> = Vec.with_capacity(config.set_deletes.len())
+    for i in 0..config.set_deletes.len() {
+        deletes.push(net.gnmi.parse_path(config.set_deletes[i]) catch { e => fail .Gnmi(e) })
+    }
+    net.gnmi.SetRequest { prefix, deletes, replaces, updates }
+}
+
+priv fn build_sub_req(config: CliConfig) -> net.gnmi.SubscribeRequest fails { Error } {
+    let prefix: Option<net.gnmi.Path> = match config.prefix {
+        .Some(p) => .Some(net.gnmi.parse_path(p) catch { e => fail .Gnmi(e) }),
+        .None => .None,
+    }
+    let subs: Vec<net.gnmi.Subscription> = Vec.with_capacity(config.paths.len())
+    for i in 0..config.paths.len() {
+        let p: net.gnmi.Path = net.gnmi.parse_path(config.paths[i]) catch { e => fail .Gnmi(e) }
+        subs.push(net.gnmi.Subscription {
+            path: p,
+            mode: config.sub_mode,
+            sample_interval_ns: if config.sub_mode is .Sample { config.sample_ms * 1_000_000u64 } else { 0u64 },
+        })
+    }
+    .Subscribe(net.gnmi.SubscriptionList {
+        prefix, subscriptions: subs, mode: config.list_mode,
+        encoding: config.encoding, updates_only: config.updates_only,
+    })
+}
+
+priv fn collect_notification(n: net.gnmi.Notification, mut updates: Vec<UpdateRow>, mut deletes: Vec<str>) {
+    let pref: str = match n.prefix {
+        .Some(p) => net.gnmi.format_path(p),
+        .None => "",
+    }
+    for i in 0..n.updates.len() {
+        let u: net.gnmi.Update = n.updates[i]
+        let (vt, vs) = format_typed_value(u.val)
+        let pstr: str = net.gnmi.format_path(u.path)
+        let full: str = if pref.len() > 0 && !pstr.starts_with(pref) { "${pref}${pstr}" } else { pstr }
+        updates.push(UpdateRow { timestamp_ns: n.timestamp_ns, path: full, value_type: vt, value: vs })
+    }
+    for i in 0..n.deletes.len() {
+        deletes.push(net.gnmi.format_path(n.deletes[i]))
+    }
+}
+
+priv fn resolve_creds(config: CliConfig) -> Option<net.gnmi.Credentials> needs { std.sys.Env } fails { Error } {
+    let .Some(u) = config.username else { return .None }
+    let pw: str = match config.password_source {
+        .Inline(p) => p.clone(),
+        .EnvVar(v) => match std.sys.Env.var(v) { .Some(val) => val, .None => fail .Usage("password env '${v}' unset") },
+        .DefaultEnv => std.sys.Env.var("GNMI_PASSWORD") ?? "",
+    }
+    .Some(net.gnmi.Credentials { username: u.clone(), password: pw })
+}
+
+priv fn op_label(op: net.gnmi.UpdateOp) -> str {
+    match op {
+        .Update => "Update",
+        .Replace => "Replace",
+        .Delete => "Delete",
+        .Invalid => "Invalid",
+        .Unknown(v) => "Unknown(${v})",
+    }
+}
+
+priv fn encoding_label(e: net.gnmi.Encoding) -> str {
+    match e {
+        .Json => "JSON",
+        .Bytes => "BYTES",
+        .Proto => "PROTO",
+        .Ascii => "ASCII",
+        .JsonIetf => "JSON_IETF",
+        .Unknown(v) => "UNKNOWN(${v})",
+    }
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> GnmiReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let (host, port) = split_host_port(config.target, config.port_override)?
+    let target_str: str = "${host}:${port}"
+
+    let req_wire: Vec<u8> = match config.command {
+        .Caps => net.gnmi.encode_capability_request(net.gnmi.CapabilityRequest {}),
+        .Get => net.gnmi.encode_get_request(build_get_req(config)?),
+        .Set => net.gnmi.encode_set_request(build_set_req(config)?),
+        .Subscribe => net.gnmi.encode_subscribe_request(build_sub_req(config)?),
+        .Help => [],
+    }
+    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+
+    if config.run_mode is .DryRun {
+        return GnmiReport {
+            command: config.command.label(), target: target_str, dry_run: true, ok: true,
+            request_bytes: .Some(req_wire.len()), request_hex: req_hex,
+        }
+    }
+
+    let creds: Option<net.gnmi.Credentials> = resolve_creds(config)?
+    let ch_cfg: grpc.ChannelConfig = if config.use_tls {
+        let roots: tls.TrustStore = match config.ca_file {
+            .Some(path) => {
+                let pem: Vec<u8> = std.sys.Fs.read(path) catch {
+                    std.sys.IoError { kind, path: ep } => fail .Io("failed to read CA '${ep}': ${kind}")
+                }
+                tls.TrustStore.from_pem(pem.view_of()) catch { e => fail .Io("invalid CA PEM: ${e}") }
+            },
+            .None => tls.TrustStore.system() catch { e => fail .Io("failed to load system TLS roots: ${e}") },
+        }
+        grpc.ChannelConfig.tls(host, port, move roots) catch {
+            st => fail .Gnmi(.Grpc { code: st.code, message: st.message })
+        }
+    } else {
+        grpc.ChannelConfig.cleartext(host, port) catch {
+            st => fail .Gnmi(.Grpc { code: st.code, message: st.message })
+        }
+    }
+    let ch_cfg2: grpc.ChannelConfig = ch_cfg.with_private_ips().with_default_timeout_ms(config.timeout_ms.to_u64())
+    let ch: grpc.Channel = grpc.Channel.open(move ch_cfg2) catch {
+        st => fail .Gnmi(.Grpc { code: st.code, message: st.message })
+    }
+    let client: net.gnmi.Client = net.gnmi.Client.new(move ch, creds)
+    defer net.gnmi.Client.close(move client)
+
+    let t0: u64 = std.sys.Clock.now()
+    match config.command {
+        .Caps => {
+            let caps: net.gnmi.CapabilityResponse = client.capabilities(grpc.CallOptions.default()) catch { e => fail .Gnmi(e) }
+            let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+            let encs: Vec<str> = Vec.with_capacity(caps.supported_encodings.len())
+            for i in 0..caps.supported_encodings.len() { encs.push(encoding_label(caps.supported_encodings[i])) }
+            let needle: str = ascii_lower(config.model_filter.trim())
+            let models: Vec<ModelRow> = []
+            for i in 0..caps.supported_models.len() {
+                let m: net.gnmi.ModelData = caps.supported_models[i]
+                let row_str: str = "${m.name} ${m.organization} ${m.version}"
+                if needle.len() == 0 || ascii_lower(row_str).contains(needle) {
+                    models.push(ModelRow { name: m.name.clone(), organization: m.organization.clone(), version: m.version.clone() })
+                }
+            }
+            GnmiReport {
+                command: "caps", target: target_str, dry_run: false, ok: true, rtt_us: .Some(rtt_us),
+                gnmi_version: .Some(caps.gnmi_version), encodings: encs, models,
+                request_bytes: .Some(req_wire.len()), request_hex: req_hex,
+            }
+        },
+        .Get => {
+            let get_req: net.gnmi.GetRequest = build_get_req(config)?
+            let resp: net.gnmi.GetResponse = client.get(get_req, grpc.CallOptions.default()) catch { e => fail .Gnmi(e) }
+            let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+            let updates: Vec<UpdateRow> = []
+            let deletes: Vec<str> = []
+            for i in 0..resp.notifications.len() {
+                collect_notification(resp.notifications[i], mut updates, mut deletes)
+            }
+            GnmiReport {
+                command: "get", target: target_str, dry_run: false, ok: true, rtt_us: .Some(rtt_us),
+                updates, deletes, request_bytes: .Some(req_wire.len()), request_hex: req_hex,
+            }
+        },
+        .Set => {
+            let set_req: net.gnmi.SetRequest = build_set_req(config)?
+            let resp: net.gnmi.SetResponse = client.set(set_req, grpc.CallOptions.default()) catch { e => fail .Gnmi(e) }
+            let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+            let rows: Vec<SetResultRow> = Vec.with_capacity(resp.results.len())
+            for i in 0..resp.results.len() {
+                rows.push(SetResultRow { path: net.gnmi.format_path(resp.results[i].path), op: op_label(resp.results[i].op) })
+            }
+            GnmiReport {
+                command: "set", target: target_str, dry_run: false, ok: true, rtt_us: .Some(rtt_us),
+                set_results: rows, request_bytes: .Some(req_wire.len()), request_hex: req_hex,
+            }
+        },
+        .Subscribe => {
+            let sub_req: net.gnmi.SubscribeRequest = build_sub_req(config)?
+            let sub: net.gnmi.SubscribeStream = client.subscribe(sub_req, grpc.CallOptions.default()) catch { e => fail .Gnmi(e) }
+            let updates: Vec<UpdateRow> = []
+            let deletes: Vec<str> = []
+            let synced: bool = false
+            let polls_sent: u64 = 0
+            let loop_res: Result<(), Error> = try {
+                while updates.len() < config.max_updates {
+                    let next: Option<net.gnmi.SubscribeResponse> = sub.recv(mut client) catch { e => fail .Gnmi(e) }
+                    match next {
+                        .None => break,
+                        .Some(.Update(n)) => collect_notification(n, mut updates, mut deletes),
+                        .Some(.SyncResponse(ok_sync)) => {
+                            synced = ok_sync
+                            if config.list_mode is .Once { break }
+                            if config.list_mode is .Poll {
+                                if polls_sent < config.poll_count {
+                                    sub.poll(mut client) catch { e => fail .Gnmi(e) }
+                                    polls_sent += 1
+                                } else {
+                                    break
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            net.gnmi.SubscribeStream.close(move sub, mut client)
+            loop_res?
+            let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+            GnmiReport {
+                command: "subscribe", target: target_str, dry_run: false, ok: true, rtt_us: .Some(rtt_us),
+                updates, deletes, synced, request_bytes: .Some(req_wire.len()), request_hex: req_hex,
+            }
+        },
+        .Help => fail .Usage("internal"),
+    }
+}
+
+priv fn format_rtt(rtt_us: u64) -> str {
+    let whole: u64 = rtt_us / 1000u64
+    let frac: u64 = (rtt_us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+pub fn render_report_text(report: GnmiReport) -> str {
+    let out: str = ""
+    if report.dry_run {
+        let bytes: u64 = report.request_bytes ?? 0u64
+        out.push("DRY-RUN ${report.command} -> ${report.target} (${bytes} Protobuf bytes, not transmitted)\n")
+        if report.request_hex is .Some(h) { out.push("  Protobuf-Hex: ${h}\n") }
+        return out
+    }
+    let rtt: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
+    out.push("RESULT OK  cmd=${report.command}  target=${report.target}  rtt=${rtt}\n")
+    if report.gnmi_version is .Some(v) {
+        out.push("  gNMI-Version: ${v}\n")
+        out.push("  Encodings:    ${std.text.join(report.encodings, ", ")}\n")
+        out.push("  Models (${report.models.len()}):\n")
+        for i in 0..report.models.len() {
+            let m: ModelRow = report.models[i]
+            out.push("    ${m.name} (${m.version}) — ${m.organization}\n")
+        }
+    }
+    for i in 0..report.updates.len() {
+        let u: UpdateRow = report.updates[i]
+        out.push("  ${u.path} = ${u.value_type}: ${u.value}\n")
+    }
+    for i in 0..report.set_results.len() {
+        let r: SetResultRow = report.set_results[i]
+        out.push("  SET [${r.op}] ${r.path}\n")
+    }
+    if report.synced { out.push("  [sync_response=true]\n") }
+    if report.request_hex is .Some(h) { out.push("  Request-Protobuf-Hex: ${h}\n") }
+    out
+}
+
+pub fn render_report_json(report: GnmiReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+    "${text}\n"
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("gnmicli — OpenConfig gNMI v0.10.0 client over HTTP/2 gRPC\n\n")
+    out.push("USAGE:\n")
+    out.push("  gnmicli <command> <host[:port]> [paths...] [options...]\n\n")
+    out.push("COMMANDS (default port 6030):\n")
+    out.push("  caps             /gnmi.gNMI/Capabilities (version, encodings, YANG models)\n")
+    out.push("  get              /gnmi.gNMI/Get one or more OpenConfig paths\n")
+    out.push("  set              /gnmi.gNMI/Set (--update, --replace, --delete)\n")
+    out.push("  subscribe (sub)  /gnmi.gNMI/Subscribe (--mode stream|once|poll, --sub-mode sample|on-change)\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -u, --user <name>        gNMI metadata username (password via -p, --password-env, or GNMI_PASSWORD)\n")
+    out.push("  --tls / --cleartext      Transport mode (default: --cleartext; --ca <pem> enables TLS with custom CA)\n")
+    out.push("  --prefix <path>          Common gNMI path prefix\n")
+    out.push("  --type <all|config|state|operational>  GetRequest DataType\n")
+    out.push("  --encoding <json_ietf|json|proto|ascii|bytes>\n")
+    out.push("  --update / --replace <path>=<[str:|int:|uint:|bool:|json_ietf:]val>\n")
+    out.push("  --delete <path>          Repeatable path to delete in set\n")
+    out.push("  --sample-ms <u64> / --count <u64> / --polls <u64> / --updates-only\n")
+    out.push("  --dry-run / --hex / --json / --timeout-ms <u32>\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: GnmiReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Gnmi(.Grpc { code, message }) => {
+            std.sys.Stdio.eprintln("gNMI gRPC error [${code}]: ${message}")
+            return EXIT_RPC_ERR
+        },
+        Error.Gnmi(ge) => { std.sys.Stdio.eprintln("gNMI error: ${ge}"); return EXIT_USAGE },
+    }
+    let out: str = match config.output_format {
+        .Text => render_report_text(report),
+        .Json => render_report_json(report),
+    }
+    write_stdout(out) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+    EXIT_OK
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        run_cli(std.os.args())
+    }
+}

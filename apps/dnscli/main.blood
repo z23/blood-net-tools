@@ -1,0 +1,565 @@
+/// Crisp `dig`-style DNS client, reverse-PTR lookup, and wire-hex decoder (`dnscli`).
+namespace dnscli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_RCODE: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { Query, Ptr, Decode, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Short, Json }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode { Live, DryRun }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Resolve { host: str, detail: str },
+    Dns(net.dns.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command,
+    pub server: str = "1.1.1.1",
+    pub port_override: Option<u16> = .None,
+    pub qname: str = "",
+    pub qtype: net.dns.RecordType = .A,
+    pub qtype_set: bool = false,
+    pub timeout_ms: u32 = 2000,
+    pub attempts: u8 = 2,
+    pub edns_udp_size: u16 = net.dns.DEFAULT_EDNS_UDP_SIZE,
+    pub dnssec_ok: bool = false,
+    pub recursion_desired: bool = true,
+    pub tcp_fallback: bool = true,
+    pub force_tcp: bool = false,
+    pub decode_hex: str = "",
+    pub show_hex: bool = false,
+    pub run_mode: RunMode = .Live,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RecordRow {
+    pub name: str,
+    pub ttl: u32,
+    pub rtype: str,
+    pub rdata: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DnsReport {
+    pub command: str,
+    pub server: str,
+    pub qname: str,
+    pub qtype: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub rcode: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub flags: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub rtt_us: Option<u64> = .None,
+    pub answers: Vec<RecordRow> = [],
+    pub authorities: Vec<RecordRow> = [],
+    pub additionals: Vec<RecordRow> = [],
+    @std.Json(omit_empty)
+    pub request_hex: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub response_hex: Option<str> = .None,
+}
+
+pub fn ascii_lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn hex_encode(data: [u8]) -> str {
+    let out: str = std.text.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
+        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+    }
+    out
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
+    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
+    else { .None }
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let clean: str = input.trim()
+    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") { clean[2..clean.len()].clone() } else { clean }
+    let nibs: Vec<u8> = []
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
+        let .Some(n) = parse_hex_nibble(b) else { fail .Usage("invalid hex in '${input}'") }
+        nibs.push(n)
+    }
+    if nibs.len() % 2 != 0 { fail .Usage("odd hex digit count") }
+    let out: Vec<u8> = Vec.with_capacity(nibs.len() / 2)
+    let i: u64 = 0
+    while i < nibs.len() { out.push((nibs[i] << 4u8) | nibs[i + 1]); i += 2 }
+    out
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
+    n.to_u32()
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u32 = parse_u32_flag(raw, flag)?
+    if n > 65535u32 { fail .Usage("${flag} exceeds u16") }
+    n.to_u16()
+}
+
+pub fn parse_rtype(raw: str) -> net.dns.RecordType fails { Error } {
+    let l: str = ascii_lower(raw.trim())
+    match l {
+        "a" => .A, "ns" => .Ns, "cname" => .Cname, "soa" => .Soa, "ptr" => .Ptr,
+        "mx" => .Mx, "txt" => .Txt, "aaaa" => .Aaaa, "srv" => .Srv, "opt" => .Opt,
+        "ds" => .Ds, "rrsig" => .Rrsig, "nsec" => .Nsec, "dnskey" => .Dnskey,
+        "caa" => .Caa, "any" => .Any,
+        _ => {
+            let num_str: str = if l.starts_with("type") { l[4..l.len()].clone() } else { l }
+            net.dns.RecordType.from_u16(parse_u16_flag(num_str, "qtype")?)
+        },
+    }
+}
+
+pub fn rtype_label(t: net.dns.RecordType) -> str {
+    match t {
+        .A => "A", .Ns => "NS", .Cname => "CNAME", .Soa => "SOA", .Ptr => "PTR",
+        .Mx => "MX", .Txt => "TXT", .Aaaa => "AAAA", .Srv => "SRV", .Opt => "OPT",
+        .Ds => "DS", .Rrsig => "RRSIG", .Nsec => "NSEC", .Dnskey => "DNSKEY",
+        .Caa => "CAA", .Any => "ANY", .Other(n) => "TYPE${n}",
+    }
+}
+
+pub fn rcode_label(r: net.dns.Rcode) -> str {
+    match r {
+        .NoError => "NOERROR", .FormErr => "FORMERR", .ServFail => "SERVFAIL",
+        .NxDomain => "NXDOMAIN", .NotImp => "NOTIMP", .Refused => "REFUSED",
+        .YxDomain => "YXDOMAIN", .YxRrSet => "YXRRSET", .NxRrSet => "NXRRSET",
+        .NotAuth => "NOTAUTH", .NotZone => "NOTZONE", .Other(n) => "RCODE${n}",
+    }
+}
+
+pub fn format_rdata(rd: net.dns.Rdata) -> str {
+    match rd {
+        .A(ip) => ip.text(),
+        .Aaaa(ip) => ip.text(),
+        .Ns(s) | .Cname(s) | .Ptr(s) => s.clone(),
+        .Mx { preference, exchange } => "${preference} ${exchange}",
+        .Txt(chunks) => {
+            let parts: Vec<str> = Vec.with_capacity(chunks.len())
+            for i in 0..chunks.len() {
+                let s: str = match (try std.text.from_utf8_slice(chunks[i].view_of())).ok() {
+                    .Some(t) => "\"${t}\"",
+                    .None => "0x${hex_encode(chunks[i].view_of())}",
+                }
+                parts.push(s)
+            }
+            std.text.join(parts, " ")
+        },
+        .Soa { mname, rname, serial, refresh, retry, expire, minimum } => {
+            "${mname} ${rname} ${serial} ${refresh} ${retry} ${expire} ${minimum}"
+        },
+        .Srv { priority, weight, port, target } => "${priority} ${weight} ${port} ${target}",
+        .Caa { flags, tag, value } => {
+            let v: str = match (try std.text.from_utf8_slice(value.view_of())).ok() {
+                .Some(t) => "\"${t}\"",
+                .None => "0x${hex_encode(value.view_of())}",
+            }
+            "${flags} ${tag} ${v}"
+        },
+        .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, .. } => {
+            let do_str: str = if dnssec_ok { " do" } else { "" }
+            "EDNS0 udp=${udp_payload_size} ver=${version} ext_rcode=${ext_rcode}${do_str}"
+        },
+        .Raw(b) => "0x${hex_encode(b.view_of())}",
+    }
+}
+
+priv fn format_flags(h: net.dns.Header) -> str {
+    let parts: Vec<str> = []
+    if h.is_response { parts.push("qr") }
+    if h.authoritative { parts.push("aa") }
+    if h.truncated { parts.push("tc") }
+    if h.recursion_desired { parts.push("rd") }
+    if h.recursion_available { parts.push("ra") }
+    if h.authentic_data { parts.push("ad") }
+    if h.checking_disabled { parts.push("cd") }
+    std.text.join(parts, " ")
+}
+
+priv fn format_records(recs: Vec<net.dns.Record>) -> Vec<RecordRow> {
+    let out: Vec<RecordRow> = Vec.with_capacity(recs.len())
+    for i in 0..recs.len() {
+        let r: net.dns.Record = recs[i]
+        out.push(RecordRow {
+            name: r.name.clone(),
+            ttl: r.ttl,
+            rtype: rtype_label(r.rtype),
+            rdata: format_rdata(r.rdata),
+        })
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = ascii_lower(args[0])
+    let (command, start_idx): (Command, u64) = match first {
+        "query" | "q" => (.Query, 1),
+        "ptr" | "reverse" | "rev" => (.Ptr, 1),
+        "decode" => (.Decode, 1),
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => (.Query, 0),
+    }
+
+    let config: CliConfig = CliConfig { command }
+    if command is .Ptr { config.qtype = .Ptr; config.qtype_set = true }
+
+    let i: u64 = start_idx
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok.starts_with("@") && tok.len() > 1 {
+            config.server = tok[1..tok.len()].clone()
+            i += 1
+        } else if tok == "-s" || tok == "--server" {
+            config.server = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--port" {
+            let p: u16 = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            if p == 0u16 { fail .Usage("--port must be 1..65535") }
+            config.port_override = .Some(p)
+            i += 2
+        } else if tok == "-t" || tok == "--type" {
+            config.qtype = parse_rtype(take_val(args, i, tok)?)?
+            config.qtype_set = true
+            i += 2
+        } else if tok == "--tcp" {
+            config.force_tcp = true
+            i += 1
+        } else if tok == "--no-tcp-fallback" {
+            config.tcp_fallback = false
+            i += 1
+        } else if tok == "--no-rd" {
+            config.recursion_desired = false
+            i += 1
+        } else if tok == "--dnssec" {
+            config.dnssec_ok = true
+            i += 1
+        } else if tok == "--edns" {
+            config.edns_udp_size = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--attempts" {
+            let n: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u32 || n > 255u32 { fail .Usage("--attempts must be 1..255") }
+            config.attempts = n.to_u8()
+            i += 2
+        } else if tok == "--short" {
+            config.output_format = .Short
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'dnscli help' for usage)")
+        } else if command is .Decode {
+            config.decode_hex = tok.clone()
+            i += 1
+        } else if config.qname.len() == 0 {
+            config.qname = tok.clone()
+            i += 1
+        } else if !config.qtype_set {
+            config.qtype = parse_rtype(tok)?
+            config.qtype_set = true
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if command is .Decode {
+        if config.decode_hex.len() == 0 { fail .Usage("decode requires a hex DNS packet") }
+        return config
+    }
+    if config.qname.len() == 0 {
+        fail .Usage("requires a domain name (or IP address for 'ptr')")
+    }
+    if command is .Ptr {
+        if (try std.sys.Ipv4Addr.parse(config.qname)).ok() is .Some(v4) {
+            config.qname = net.dns.reverse_ipv4(v4)
+        } else if (try std.sys.Ipv6Addr.parse(config.qname)).ok() is .Some(v6) {
+            config.qname = net.dns.reverse_ipv6(v6)
+        }
+    }
+    config
+}
+
+priv fn resolve_server(server: str, port_override: Option<u16>) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    let trimmed: str = server.trim()
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '['") }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() && trimmed.byte(close + 1) == ':' {
+            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "port")?)
+        }
+    } else {
+        let colons: u64 = 0
+        let first: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first].clone()
+            parsed_port = .Some(parse_u16_flag(trimmed[first + 1..trimmed.len()].clone(), "port")?)
+        } else {
+            host = trimmed
+        }
+    }
+    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? net.dns.PORT_DEFAULT }
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
+        e => fail .Resolve { host: host.clone(), detail: "${e}" }
+    }
+    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses" } }
+    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
+        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "bad address" }
+    }
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> DnsReport needs { std.sys.Dns, std.sys.Clock, net.dns.Dns } fails { Error } {
+    if config.command is .Decode {
+        let raw: Vec<u8> = hex_decode(config.decode_hex)?
+        let msg: net.dns.Message = net.dns.decode_message(raw.view_of()) catch { e => fail .Dns(e) }
+        let qn: str = if msg.questions.len() > 0 { msg.questions[0].name.clone() } else { "" }
+        let qt: str = if msg.questions.len() > 0 { rtype_label(msg.questions[0].qtype) } else { "-" }
+        return DnsReport {
+            command: "decode", server: "offline", qname: qn, qtype: qt, dry_run: false,
+            ok: msg.header.rcode is .NoError,
+            rcode: .Some(rcode_label(msg.header.rcode)),
+            flags: .Some(format_flags(msg.header)),
+            answers: format_records(msg.answers),
+            authorities: format_records(msg.authorities),
+            additionals: format_records(msg.additionals),
+            response_hex: if config.show_hex { .Some(hex_encode(raw.view_of())) } else { .None },
+        }
+    }
+
+    let srv_addr: std.sys.SocketAddr = resolve_server(config.server, config.port_override)?
+    let flags: net.dns.QueryFlags = net.dns.QueryFlags {
+        recursion_desired: config.recursion_desired,
+        edns_udp_size: config.edns_udp_size,
+        dnssec_ok: config.dnssec_ok,
+    }
+    let preview_msg: net.dns.Message = net.dns.build_query(0x1234u16, config.qname, config.qtype, flags)
+    let req_wire: Vec<u8> = net.dns.encode_message(preview_msg) catch { e => fail .Dns(e) }
+    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+
+    if config.run_mode is .DryRun {
+        return DnsReport {
+            command: if config.command is .Ptr { "ptr" } else { "query" },
+            server: srv_addr.text(),
+            qname: config.qname.clone(),
+            qtype: rtype_label(config.qtype),
+            dry_run: true,
+            ok: true,
+            flags: .Some(format_flags(preview_msg.header)),
+            request_hex: req_hex,
+        }
+    }
+
+    let opts: net.dns.QueryOptions = net.dns.QueryOptions {
+        server: srv_addr,
+        timeout_ms: config.timeout_ms,
+        attempts: config.attempts,
+        edns_udp_size: config.edns_udp_size,
+        dnssec_ok: config.dnssec_ok,
+        recursion_desired: config.recursion_desired,
+        tcp_fallback: config.tcp_fallback,
+        force_tcp: config.force_tcp,
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let resp: net.dns.Message = net.dns.Dns.query(opts, config.qname, config.qtype) catch { e => fail .Dns(e) }
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+    let resp_hex: Option<str> = if config.show_hex {
+        match (try net.dns.encode_message(resp)).ok() {
+            .Some(w) => .Some(hex_encode(w.view_of())),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    DnsReport {
+        command: if config.command is .Ptr { "ptr" } else { "query" },
+        server: srv_addr.text(),
+        qname: config.qname.clone(),
+        qtype: rtype_label(config.qtype),
+        dry_run: false,
+        ok: resp.header.rcode is .NoError,
+        rcode: .Some(rcode_label(resp.header.rcode)),
+        flags: .Some(format_flags(resp.header)),
+        rtt_us: .Some(rtt_us),
+        answers: format_records(resp.answers),
+        authorities: format_records(resp.authorities),
+        additionals: format_records(resp.additionals),
+        request_hex: req_hex,
+        response_hex: resp_hex,
+    }
+}
+
+priv fn format_rtt(rtt_us: u64) -> str {
+    let whole: u64 = rtt_us / 1000u64
+    let frac: u64 = (rtt_us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+pub fn render_report(report: DnsReport, fmt: OutputFormat) -> str {
+    match fmt {
+        .Json => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+            std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+            let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+            "${text}\n"
+        },
+        .Short => {
+            let out: str = ""
+            for i in 0..report.answers.len() { out.push("${report.answers[i].rdata}\n") }
+            out
+        },
+        .Text => {
+            let out: str = ""
+            if report.dry_run {
+                out.push("DRY-RUN ${report.command} ${report.qname} ${report.qtype} @${report.server} (not transmitted)\n")
+                if report.request_hex is .Some(h) { out.push("  Wire-Hex: ${h}\n") }
+                return out
+            }
+            let rc: str = report.rcode ?? "-"
+            let fl: str = report.flags ?? ""
+            let rtt: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
+            out.push(";; ${report.qname} ${report.qtype}  @${report.server}  status=${rc}  flags=[${fl}]  rtt=${rtt}\n")
+            if report.answers.len() > 0 {
+                out.push(";; ANSWER SECTION:\n")
+                for i in 0..report.answers.len() {
+                    let r: RecordRow = report.answers[i]
+                    out.push("  ${r.name}\t${r.ttl}\tIN\t${r.rtype}\t${r.rdata}\n")
+                }
+            }
+            if report.authorities.len() > 0 {
+                out.push(";; AUTHORITY SECTION:\n")
+                for i in 0..report.authorities.len() {
+                    let r: RecordRow = report.authorities[i]
+                    out.push("  ${r.name}\t${r.ttl}\tIN\t${r.rtype}\t${r.rdata}\n")
+                }
+            }
+            if report.additionals.len() > 0 {
+                out.push(";; ADDITIONAL SECTION:\n")
+                for i in 0..report.additionals.len() {
+                    let r: RecordRow = report.additionals[i]
+                    out.push("  ${r.name}\t${r.ttl}\t${r.rtype}\t${r.rdata}\n")
+                }
+            }
+            if report.request_hex is .Some(h) { out.push(";; Request-Hex: ${h}\n") }
+            if report.response_hex is .Some(h) { out.push(";; Response-Hex: ${h}\n") }
+            out
+        },
+    }
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("dnscli — Crisp dig-style DNS prober (UDP/TCP, EDNS0, DNSSEC DO, reverse PTR & wire decoder)\n\n")
+    out.push("USAGE:\n")
+    out.push("  dnscli [@server[:port]] <name> [type] [options...]\n")
+    out.push("  dnscli ptr [@server[:port]] <ipv4|ipv6> [options...]\n")
+    out.push("  dnscli decode <hex-packet>\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  @server / -s, --server <ip[:port]>  DNS resolver (default: 1.1.1.1:53)\n")
+    out.push("  -t, --type <A|AAAA|PTR|MX|TXT|SOA|NS|SRV|CAA|ANY|TYPEn>\n")
+    out.push("  --tcp / --no-tcp-fallback / --no-rd / --dnssec / --edns <u16>\n")
+    out.push("  --short / --json / --hex / --dry-run / --timeout-ms <u32> / --attempts <u8>\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Clock, net.dns.Dns } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: DnsReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Resolve { host, detail } => { std.sys.Stdio.eprintln("resolve '${host}': ${detail}"); return EXIT_NETWORK },
+        Error.Dns(de) => { std.sys.Stdio.eprintln("DNS error: ${de}"); return EXIT_NETWORK },
+    }
+    write_stdout(render_report(report, config.output_format)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if report.ok { EXIT_OK } else { EXIT_RCODE }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.dns.Dns.Live } {
+        run_cli(std.os.args())
+    }
+}

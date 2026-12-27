@@ -1,0 +1,70 @@
+/// Unit decode and live TCP loopback BMP v3 + BGP-4 integration tests for `bgpcli`.
+namespace bgpcli
+
+test "bgpcli decodes hex BGP-4 UPDATE with communities and runs live TCP BMP v3 collector" {
+    let upd: net.bgp.Message = .Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32, 13335u32] }]),
+            .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+            .LocalPref(200u32),
+            .Communities([net.bgp.COMM_BLACKHOLE, net.bgp.Community { asn: 65001u16, value: 100u16 }]),
+        ],
+        nlri: [.V4 { addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 0]), len: 24u8 }],
+    }
+    let upd_wire: Vec<u8> = net.bgp.encode_message(upd, true)?
+    let upd_hex: str = hex_encode(upd_wire.view_of())
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Offline hex decode
+        provide { std.sys.Stdio.Capture } {
+            let rc_dec: u8 = run_cli(["decode", "--bgp", upd_hex.clone()])
+            assert rc_dec == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("203.0.113.0/24")
+            assert txt.contains("65001 13335")
+            assert txt.contains("BLACKHOLE")
+        }
+
+        // 2. Live TCP loopback BMP v3 collector receiving Initiation + RouteMonitoring
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let init_msg: net.bgp.BmpMessage = .Initiation([net.bgp.BmpTlv { kind: 2u16, value: std.bytes.of_str("asr9k-syd01") }])
+        let peer_hdr: net.bgp.BmpPeerHeader = net.bgp.BmpPeerHeader {
+            peer_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+            peer_asn: 65001u32,
+            peer_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+        }
+        let rmon: net.bgp.BmpMessage = .RouteMonitoring { peer: peer_hdr, bgp_pdu: upd_wire.clone() }
+        let bmp_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+        let init_wire: Vec<u8> = net.bgp.encode_bmp(init_msg)?
+        let rmon_wire: Vec<u8> = net.bgp.encode_bmp(rmon)?
+        bmp_payload.push_bytes(init_wire.view_of())
+        bmp_payload.push_bytes(rmon_wire.view_of())
+        let to_send: Vec<u8> = std.bytes.Bytes.into_vec(move bmp_payload)
+
+        scope {
+            let sender = fork {
+                let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, to_send.view_of())?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig { command: .Bmp, max_messages: 2u64, timeout_ms: 5000u32, output_format: .Json }
+                    let n: u64 = run_bmp_collector(listener, cfg)?
+                    assert n == 2u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("bad utf8") }
+                    assert out.contains("asr9k-syd01")
+                    assert out.contains("203.0.113.0/24")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}
