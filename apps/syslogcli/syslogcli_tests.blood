@@ -1,4 +1,4 @@
-/// Unit decode, dry-run, and live UDP loopback RFC 5424/3164 Syslog tests for `syslogcli`.
+/// Unit decode, strict/BOM/IANA SD, dry-run, and live UDP/TCP loopback tests for `syslogcli`.
 namespace syslogcli
 
 test "syslogcli decodes RFC 5424/3164 and ships/filters messages over live UDP loopback" {
@@ -51,6 +51,396 @@ test "syslogcli decodes RFC 5424/3164 and ships/filters messages over live UDP l
                     assert out.contains("BGP session reset")
                     assert out.contains("origin@32473")
                     assert !out.contains("noisy debug")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}
+
+test "syslogcli strict RFC 5424, UTF-8 BOM, IANA SD builders, framing hex, and facility/severity aliases" {
+    provide { std.sys.Host, net.syslog.Syslog.Live } {
+        provide { std.sys.Stdio.Capture } {
+            // Facility/severity numeric codes & aliases via v0.6.0 Facility.parse / Severity.parse
+            assert run_cli(["send", "192.0.2.10:514", "alias check", "--facility", "20", "--severity", "warn", "--dry-run"]) == EXIT_OK
+            let alias_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert alias_out.contains("local4.warning")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["send", "192.0.2.10:514", "err check", "--facility", "security", "--severity", "err", "--dry-run"]) == EXIT_OK
+            let err_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert err_out.contains("auth.err")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["send", "192.0.2.10:514", "bad", "--facility", "24", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["send", "192.0.2.10:514", "bad", "--severity", "8", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["listen", "--tcp", "--max-frame", "100", "--max-buffer", "105"]) == EXIT_USAGE
+
+            // --bom prepends UTF-8 BOM (EF BB BF) before MSG, whereas plain UDP dry-run omits it
+            assert run_cli(["send", "192.0.2.10:514", "hello", "--dry-run", "--hex"]) == EXIT_OK
+            let plain_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert !plain_out.contains("efbbbf")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["send", "192.0.2.10:514", "hello", "--bom", "--dry-run", "--hex"]) == EXIT_OK
+            let bom_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert bom_out.contains("efbbbf68656c6c6f")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["send", "192.0.2.10:514", "hello", "--rfc3164", "--bom", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["send", "192.0.2.10:514", "hello", "--rfc3164", "--strict", "--dry-run"]) == EXIT_USAGE
+
+            // IANA RFC 5424 §7 SD builders + --strict validation
+            assert run_cli([
+                "send", "192.0.2.10:514", "session up",
+                "--timestamp", "2026-12-27T14:30:00.123456Z",
+                "--hostname", "pe-01.isp.example",
+                "--app", "bfdd",
+                "--procid", "99",
+                "--msgid", "BFD-UP",
+                "--sd-time-quality", "--sd-tz-known", "--sd-synced", "--sd-sync-accuracy", "500",
+                "--sd-origin", "198.51.100.1", "--sd-enterprise-id", "32473.1", "--sd-software", "blood-net", "--sd-sw-version", "0.6.0",
+                "--sd-meta", "42", "--sd-uptime", "12345", "--sd-language", "en",
+                "--strict", "--dry-run",
+            ]) == EXIT_OK
+            let iana_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert iana_out.contains("[timeQuality tzKnown=\"1\" isSynced=\"1\" syncAccuracy=\"500\"]")
+            assert iana_out.contains("[origin ip=\"198.51.100.1\" enterpriseId=\"32473.1\" software=\"blood-net\" swVersion=\"0.6.0\"]")
+            assert iana_out.contains("[meta sequenceId=\"42\" sysUpTime=\"12345\" language=\"en\"]")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Default --sd-time-quality uses RFC 5424 Appendix A.7 conservative defaults (0/0)
+            assert run_cli(["send", "192.0.2.10:514", "clock check", "--sd-time-quality", "--strict", "--dry-run"]) == EXIT_OK
+            let tq_def_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert tq_def_out.contains("[timeQuality tzKnown=\"0\" isSynced=\"0\"]")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Invalid IANA SD inputs rejected
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd-sync-accuracy", "500", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd-origin", "not-an-ip", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd-meta", "0", "--dry-run"]) == EXIT_ERROR
+
+            // --strict rejects invalid SD-ID, invalid SD param name, duplicate SD-ID, bad timestamp, bad host
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd", "bad=id:k=v", "--strict", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd", "bad name:k=v", "--strict", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd", "ok@1:bad]p=v", "--strict", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--sd", "dup@1:a=1", "--sd", "dup@1:b=2", "--strict", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--timestamp", "not-a-timestamp", "--strict", "--dry-run"]) == EXIT_ERROR
+            assert run_cli(["send", "192.0.2.10:514", "x", "--hostname", "bad host", "--strict", "--dry-run"]) == EXIT_ERROR
+
+            // --tcp --dry-run --hex emits exact RFC 6587 encode_framed bytes for octet and newline
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli([
+                "send", "192.0.2.10:6514", "tcp dry",
+                "--tcp", "--framing", "octet",
+                "--facility", "local0", "--severity", "err",
+                "--hostname", "r1", "--app", "bgpd",
+                "--dry-run", "--hex",
+            ]) == EXIT_OK
+            let expected_msg: net.syslog.Message = net.syslog.Message {
+                facility: .Local0,
+                severity: .Err,
+                version: 1,
+                hostname: .Some("r1"),
+                app_name: .Some("bgpd"),
+                msg: "tcp dry",
+            }
+            let expected_octet: Vec<u8> = net.syslog.encode_framed(expected_msg, .Rfc5424, .OctetCounted)?
+            let expected_octet_hex: str = hex_encode(expected_octet.view_of())
+            let tcp_oct_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert tcp_oct_out.contains("[tcp/octet]")
+            assert tcp_oct_out.contains(expected_octet_hex)
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli([
+                "send", "192.0.2.10:6514", "tcp dry",
+                "--tcp", "--framing", "newline",
+                "--facility", "local0", "--severity", "err",
+                "--hostname", "r1", "--app", "bgpd",
+                "--dry-run", "--hex",
+            ]) == EXIT_OK
+            let expected_nl: Vec<u8> = net.syslog.encode_framed(expected_msg, .Rfc5424, .Newline)?
+            let expected_nl_hex: str = hex_encode(expected_nl.view_of())
+            let tcp_nl_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert tcp_nl_out.contains("[tcp/newline]")
+            assert tcp_nl_out.contains(expected_nl_hex)
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Newline framing rejects embedded LF
+            assert run_cli(["send", "192.0.2.10:6514", "line1\nline2", "--tcp", "--framing", "newline", "--dry-run"]) == EXIT_ERROR
+        }
+    }
+}
+
+priv fn send_fragmented_tcp(
+    dst: std.sys.SocketAddr,
+    payload: [u8],
+    chunk_size: u64,
+) needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(dst, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
+        e => fail .Io("connect: ${e}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let end: u64 = if pos + chunk_size < payload.len() { pos + chunk_size } else { payload.len() }
+        std.sys.Net.send(fd, payload[pos..end]) catch { e => fail .Io("send chunk: ${e}") }
+        pos = end
+    }
+}
+
+test "live TCP loopback send (--framing octet, newline, --rfc3164) and fragmented stream with Filter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.syslog.Syslog.Live } {
+        // Part A: Live send --tcp with octet, newline, and --rfc3164 -> run_syslog_tcp_collector
+        let listener_a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_a)
+        let port_a: u16 = std.sys.Net.local_port(listener_a)?
+        let target_a: str = "127.0.0.1:${port_a}"
+
+        scope {
+            let sender = fork {
+                provide { std.sys.Stdio.Capture } {
+                    let rc1: u8 = run_cli([
+                        "send", target_a.clone(), "octet bgp down",
+                        "--tcp", "--framing", "octet",
+                        "--facility", "local0", "--severity", "err",
+                        "--hostname", "pe-mel01", "--app", "bgpd",
+                        "--sd-origin", "198.51.100.1", "--sd-meta", "1",
+                        "--strict",
+                    ])
+                    assert rc1 == EXIT_OK
+
+                    let rc2: u8 = run_cli([
+                        "send", target_a.clone(), "newline bgp up",
+                        "--tcp", "--framing", "newline",
+                        "--facility", "local0", "--severity", "warning",
+                        "--hostname", "pe-mel01", "--app", "bgpd",
+                        "--sd-time-quality",
+                    ])
+                    assert rc2 == EXIT_OK
+
+                    let rc3: u8 = run_cli([
+                        "send", target_a.clone(), "bsd link flap",
+                        "--tcp", "--framing", "octet", "--rfc3164",
+                        "--facility", "local1", "--severity", "alert",
+                        "--timestamp", "Oct 11 22:14:15",
+                        "--hostname", "edge01", "--app", "ifmgr", "--procid", "77",
+                    ])
+                    assert rc3 == EXIT_OK
+                }
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig {
+                        command: .Listen,
+                        transport: .Tcp,
+                        max_messages: 3u64,
+                        timeout_ms: 5000u32,
+                        output_format: .Json,
+                    }
+                    let n: u64 = run_syslog_tcp_collector(listener_a, cfg)?
+                    assert n == 3u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("\"transport\":\"tcp\"")
+                    assert out.contains("octet bgp down")
+                    assert out.contains("sequenceId=1")
+                    assert out.contains("newline bgp up")
+                    assert out.contains("timeQuality")
+                    assert out.contains("bsd link flap")
+                    assert out.contains("\"version\":0")
+                    assert out.contains("\"app_name\":\"ifmgr\"")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+
+        // Part B: Arbitrary fragmented TCP delivery + Filter (--min-severity, --app-filter, --host-filter, --sd-id, --contains)
+        let listener_b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_b)
+        let port_b: u16 = std.sys.Net.local_port(listener_b)?
+        let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_b)
+
+        // Build 4 framed messages: 3 fail different filter predicates, 1 passes all!
+        let m_drop_sev: net.syslog.Message = net.syslog.Message {
+            facility: .Local0, severity: .Info,
+            hostname: .Some("pe-mel01"), app_name: .Some("bgpd"),
+            structured_data: [net.syslog.sd_meta(net.syslog.MetaInfo { sequence_id: .Some(10) })?],
+            msg: "peer down low sev",
+        }
+        let m_drop_app: net.syslog.Message = net.syslog.Message {
+            facility: .Local0, severity: .Err,
+            hostname: .Some("pe-mel01"), app_name: .Some("ospfd"),
+            structured_data: [net.syslog.sd_meta(net.syslog.MetaInfo { sequence_id: .Some(11) })?],
+            msg: "peer down wrong app",
+        }
+        let m_drop_sd: net.syslog.Message = net.syslog.Message {
+            facility: .Local0, severity: .Err,
+            hostname: .Some("pe-mel01"), app_name: .Some("bgpd"),
+            structured_data: [net.syslog.sd_time_quality(net.syslog.TimeQuality {})?],
+            msg: "peer down missing meta sd",
+        }
+        let m_keep: net.syslog.Message = net.syslog.Message {
+            facility: .Local0, severity: .Crit,
+            hostname: .Some("pe-mel01"), app_name: .Some("bgpd"),
+            structured_data: [net.syslog.sd_meta(net.syslog.MetaInfo { sequence_id: .Some(99) })?],
+            msg: "peer down matched target",
+        }
+
+        let stream_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let f1: Vec<u8> = net.syslog.encode_framed(m_drop_sev, .Rfc5424, .OctetCounted)?
+        let f2: Vec<u8> = net.syslog.encode_framed(m_drop_app, .Rfc5424, .Newline)?
+        let f3: Vec<u8> = net.syslog.encode_framed(m_drop_sd, .Rfc5424, .OctetCounted)?
+        let f4: Vec<u8> = net.syslog.encode_framed(m_keep, .Rfc5424, .OctetCounted)?
+        stream_buf.push_bytes(f1.view_of())
+        stream_buf.push_bytes(f2.view_of())
+        stream_buf.push_bytes(f3.view_of())
+        stream_buf.push_bytes(f4.view_of())
+        let combined: Vec<u8> = stream_buf.into_vec()
+
+        scope {
+            let sender = fork {
+                // Deliver all 4 mixed octet+newline frames in tiny 3-byte TCP fragments!
+                send_fragmented_tcp(addr_b, combined.view_of(), 3u64)?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = parse_args([
+                        "listen", "--tcp",
+                        "--min-severity", "err",
+                        "--facility", "local0",
+                        "--app-filter", "bgpd",
+                        "--host-filter", "mel",
+                        "--sd-id", "meta",
+                        "--contains", "peer down",
+                        "--max-frame", "1024",
+                        "--max-buffer", "2048",
+                        "--count", "1",
+                        "--timeout-ms", "5000",
+                        "--json",
+                    ])?
+                    let n: u64 = run_syslog_tcp_collector(listener_b, cfg)?
+                    assert n == 1u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("peer down matched target")
+                    assert out.contains("sequenceId=99")
+                    assert !out.contains("low sev")
+                    assert !out.contains("wrong app")
+                    assert !out.contains("missing meta sd")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+
+        // Part C: Invalid limits fail fast on run_syslog_tcp_collector
+        let bad_cfg: CliConfig = CliConfig {
+            command: .Listen,
+            transport: .Tcp,
+            max_frame: 100u64,
+            max_buffer: 105u64,
+        }
+        assert (try run_syslog_tcp_collector(listener_b, bad_cfg)) is .Err(.Syslog(.BadFrame))
+    }
+}
+
+test "live UDP rfc3164 + Filter (--app-filter/--host-filter/--sd-id), decode --strict, and TCP max-frame recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.syslog.Syslog.Live } {
+        // 1. decode --strict accepts valid RFC 5424 and rejects RFC 3164 / bad SD-ID
+        provide { std.sys.Stdio.Capture } {
+            let valid5424: str = "<165>1 2026-12-27T14:30:00Z pe-01 bgpd 42 BGP-UP [meta sequenceId=\"7\"] peer up"
+            assert run_cli(["decode", valid5424, "--strict", "--json"]) == EXIT_OK
+            let ok_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert ok_out.contains("\"facility\":\"local4\"")
+            assert ok_out.contains("sequenceId=7")
+
+            let rfc3164_line: str = "<189>Oct 11 22:14:15 core-rtr1 bgpd[42]: legacy"
+            assert run_cli(["decode", rfc3164_line, "--strict"]) == EXIT_ERROR
+
+            let bad_sd_line: str = "<165>1 2026-12-27T14:30:00Z pe-01 bgpd - - [bad=id k=\"v\"] oops"
+            assert run_cli(["decode", bad_sd_line, "--strict"]) == EXIT_ERROR
+        }
+
+        // 2. Live UDP RFC 3164 send + UDP Filter (--app-filter, --host-filter, --contains)
+        let udp_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp_fd)
+        let udp_port: u16 = std.sys.Net.local_port(udp_fd)?
+        let udp_target: str = "127.0.0.1:${udp_port}"
+
+        scope {
+            let sender = fork {
+                provide { std.sys.Stdio.Capture } {
+                    assert run_cli([
+                        "send", udp_target.clone(), "ignored ospf msg",
+                        "--rfc3164", "--timestamp", "Oct 11 22:14:15",
+                        "--hostname", "pe-syd01", "--app", "ospfd",
+                    ]) == EXIT_OK
+                    assert run_cli([
+                        "send", udp_target.clone(), "matched bgp flap",
+                        "--rfc3164", "--facility", "local2", "--severity", "err",
+                        "--timestamp", "Oct 11 22:14:15",
+                        "--hostname", "pe-mel02", "--app", "bgpd", "--procid", "88",
+                    ]) == EXIT_OK
+                }
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = parse_args([
+                        "listen",
+                        "--facility", "local2",
+                        "--app-filter", "bgpd",
+                        "--host-filter", "mel",
+                        "--contains", "bgp flap",
+                        "--count", "1",
+                        "--timeout-ms", "5000",
+                        "--json",
+                    ])?
+                    let n: u64 = run_syslog_collector(udp_fd, cfg)?
+                    assert n == 1u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("matched bgp flap")
+                    assert out.contains("\"version\":0")
+                    assert !out.contains("ignored ospf msg")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+
+        // 3. Tight TCP max_frame/max_buffer drops oversized frame on conn #1, delivers valid frame on conn #2
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let tcp_port: u16 = std.sys.Net.local_port(tcp_l)?
+        let tcp_target: str = "127.0.0.1:${tcp_port}"
+
+        scope {
+            let sender = fork {
+                provide { std.sys.Stdio.Capture } {
+                    let big_msg: str = "oversized payload 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+                    assert run_cli(["send", tcp_target.clone(), big_msg, "--tcp", "--framing", "octet"]) == EXIT_OK
+                    assert run_cli(["send", tcp_target.clone(), "small ok", "--tcp", "--framing", "octet", "--app", "ok"]) == EXIT_OK
+                }
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = parse_args([
+                        "listen", "--tcp",
+                        "--max-frame", "64",
+                        "--max-buffer", "80",
+                        "--count", "1",
+                        "--timeout-ms", "5000",
+                        "--json",
+                    ])?
+                    let n: u64 = run_syslog_tcp_collector(tcp_l, cfg)?
+                    assert n == 1u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("small ok")
+                    assert !out.contains("oversized payload")
                 }
             }
             let _ = sender.join()?

@@ -1,4 +1,4 @@
-/// CLI argument parsing, target resolution, and SNMP GET/GETNEXT/GETBULK/WALK/sysinfo/ifaces execution.
+/// CLI argument parsing, target resolution, and SNMPv1/v2c/v3 USM command execution.
 namespace snmpcli
 
 priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
@@ -10,6 +10,18 @@ priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
     std.num.parse_u64(raw.trim()) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
     }
+}
+
+priv fn parse_i64_flag(raw: str, flag: str) -> i64 fails { Error } {
+    std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid signed integer for ${flag}: '${raw}'")
+    }
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = parse_u64_flag(raw, flag)?
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32: '${raw}'") }
+    n.to_u32()
 }
 
 priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
@@ -24,6 +36,162 @@ priv fn parse_u8_flag(raw: str, flag: str) -> u8 fails { Error } {
     n.to_u8()
 }
 
+priv fn parse_ipv4_flag(raw: str, flag: str) -> std.sys.Ipv4Addr fails { Error } {
+    std.sys.Ipv4Addr.parse(raw.trim()) catch {
+        std.Malformed { .. } => fail .Usage("invalid IPv4 address for ${flag}: '${raw}'")
+    }
+}
+
+priv fn parse_sec_level(raw: str) -> net.snmp.SecurityLevel fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "noauth" | "noauthnopriv" => .NoAuthNoPriv,
+        "auth" | "authnopriv" => .AuthNoPriv,
+        "priv" | "authpriv" => .AuthPriv,
+        _ => fail .Usage("--sec-level must be noauth|auth|priv (or noAuthNoPriv|authNoPriv|authPriv), got '${raw}'"),
+    }
+}
+
+priv fn sec_level_label(lvl: net.snmp.SecurityLevel) -> str {
+    match lvl {
+        .NoAuthNoPriv => "noAuthNoPriv",
+        .AuthNoPriv => "authNoPriv",
+        .AuthPriv => "authPriv",
+    }
+}
+
+priv fn parse_auth_proto(raw: str) -> net.snmp.AuthProtocol fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "none" => .None,
+        "md5" | "hmac-md5" => .Md5,
+        "sha" | "sha1" | "sha-1" | "hmac-sha1" => .Sha1,
+        "sha256" | "sha-256" | "hmac-sha256" => .Sha256,
+        "sha384" | "sha-384" | "hmac-sha384" => .Sha384,
+        "sha512" | "sha-512" | "hmac-sha512" => .Sha512,
+        _ => fail .Usage("--auth-proto must be md5|sha1|sha256|sha384|sha512|none, got '${raw}'"),
+    }
+}
+
+priv fn parse_priv_proto(raw: str) -> net.snmp.PrivProtocol fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "none" => .None,
+        "aes" | "aes128" | "aes-128" => .Aes128,
+        "aes192" | "aes-192" => .Aes192,
+        "aes256" | "aes-256" => .Aes256,
+        "des" | "cbc-des" => fail .Usage("DES privacy is unsupported by net.snmp (RFC 3826 AES only: use aes128, aes192, or aes256)"),
+        _ => fail .Usage("--priv-proto must be aes128|aes192|aes256|none, got '${raw}'"),
+    }
+}
+
+priv fn parse_v1_generic(raw: str) -> net.snmp.GenericTrap fails { Error } {
+    let low: str = ascii_lower(raw.trim())
+    match low {
+        "0" | "coldstart" => .ColdStart,
+        "1" | "warmstart" => .WarmStart,
+        "2" | "linkdown" => .LinkDown,
+        "3" | "linkup" => .LinkUp,
+        "4" | "authfailure" | "authenticationfailure" => .AuthenticationFailure,
+        "5" | "egpneighborloss" => .EgpNeighborLoss,
+        "6" | "enterprise" | "enterprisespecific" => .EnterpriseSpecific,
+        _ => fail .Usage("--v1-generic must be 0..6 (or coldStart..enterpriseSpecific), got '${raw}'"),
+    }
+}
+
+priv fn is_non_v3_value_flag(tok: str) -> bool {
+    tok == "-c"
+        || tok == "--community"
+        || tok == "--community-env"
+        || tok == "--port"
+        || tok == "--timeout-ms"
+        || tok == "--attempts"
+        || tok == "--non-repeaters"
+        || tok == "--max-repetitions"
+        || tok == "--max-entries"
+        || tok == "--uptime"
+        || tok == "--trap-oid"
+        || tok == "--v1-generic"
+        || tok == "--v1-specific"
+        || tok == "--enterprise"
+        || tok == "--agent-addr"
+}
+
+priv fn is_v3_value_flag(tok: str) -> bool {
+    tok == "-u"
+        || tok == "--user"
+        || tok == "-l"
+        || tok == "--sec-level"
+        || tok == "-a"
+        || tok == "--auth-proto"
+        || tok == "-A"
+        || tok == "--auth-pass"
+        || tok == "--auth-pass-env"
+        || tok == "-x"
+        || tok == "--priv-proto"
+        || tok == "-X"
+        || tok == "--priv-pass"
+        || tok == "--priv-pass-env"
+        || tok == "--context"
+        || tok == "--context-engine-id"
+}
+
+/// Pre-scans CLI arguments to determine whether SNMPv3 mode is requested so `-n` can cleanly act
+/// as `--context <name>` in v3 while preserving v1/v2c `-n` (`--numeric`) backwards compatibility.
+priv fn args_use_v3(args: Vec<str>) -> bool {
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "--v3" || is_v3_value_flag(tok) {
+            return true
+        } else if tok == "-v" || tok == "--version" {
+            if i + 1 < args.len() {
+                let v: str = ascii_lower(args[i + 1])
+                if v == "3" || v == "v3" || v == "snmpv3" { return true }
+            }
+            i += 2
+        } else if is_non_v3_value_flag(tok) {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Parses a `<oid>=<type>:<value>` assignment (for `set`, `trap`, and `inform`) into a [[net.snmp.VarBind]].
+pub fn parse_varbind_assignment(spec: str) -> net.snmp.VarBind fails { Error } {
+    let eq_pos: u64 = spec.find("=") catch {
+        NotFound {} => fail .Usage("invalid varbind '${spec}' (expected <oid>=<type>:<value>, e.g. sysName.0=s:router1)")
+    }
+    let oid_part: str = spec[0..eq_pos].trim()
+    let rhs: str = spec[eq_pos + 1..spec.len()].clone()
+    let colon_pos: u64 = rhs.find(":") catch {
+        NotFound {} => fail .Usage("invalid varbind '${spec}' (missing <type>:<value>, e.g. i:1 or s:uplink)")
+    }
+    let type_raw: str = rhs[0..colon_pos].trim()
+    let val_raw: str = rhs[colon_pos + 1..rhs.len()].clone()
+    let oid: net.snmp.Oid = resolve_oid(oid_part)?
+
+    let value: net.snmp.Value = if type_raw == "C" {
+        .Counter64(parse_u64_flag(val_raw, "Counter64 '${spec}'")?)
+    } else {
+        match ascii_lower(type_raw) {
+            "i" | "int" | "integer" => .Integer(parse_i64_flag(val_raw, "Integer '${spec}'")?),
+            "s" | "str" | "string" => .OctetString(std.bytes.of_str(val_raw)),
+            "u" | "uint" | "unsigned" | "g" | "gauge" | "gauge32" => .Gauge32(parse_u32_flag(val_raw, "Gauge32 '${spec}'")?),
+            "c" | "counter" | "counter32" | "c32" => .Counter32(parse_u32_flag(val_raw, "Counter32 '${spec}'")?),
+            "counter64" | "c64" => .Counter64(parse_u64_flag(val_raw, "Counter64 '${spec}'")?),
+            "t" | "ticks" | "timeticks" => .TimeTicks(parse_u32_flag(val_raw, "TimeTicks '${spec}'")?),
+            "a" | "ip" | "ipaddr" | "ipaddress" => .IpAddress(parse_ipv4_flag(val_raw, "IpAddress '${spec}'")?),
+            "o" | "oid" => .Oid(resolve_oid(val_raw)?),
+            "x" | "hex" => .OctetString(hex_decode(val_raw)?),
+            "opaque" => .Opaque(hex_decode(val_raw)?),
+            "n" | "null" => .Null,
+            _ => fail .Usage("unknown SNMP value type '${type_raw}' in '${spec}' (expected i, s, u, c, C, t, a, o, x, opaque, n)"),
+        }
+    }
+
+    net.snmp.VarBind { oid, value }
+}
+
 /// Parses command-line arguments into a [[CliConfig]].
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
@@ -33,11 +201,15 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         "next" | "getnext" => .GetNext,
         "bulk" | "getbulk" => .GetBulk,
         "walk" | "bulkwalk" => .Walk,
+        "set" => .Set,
+        "trap" => .Trap,
+        "inform" => .Inform,
+        "table" | "tbl" => .Table,
         "sysinfo" | "sys" => .SysInfo,
         "ifaces" | "interfaces" | "if" => .Ifaces,
         "mibs" | "oids" | "dict" => .Mibs,
         "help" | "-h" | "--help" => return CliConfig { command: .Help },
-        _ => fail .Usage("unknown command '${args[0]}' (expected get, next, bulk, walk, sysinfo, ifaces, mibs, help)"),
+        _ => fail .Usage("unknown command '${args[0]}' (expected get, next, bulk, walk, set, trap, inform, table, sysinfo, ifaces, mibs, help)"),
     }
 
     let config: CliConfig = CliConfig { command }
@@ -48,6 +220,11 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         }
         return config
     }
+
+    let v3_mode: bool = args_use_v3(args)
+    let version_explicit: bool = false
+    let v3_flag_seen: bool = false
+    let v1_trap_flag_seen: bool = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -65,8 +242,77 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.version = match v {
                 "1" | "v1" | "snmpv1" => .V1,
                 "2" | "2c" | "v2c" | "snmpv2c" => .V2c,
-                _ => fail .Usage("--version must be '1' or '2c', got '${v}'"),
+                "3" | "v3" | "snmpv3" => .V3,
+                _ => fail .Usage("--version must be '1', '2c', or '3', got '${v}'"),
             }
+            version_explicit = true
+            i += 2
+        } else if tok == "--v3" {
+            config.version = .V3
+            version_explicit = true
+            v3_flag_seen = true
+            i += 1
+        } else if tok == "-u" || tok == "--user" {
+            config.v3_user = take_val(args, i, tok)?
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "-l" || tok == "--sec-level" {
+            config.v3_sec_level = .Some(parse_sec_level(take_val(args, i, tok)?)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "-a" || tok == "--auth-proto" {
+            config.v3_auth_proto = .Some(parse_auth_proto(take_val(args, i, tok)?)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "-A" || tok == "--auth-pass" {
+            config.v3_auth_pass = .Inline(take_val(args, i, tok)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "--auth-pass-env" {
+            config.v3_auth_pass = .EnvVar(take_val(args, i, tok)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "-x" || tok == "--priv-proto" {
+            config.v3_priv_proto = .Some(parse_priv_proto(take_val(args, i, tok)?)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "-X" || tok == "--priv-pass" {
+            config.v3_priv_pass = .Inline(take_val(args, i, tok)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "--priv-pass-env" {
+            config.v3_priv_pass = .EnvVar(take_val(args, i, tok)?)
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "--context" {
+            config.v3_context = take_val(args, i, tok)?
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "--context-engine-id" {
+            config.v3_context_engine_id = hex_decode(take_val(args, i, tok)?)?
+            v3_flag_seen = true
+            i += 2
+        } else if tok == "--uptime" {
+            config.trap_uptime = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--trap-oid" {
+            config.trap_oid = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--v1-generic" {
+            config.v1_generic = .Some(parse_v1_generic(take_val(args, i, tok)?)?)
+            v1_trap_flag_seen = true
+            i += 2
+        } else if tok == "--v1-specific" {
+            config.v1_specific = .Some(parse_i64_flag(take_val(args, i, tok)?, tok)?)
+            v1_trap_flag_seen = true
+            i += 2
+        } else if tok == "--enterprise" {
+            config.v1_enterprise = take_val(args, i, tok)?
+            v1_trap_flag_seen = true
+            i += 2
+        } else if tok == "--agent-addr" {
+            config.v1_agent_addr = .Some(parse_ipv4_flag(take_val(args, i, tok)?, tok)?)
+            v1_trap_flag_seen = true
             i += 2
         } else if tok == "--port" {
             let p: u16 = parse_u16_flag(take_val(args, i, tok)?, tok)?
@@ -74,9 +320,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.port_override = .Some(p)
             i += 2
         } else if tok == "--timeout-ms" {
-            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
-            if n > std.u32.MAX_U64 { fail .Usage("--timeout-ms exceeds u32") }
-            config.timeout_ms = n.to_u32()
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
             i += 2
         } else if tok == "--attempts" {
             let n: u8 = parse_u8_flag(take_val(args, i, tok)?, tok)?
@@ -96,9 +340,21 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             if m == 0u64 { fail .Usage("--max-entries must be >= 1") }
             config.max_entries = m
             i += 2
-        } else if tok == "-n" || tok == "--numeric" {
+        } else if tok == "--numeric" || tok == "-On" {
             config.numeric_oids = true
             i += 1
+        } else if tok == "-n" {
+            if v3_mode {
+                if i + 1 >= args.len() {
+                    fail .Usage("flag '-n' requires a context name in SNMPv3 (use --numeric or -On for numeric OIDs)")
+                }
+                config.v3_context = args[i + 1].clone()
+                v3_flag_seen = true
+                i += 2
+            } else {
+                config.numeric_oids = true
+                i += 1
+            }
         } else if tok == "--raw-ticks" {
             config.raw_ticks = true
             i += 1
@@ -122,17 +378,58 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         }
     }
 
+    if v3_flag_seen && version_explicit && !(config.version is .V3) {
+        fail .Usage("SNMPv3 flags (-u/-l/-a/-A/-x/-X/--context) cannot be combined with -v 1 or -v 2c")
+    }
+    if v3_flag_seen && !version_explicit {
+        config.version = .V3
+    }
+    if v1_trap_flag_seen && !(config.command is .Trap) {
+        fail .Usage("--v1-generic/--v1-specific/--enterprise/--agent-addr are only valid with 'trap'")
+    }
+    if v1_trap_flag_seen && version_explicit && !(config.version is .V1) {
+        fail .Usage("SNMPv1 trap flags (--v1-generic/--v1-specific/--enterprise) require -v 1 (or omit -v)")
+    }
+    if v1_trap_flag_seen && !version_explicit {
+        config.version = .V1
+    }
+
     if config.target.len() == 0 {
         fail .Usage("command '${config.command.label()}' requires an SNMP agent host[:port]")
     }
-    if (config.command is .Get | .GetNext | .GetBulk | .Walk) && config.oids.len() == 0 {
+    if (config.command is .Get | .GetNext | .GetBulk | .Walk | .Table) && config.oids.len() == 0 {
         fail .Usage("command '${config.command.label()}' requires at least one OID or MIB symbol")
+    }
+    if config.command is .Set && config.oids.len() == 0 {
+        fail .Usage("command 'set' requires at least one <oid>=<type>:<value> assignment")
     }
     if config.command is .Walk && config.oids.len() > 1 {
         fail .Usage("walk accepts a single root OID (got ${config.oids.len()})")
     }
+    if config.command is .Table && config.oids.len() > 1 {
+        fail .Usage("table accepts a single entry OID (got ${config.oids.len()})")
+    }
     if config.command is .GetBulk && config.version is .V1 {
-        fail .Usage("GETBULK is only supported in SNMPv2c (omit -v 1)")
+        fail .Usage("GETBULK is only supported in SNMPv2c and SNMPv3 (omit -v 1)")
+    }
+    if config.command is .Trap {
+        if config.version is .V3 {
+            fail .Usage("'trap' supports SNMPv1 and SNMPv2c; use 'inform' for SNMPv3 notifications")
+        }
+        if config.version is .V1 && config.v1_enterprise.len() == 0 {
+            fail .Usage("SNMPv1 trap requires --enterprise <oid>")
+        }
+        if config.version is .V2c && config.trap_oid.len() == 0 {
+            fail .Usage("SNMPv2c trap requires --trap-oid <oid>")
+        }
+    }
+    if config.command is .Inform {
+        if config.version is .V1 {
+            fail .Usage("InformRequest is only supported in SNMPv2c and SNMPv3 (omit -v 1)")
+        }
+        if config.trap_oid.len() == 0 {
+            fail .Usage("inform requires --trap-oid <oid>")
+        }
     }
     config
 }
@@ -175,9 +472,12 @@ pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16
     (host, port)
 }
 
-/// Resolves `target` into a `std.sys.SocketAddr`.
-pub fn resolve_target(target: str, port_override: Option<u16>) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let (host, port) = split_host_port(target, net.snmp.PORT_DEFAULT, port_override)?
+priv fn resolve_target_with_port(
+    target: str,
+    default_port: u16,
+    port_override: Option<u16>,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    let (host, port) = split_host_port(target, default_port, port_override)?
     if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
         return std.sys.SocketAddr.from_ip(ip, port)
     }
@@ -188,6 +488,11 @@ pub fn resolve_target(target: str, port_override: Option<u16>) -> std.sys.Socket
     std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
         std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "invalid address '${addrs[0]}'" }
     }
+}
+
+/// Resolves `target` into a `std.sys.SocketAddr` defaulting to SNMP port 161.
+pub fn resolve_target(target: str, port_override: Option<u16>) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    resolve_target_with_port(target, net.snmp.PORT_DEFAULT, port_override)?
 }
 
 priv fn resolve_community(source: CommunitySource) -> str needs { std.sys.Env } fails { Error } {
@@ -204,6 +509,100 @@ priv fn resolve_community(source: CommunitySource) -> str needs { std.sys.Env } 
     }
 }
 
+priv fn resolve_secret(source: SecretSource, default_env: str, label: str) -> str needs { std.sys.Env } fails { Error } {
+    match source {
+        .Inline(s) => s.clone(),
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(v) => v,
+            .None => fail .Usage("${label} environment variable '${name}' is unset"),
+        },
+        .DefaultEnv => match std.sys.Env.var(default_env) {
+            .Some(v) => v,
+            .None => "",
+        },
+    }
+}
+
+/// Resolves SNMPv3 USM credentials from `config` and environment variables, applying smart
+/// security-level defaults (`priv` if priv pass provided, `auth` if auth pass provided, else `noauth`).
+pub fn resolve_v3_credentials(config: CliConfig) -> net.snmp.V3Credentials needs { std.sys.Env } fails { Error } {
+    let auth_pass: str = resolve_secret(config.v3_auth_pass, "SNMP_AUTH_PASS", "auth passphrase")?
+    let priv_pass: str = resolve_secret(config.v3_priv_pass, "SNMP_PRIV_PASS", "priv passphrase")?
+
+    let sec_level: net.snmp.SecurityLevel = match config.v3_sec_level {
+        .Some(lvl) => lvl,
+        .None => if priv_pass.len() > 0 {
+            .AuthPriv
+        } else if auth_pass.len() > 0 {
+            .AuthNoPriv
+        } else {
+            .NoAuthNoPriv
+        },
+    }
+
+    if config.v3_user.len() > 32 {
+        fail .Usage("SNMPv3 username exceeds 32 bytes")
+    }
+
+    match sec_level {
+        .NoAuthNoPriv => net.snmp.V3Credentials {
+            user_name: config.v3_user.clone(),
+            security_level: .NoAuthNoPriv,
+            auth_protocol: .None,
+            auth_password: "",
+            priv_protocol: .None,
+            priv_password: "",
+        },
+        .AuthNoPriv => {
+            if config.v3_user.len() == 0 {
+                fail .Usage("SNMPv3 authNoPriv requires -u/--user <username>")
+            }
+            if auth_pass.len() == 0 {
+                fail .Usage("SNMPv3 authNoPriv requires -A/--auth-pass, --auth-pass-env, or SNMP_AUTH_PASS")
+            }
+            let aproto: net.snmp.AuthProtocol = config.v3_auth_proto ?? .Sha256
+            if aproto is .None {
+                fail .Usage("SNMPv3 authNoPriv cannot use --auth-proto none")
+            }
+            net.snmp.V3Credentials {
+                user_name: config.v3_user.clone(),
+                security_level: .AuthNoPriv,
+                auth_protocol: aproto,
+                auth_password: auth_pass,
+                priv_protocol: .None,
+                priv_password: "",
+            }
+        },
+        .AuthPriv => {
+            if config.v3_user.len() == 0 {
+                fail .Usage("SNMPv3 authPriv requires -u/--user <username>")
+            }
+            if auth_pass.len() == 0 {
+                fail .Usage("SNMPv3 authPriv requires -A/--auth-pass, --auth-pass-env, or SNMP_AUTH_PASS")
+            }
+            if priv_pass.len() == 0 {
+                fail .Usage("SNMPv3 authPriv requires -X/--priv-pass, --priv-pass-env, or SNMP_PRIV_PASS")
+            }
+            let aproto: net.snmp.AuthProtocol = config.v3_auth_proto ?? .Sha256
+            if aproto is .None {
+                fail .Usage("SNMPv3 authPriv cannot use --auth-proto none")
+            }
+            let pproto: net.snmp.PrivProtocol = config.v3_priv_proto ?? .Aes128
+            if pproto is .None {
+                fail .Usage("SNMPv3 authPriv cannot use --priv-proto none")
+            }
+            net.snmp.V3Credentials {
+                user_name: config.v3_user.clone(),
+                security_level: .AuthPriv,
+                auth_protocol: aproto,
+                auth_password: auth_pass,
+                priv_protocol: pproto,
+                priv_password: priv_pass,
+            }
+        },
+    }
+}
+
 priv fn sysinfo_oids() -> Vec<net.snmp.Oid> fails { Error } {
     [
         resolve_oid("sysName.0")?,
@@ -215,24 +614,153 @@ priv fn sysinfo_oids() -> Vec<net.snmp.Oid> fails { Error } {
     ]
 }
 
-priv fn encode_preview_pdu(config: CliConfig, community: str, oids: Vec<net.snmp.Oid>) -> Vec<u8> fails { Error } {
-    let kind: net.snmp.PduKind = match config.command {
+priv fn clone_varbinds(vbs: Vec<net.snmp.VarBind>) -> Vec<net.snmp.VarBind> {
+    let out: Vec<net.snmp.VarBind> = Vec.with_capacity(vbs.len())
+    for i in 0..vbs.len() {
+        out.push(net.snmp.VarBind { oid: vbs[i].oid.copy_owned(), value: vbs[i].value.clone() })
+    }
+    out
+}
+
+priv fn oids_to_null_vbs(oids: Vec<net.snmp.Oid>) -> Vec<net.snmp.VarBind> {
+    let out: Vec<net.snmp.VarBind> = Vec.with_capacity(oids.len())
+    for i in 0..oids.len() {
+        out.push(net.snmp.VarBind { oid: oids[i].copy_owned(), value: .Null })
+    }
+    out
+}
+
+priv fn build_notification_varbinds(
+    uptime_ticks: u32,
+    trap_oid: net.snmp.Oid,
+    extra: Vec<net.snmp.VarBind>,
+) -> Vec<net.snmp.VarBind> fails { Error } {
+    let vbs: Vec<net.snmp.VarBind> = Vec.with_capacity(extra.len() + 2)
+    let up_oid: net.snmp.Oid = net.snmp.Oid.parse("1.3.6.1.2.1.1.3.0") catch { e => fail .Snmp(e) }
+    let tr_oid: net.snmp.Oid = net.snmp.Oid.parse("1.3.6.1.6.3.1.1.4.1.0") catch { e => fail .Snmp(e) }
+    vbs.push(net.snmp.VarBind { oid: up_oid, value: .TimeTicks(uptime_ticks) })
+    vbs.push(net.snmp.VarBind { oid: tr_oid, value: .Oid(trap_oid.copy_owned()) })
+    for i in 0..extra.len() {
+        vbs.push(net.snmp.VarBind { oid: extra[i].oid.copy_owned(), value: extra[i].value.clone() })
+    }
+    vbs
+}
+
+priv fn build_v1_trap_pdu(
+    config: CliConfig,
+    extra: Vec<net.snmp.VarBind>,
+) -> net.snmp.TrapV1Pdu fails { Error } {
+    let enterprise: net.snmp.Oid = resolve_oid(config.v1_enterprise)?
+    let generic_trap: net.snmp.GenericTrap = match config.v1_generic {
+        .Some(g) => g,
+        .None => if config.v1_specific is .Some(_) { .EnterpriseSpecific } else { .ColdStart },
+    }
+    let specific_trap: i64 = config.v1_specific ?? 0i64
+    let agent_addr: std.sys.Ipv4Addr = config.v1_agent_addr ?? std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+    net.snmp.TrapV1Pdu {
+        enterprise,
+        agent_addr,
+        generic_trap,
+        specific_trap,
+        time_stamp: config.trap_uptime,
+        varbinds: clone_varbinds(extra),
+    }
+}
+
+priv fn preview_pdu_kind(config: CliConfig) -> net.snmp.PduKind {
+    match config.command {
         .Get | .SysInfo => .GetRequest,
         .GetNext => .GetNextRequest,
-        .GetBulk | .Ifaces => if config.version is .V2c { .GetBulkRequest } else { .GetNextRequest },
-        .Walk => if config.version is .V2c { .GetBulkRequest } else { .GetNextRequest },
+        .GetBulk | .Ifaces | .Walk | .Table => if config.version is .V1 { .GetNextRequest } else { .GetBulkRequest },
+        .Set => .SetRequest,
+        .Trap => .TrapV2,
+        .Inform => .InformRequest,
         _ => .GetRequest,
     }
-    let vbs: Vec<net.snmp.VarBind> = Vec.with_capacity(oids.len())
-    for i in 0..oids.len() { vbs.push(net.snmp.VarBind { oid: oids[i].copy_owned(), value: .Null }) }
+}
+
+priv fn encode_preview_v12(
+    config: CliConfig,
+    community: str,
+    vbs: Vec<net.snmp.VarBind>,
+    v1_trap: Option<net.snmp.TrapV1Pdu>,
+) -> Vec<u8> fails { Error } {
+    if config.command is .Trap && config.version is .V1 {
+        let .Some(trap) = v1_trap else { fail .Usage("missing SNMPv1 trap PDU") }
+        return net.snmp.encode_trap_v1(net.snmp.TrapV1Message { community: community.clone(), trap: trap.clone() }) catch {
+            e => fail .Snmp(e)
+        }
+    }
+    let kind: net.snmp.PduKind = preview_pdu_kind(config)
     let err_status: i32 = if kind is .GetBulkRequest { config.non_repeaters.to_i32() } else { 0i32 }
     let err_index: i32 = if kind is .GetBulkRequest { config.max_repetitions.to_i32() } else { 0i32 }
     let msg: net.snmp.Message = net.snmp.Message {
         version: config.version,
         community: community.clone(),
-        pdu: net.snmp.Pdu { kind, request_id: 1i32, error_status: err_status, error_index: err_index, varbinds: vbs },
+        pdu: net.snmp.Pdu { kind, request_id: 1i32, error_status: err_status, error_index: err_index, varbinds: clone_varbinds(vbs) },
     }
     net.snmp.encode_message(msg) catch { e => fail .Snmp(e) }
+}
+
+priv fn encode_preview_v3(
+    config: CliConfig,
+    creds: net.snmp.V3Credentials,
+    vbs: Vec<net.snmp.VarBind>,
+) -> Vec<u8> fails { Error } {
+    let can_encode_scoped: bool = (creds.security_level is .NoAuthNoPriv) || config.v3_context_engine_id.len() > 0
+    if !can_encode_scoped {
+        return net.snmp.build_v3_discovery_request(1i32, 1i32) catch { e => fail .Snmp(e) }
+    }
+    let kind: net.snmp.PduKind = preview_pdu_kind(config)
+    let err_status: i32 = if kind is .GetBulkRequest { config.non_repeaters.to_i32() } else { 0i32 }
+    let err_index: i32 = if kind is .GetBulkRequest { config.max_repetitions.to_i32() } else { 0i32 }
+    let use_auth: bool = !(creds.security_level is .NoAuthNoPriv)
+    let use_priv: bool = creds.security_level is .AuthPriv
+    let eid: Vec<u8> = config.v3_context_engine_id.clone()
+    let msg: net.snmp.V3Message = net.snmp.V3Message {
+        header: net.snmp.V3Header {
+            msg_id: 1i32,
+            max_size: 65_507i32,
+            auth: use_auth,
+            priv_flag: use_priv,
+            reportable: true,
+        },
+        usm: net.snmp.UsmParams {
+            engine_id: eid.clone(),
+            engine_boots: 0i32,
+            engine_time: 0i32,
+            user_name: creds.user_name.clone(),
+        },
+        scoped: net.snmp.ScopedPdu {
+            context_engine_id: eid,
+            context_name: config.v3_context.clone(),
+            pdu: net.snmp.Pdu {
+                kind,
+                request_id: 1i32,
+                error_status: err_status,
+                error_index: err_index,
+                varbinds: clone_varbinds(vbs),
+            },
+        },
+    }
+    let salt: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    if use_priv {
+        net.snmp.encode_v3_message(msg, creds, salt) catch { e => fail .Snmp(e) }
+    } else {
+        net.snmp.encode_v3_message(msg, creds, []) catch { e => fail .Snmp(e) }
+    }
+}
+
+priv fn varbinds_to_index_map(vbs: Vec<net.snmp.VarBind>) -> Map<u32, net.snmp.Value> {
+    let out: Map<u32, net.snmp.Value> = Map.new<u32, net.snmp.Value>()
+    for i in 0..vbs.len() {
+        let o: net.snmp.Oid = vbs[i].oid
+        if o.arcs.len() > 0 {
+            let idx: u32 = o.arcs[o.arcs.len() - 1]
+            out.insert(idx, vbs[i].value.clone())
+        }
+    }
+    out
 }
 
 priv fn walk_column_map(
@@ -244,15 +772,19 @@ priv fn walk_column_map(
     let vbs: Vec<net.snmp.VarBind> = net.snmp.walk(client_opts, root, max_entries) catch {
         e => fail .Snmp(e)
     }
-    let out: Map<u32, net.snmp.Value> = Map.new<u32, net.snmp.Value>()
-    for i in 0..vbs.len() {
-        let o: net.snmp.Oid = vbs[i].oid
-        if o.arcs.len() > 0 {
-            let idx: u32 = o.arcs[o.arcs.len() - 1]
-            out.insert(idx, vbs[i].value.clone())
-        }
+    varbinds_to_index_map(vbs)
+}
+
+priv fn walk_column_map_v3(
+    mut v3: net.snmp.V3Client,
+    oid_str: str,
+    max_entries: u64,
+) -> Map<u32, net.snmp.Value> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let root: net.snmp.Oid = resolve_oid(oid_str)?
+    let vbs: Vec<net.snmp.VarBind> = v3.walk(root, max_entries) catch {
+        e => fail .Snmp(e)
     }
-    out
+    varbinds_to_index_map(vbs)
 }
 
 priv fn value_to_text(v: Option<net.snmp.Value>) -> str {
@@ -282,21 +814,18 @@ priv fn value_to_status(v: Option<net.snmp.Value>) -> str {
     }
 }
 
-priv fn poll_interfaces(
-    client_opts: net.snmp.ClientOptions,
-    max_entries: u64,
-) -> Vec<InterfaceRow> needs { net.snmp.Snmp } fails { Error } {
-    let names: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifName", max_entries)?
-    let descrs: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifDescr", max_entries)?
-    let admins: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifAdminStatus", max_entries)?
-    let opers: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifOperStatus", max_entries)?
-    let speeds: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHighSpeed", max_entries)?
-    let hc_in: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHCInOctets", max_entries)?
-    let hc_out: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHCOutOctets", max_entries)?
-    let in_err: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifInErrors", max_entries)?
-    let out_err: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifOutErrors", max_entries)?
-    let aliases: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifAlias", max_entries)?
-
+priv fn assemble_interface_rows(
+    names: Map<u32, net.snmp.Value>,
+    descrs: Map<u32, net.snmp.Value>,
+    admins: Map<u32, net.snmp.Value>,
+    opers: Map<u32, net.snmp.Value>,
+    speeds: Map<u32, net.snmp.Value>,
+    hc_in: Map<u32, net.snmp.Value>,
+    hc_out: Map<u32, net.snmp.Value>,
+    in_err: Map<u32, net.snmp.Value>,
+    out_err: Map<u32, net.snmp.Value>,
+    aliases: Map<u32, net.snmp.Value>,
+) -> Vec<InterfaceRow> {
     let indices: Vec<u32> = []
     let source_keys: [u32] = if names.len() > 0 { names.keys_view() } else { descrs.keys_view() }
     for i in 0..source_keys.len() { indices.push(source_keys[i]) }
@@ -323,36 +852,390 @@ priv fn poll_interfaces(
     rows
 }
 
-/// Executes a parsed [[CliConfig]] (dry-run BER preview or live SNMP exchange).
-pub fn execute(
-    config: CliConfig,
-) -> PollReport needs { std.sys.Env, std.sys.Dns, std.sys.Clock, net.snmp.Snmp } fails { Error } {
-    let agent: std.sys.SocketAddr = resolve_target(config.target, config.port_override)?
-    let community: str = resolve_community(config.community_source)?
-    let ver_label: str = match config.version { .V1 => "v1", .V2c => "v2c" }
+priv fn poll_interfaces(
+    client_opts: net.snmp.ClientOptions,
+    max_entries: u64,
+) -> Vec<InterfaceRow> needs { net.snmp.Snmp } fails { Error } {
+    let names: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifName", max_entries)?
+    let descrs: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifDescr", max_entries)?
+    let admins: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifAdminStatus", max_entries)?
+    let opers: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifOperStatus", max_entries)?
+    let speeds: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHighSpeed", max_entries)?
+    let hc_in: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHCInOctets", max_entries)?
+    let hc_out: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifHCOutOctets", max_entries)?
+    let in_err: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifInErrors", max_entries)?
+    let out_err: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifOutErrors", max_entries)?
+    let aliases: Map<u32, net.snmp.Value> = walk_column_map(client_opts, "ifAlias", max_entries)?
+    assemble_interface_rows(names, descrs, admins, opers, speeds, hc_in, hc_out, in_err, out_err, aliases)
+}
 
-    let resolved_oids: Vec<net.snmp.Oid> = match config.command {
-        .SysInfo => sysinfo_oids()?,
-        .Ifaces => [resolve_oid("ifName")?],
-        _ => {
-            let out: Vec<net.snmp.Oid> = Vec.with_capacity(config.oids.len())
-            for i in 0..config.oids.len() { out.push(resolve_oid(config.oids[i])?) }
-            out
-        },
+priv fn poll_interfaces_v3(
+    mut v3: net.snmp.V3Client,
+    max_entries: u64,
+) -> Vec<InterfaceRow> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let names: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifName", max_entries)?
+    let descrs: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifDescr", max_entries)?
+    let admins: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifAdminStatus", max_entries)?
+    let opers: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifOperStatus", max_entries)?
+    let speeds: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifHighSpeed", max_entries)?
+    let hc_in: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifHCInOctets", max_entries)?
+    let hc_out: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifHCOutOctets", max_entries)?
+    let in_err: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifInErrors", max_entries)?
+    let out_err: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifOutErrors", max_entries)?
+    let aliases: Map<u32, net.snmp.Value> = walk_column_map_v3(mut v3, "ifAlias", max_entries)?
+    assemble_interface_rows(names, descrs, admins, opers, speeds, hc_in, hc_out, in_err, out_err, aliases)
+}
+
+priv fn format_index_arcs(index: Vec<u32>) -> str {
+    let out: str = ""
+    for i in 0..index.len() {
+        if i > 0 { out.push(".") }
+        std.text.push_u64(mut out, index[i].to_u64())
+    }
+    out
+}
+
+priv fn build_table_data(
+    reg: net.snmp.MibRegistry,
+    entry_oid: net.snmp.Oid,
+    raw_vbs: Vec<net.snmp.VarBind>,
+    val_opts: ValueFormatOptions,
+) -> (Vec<str>, Vec<FormattedTableRow>) {
+    let pivoted: Vec<net.snmp.TableRow> = net.snmp.pivot_table(entry_oid.copy_owned(), raw_vbs)
+    let col_nums: Vec<u32> = []
+    for r in 0..pivoted.len() {
+        for c in 0..pivoted[r].cells.len() {
+            let col: u32 = pivoted[r].cells[c].column
+            let seen: bool = for k in 0..col_nums.len() {
+                if col_nums[k] == col { break true }
+            } else {
+                false
+            }
+            if !seen { col_nums.push(col) }
+        }
+    }
+    col_nums.sort()
+
+    let col_names: Vec<str> = Vec.with_capacity(col_nums.len())
+    for i in 0..col_nums.len() {
+        let col: u32 = col_nums[i]
+        let name: str = if val_opts.numeric_oids {
+            "col.${col}"
+        } else {
+            lookup_exact_symbol_name(reg, entry_oid.child(col)) ?? "col.${col}"
+        }
+        col_names.push(name)
     }
 
-    let req_wire: Vec<u8> = encode_preview_pdu(config, community, resolved_oids)?
-    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+    let rows: Vec<FormattedTableRow> = Vec.with_capacity(pivoted.len())
+    for r in 0..pivoted.len() {
+        let idx_str: str = format_index_arcs(pivoted[r].index)
+        let cells: Vec<FormattedTableCell> = []
+        for ci in 0..col_nums.len() {
+            let col: u32 = col_nums[ci]
+            for k in 0..pivoted[r].cells.len() {
+                if pivoted[r].cells[k].column == col {
+                    let full_oid: net.snmp.Oid = entry_oid.child(col).append(pivoted[r].index.view_of())
+                    let fvb: FormattedVarBind = format_varbind(
+                        net.snmp.VarBind { oid: full_oid, value: pivoted[r].cells[k].value.clone() },
+                        val_opts,
+                    )
+                    cells.push(FormattedTableCell {
+                        column: col,
+                        name: col_names[ci].clone(),
+                        value_type: fvb.value_type,
+                        value: fvb.value,
+                    })
+                    break
+                }
+            }
+        }
+        rows.push(FormattedTableRow { index: idx_str, cells })
+    }
+    (col_names, rows)
+}
+
+priv fn format_varbinds_list(
+    raw_vbs: Vec<net.snmp.VarBind>,
+    val_opts: ValueFormatOptions,
+) -> (Vec<FormattedVarBind>, bool) {
+    let formatted: Vec<FormattedVarBind> = Vec.with_capacity(raw_vbs.len())
+    let any_ok: bool = false
+    for i in 0..raw_vbs.len() {
+        let fvb: FormattedVarBind = format_varbind(raw_vbs[i], val_opts)
+        if !fvb.is_exception { any_ok = true }
+        formatted.push(fvb)
+    }
+    (formatted, any_ok)
+}
+
+priv fn execute_v3_live(
+    reg: net.snmp.MibRegistry,
+    config: CliConfig,
+    agent: std.sys.SocketAddr,
+    creds: net.snmp.V3Credentials,
+    resolved_oids: Vec<net.snmp.Oid>,
+    extra_vbs: Vec<net.snmp.VarBind>,
+    trap_oid: Option<net.snmp.Oid>,
+    table_entry_oid: Option<net.snmp.Oid>,
+    req_bytes: u64,
+    req_hex: Option<str>,
+    val_opts: ValueFormatOptions,
+) -> PollReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let sec_label: Option<str> = .Some(sec_level_label(creds.security_level))
+    let ctx_label: Option<str> = if config.v3_context.len() > 0 { .Some(config.v3_context.clone()) } else { .None }
+
+    let v3_opts: net.snmp.V3Options = net.snmp.V3Options {
+        agent,
+        credentials: creds.clone(),
+        context_engine_id: config.v3_context_engine_id.clone(),
+        context_name: config.v3_context.clone(),
+        timeout_ms: config.timeout_ms,
+        attempts: config.attempts,
+        max_repetitions: config.max_repetitions,
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let v3: net.snmp.V3Client = net.snmp.V3Client.open(v3_opts) catch { e => fail .Snmp(e) }
+    defer net.snmp.V3Client.close(move v3)
+
+    let discovered: net.snmp.UsmEngineState = v3.discover() catch { e => fail .Snmp(e) }
+    let engine_hex: Option<str> = .Some(hex_encode(discovered.engine_id.view_of()))
+
+    if config.command is .Ifaces {
+        let rows: Vec<InterfaceRow> = poll_interfaces_v3(mut v3, config.max_entries)?
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let final_eid: Option<str> = match v3.engine_state() {
+            .Some(st) => .Some(hex_encode(st.engine_id.view_of())),
+            .None => engine_hex,
+        }
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: "v3",
+            dry_run: false,
+            ok: rows.len() > 0,
+            sec_level: sec_label,
+            context: ctx_label,
+            engine_id: final_eid,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_bytes),
+            request_hex: req_hex.clone(),
+            interfaces: rows,
+        }
+    }
+
+    if config.command is .Table {
+        let .Some(entry_oid) = table_entry_oid else { fail .Usage("missing table entry OID") }
+        let walked: Vec<net.snmp.VarBind> = v3.walk(entry_oid.copy_owned(), config.max_entries) catch {
+            e => fail .Snmp(e)
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let (cols, rows) = build_table_data(reg, entry_oid, walked, val_opts)
+        let final_eid: Option<str> = match v3.engine_state() {
+            .Some(st) => .Some(hex_encode(st.engine_id.view_of())),
+            .None => engine_hex,
+        }
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: "v3",
+            dry_run: false,
+            ok: rows.len() > 0,
+            sec_level: sec_label,
+            context: ctx_label,
+            engine_id: final_eid,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_bytes),
+            request_hex: req_hex.clone(),
+            table_columns: cols,
+            table_rows: rows,
+        }
+    }
+
+    let raw_vbs: Vec<net.snmp.VarBind> = match config.command {
+        .Get | .SysInfo => v3.get(resolved_oids) catch { e => fail .Snmp(e) },
+        .GetNext => v3.get_next(resolved_oids) catch { e => fail .Snmp(e) },
+        .GetBulk => v3.get_bulk(config.non_repeaters, config.max_repetitions, resolved_oids) catch {
+            e => fail .Snmp(e)
+        },
+        .Walk => v3.walk(resolved_oids[0].copy_owned(), config.max_entries) catch {
+            e => fail .Snmp(e)
+        },
+        .Set => v3.set(move clone_varbinds(extra_vbs)) catch { e => fail .Snmp(e) },
+        .Inform => {
+            let .Some(toid) = trap_oid else { fail .Usage("inform requires --trap-oid <oid>") }
+            v3.send_inform(config.trap_uptime, toid, move clone_varbinds(extra_vbs)) catch { e => fail .Snmp(e) }
+        },
+        _ => [],
+    }
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+    let final_eid: Option<str> = match v3.engine_state() {
+        .Some(st) => .Some(hex_encode(st.engine_id.view_of())),
+        .None => engine_hex,
+    }
+    let (formatted, any_ok) = format_varbinds_list(raw_vbs, val_opts)
+    let ok: bool = if config.command is .Inform { true } else { any_ok }
+
+    PollReport {
+        command: config.command.label(),
+        target: agent.text(),
+        version: "v3",
+        dry_run: false,
+        ok,
+        sec_level: sec_label,
+        context: ctx_label,
+        engine_id: final_eid,
+        rtt_us: .Some(rtt_us),
+        request_bytes: .Some(req_bytes),
+        request_hex: req_hex.clone(),
+        varbinds: formatted,
+    }
+}
+
+/// Executes a parsed [[CliConfig]] (dry-run BER preview or live SNMPv1/v2c/v3 exchange).
+pub fn execute(
+    config: CliConfig,
+) -> PollReport needs {
+    std.sys.Env,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    net.snmp.Snmp,
+} fails { Error } {
+    let reg: net.snmp.MibRegistry = merged_mib_registry()
+    let agent: std.sys.SocketAddr = if config.command is .Trap | .Inform {
+        resolve_target_with_port(config.target, net.snmp.PORT_TRAP, config.port_override)?
+    } else {
+        resolve_target(config.target, config.port_override)?
+    }
+    let ver_label: str = match config.version {
+        .V1 => "v1",
+        .V2c => "v2c",
+        .V3 => "v3",
+    }
     let val_opts: ValueFormatOptions = ValueFormatOptions {
         numeric_oids: config.numeric_oids,
         raw_ticks: config.raw_ticks,
     }
 
-    if config.run_mode is .DryRun {
-        let preview_vbs: Vec<FormattedVarBind> = Vec.with_capacity(resolved_oids.len())
-        for i in 0..resolved_oids.len() {
-            preview_vbs.push(format_varbind(net.snmp.VarBind { oid: resolved_oids[i].copy_owned(), value: .Null }, val_opts))
+    let resolved_oids: Vec<net.snmp.Oid> = []
+    let extra_vbs: Vec<net.snmp.VarBind> = []
+    let trap_oid: Option<net.snmp.Oid> = .None
+    let v1_trap: Option<net.snmp.TrapV1Pdu> = .None
+    let table_entry_oid: Option<net.snmp.Oid> = .None
+
+    match config.command {
+        .SysInfo => {
+            resolved_oids = sysinfo_oids()?
+        },
+        .Ifaces => {
+            resolved_oids = [resolve_oid("ifName")?]
+        },
+        .Table => {
+            let raw_root: net.snmp.Oid = resolve_oid(config.oids[0])?
+            let entry_oid: net.snmp.Oid = if is_table_root_oid(reg, raw_root) {
+                raw_root.child(1u32)
+            } else {
+                raw_root
+            }
+            resolved_oids = [entry_oid.copy_owned()]
+            table_entry_oid = .Some(entry_oid)
+        },
+        .Set => {
+            for i in 0..config.oids.len() {
+                extra_vbs.push(parse_varbind_assignment(config.oids[i])?)
+            }
+        },
+        .Trap => {
+            for i in 0..config.oids.len() {
+                extra_vbs.push(parse_varbind_assignment(config.oids[i])?)
+            }
+            if config.version is .V1 {
+                v1_trap = .Some(build_v1_trap_pdu(config, extra_vbs)?)
+            } else {
+                trap_oid = .Some(resolve_oid(config.trap_oid)?)
+            }
+        },
+        .Inform => {
+            for i in 0..config.oids.len() {
+                extra_vbs.push(parse_varbind_assignment(config.oids[i])?)
+            }
+            trap_oid = .Some(resolve_oid(config.trap_oid)?)
+        },
+        _ => {
+            for i in 0..config.oids.len() {
+                resolved_oids.push(resolve_oid(config.oids[i])?)
+            }
+        },
+    }
+
+    let preview_vbs: Vec<net.snmp.VarBind> = match config.command {
+        .Set => clone_varbinds(extra_vbs),
+        .Trap => if config.version is .V1 {
+            clone_varbinds(extra_vbs)
+        } else {
+            let .Some(toid) = trap_oid else { fail .Usage("SNMPv2c trap requires --trap-oid <oid>") }
+            build_notification_varbinds(config.trap_uptime, toid, extra_vbs)?
+        },
+        .Inform => {
+            let .Some(toid) = trap_oid else { fail .Usage("inform requires --trap-oid <oid>") }
+            build_notification_varbinds(config.trap_uptime, toid, extra_vbs)?
+        },
+        _ => oids_to_null_vbs(resolved_oids),
+    }
+
+    if config.version is .V3 {
+        let creds: net.snmp.V3Credentials = resolve_v3_credentials(config)?
+        let req_wire: Vec<u8> = encode_preview_v3(config, creds, preview_vbs)?
+        let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+
+        if config.run_mode is .DryRun {
+            let (formatted, _) = format_varbinds_list(preview_vbs, val_opts)
+            let ctx_opt: Option<str> = if config.v3_context.len() > 0 { .Some(config.v3_context.clone()) } else { .None }
+            let eid_opt: Option<str> = if config.v3_context_engine_id.len() > 0 {
+                .Some(hex_encode(config.v3_context_engine_id.view_of()))
+            } else {
+                .None
+            }
+            return PollReport {
+                command: config.command.label(),
+                target: agent.text(),
+                version: ver_label,
+                dry_run: true,
+                ok: true,
+                sec_level: .Some(sec_level_label(creds.security_level)),
+                context: ctx_opt,
+                engine_id: eid_opt,
+                request_bytes: .Some(req_wire.len()),
+                request_hex: req_hex,
+                varbinds: formatted,
+            }
         }
+
+        return execute_v3_live(
+            reg,
+            config,
+            agent,
+            creds,
+            resolved_oids,
+            extra_vbs,
+            trap_oid,
+            table_entry_oid,
+            req_wire.len(),
+            req_hex,
+            val_opts,
+        )?
+    }
+
+    let community: str = resolve_community(config.community_source)?
+    let req_wire: Vec<u8> = encode_preview_v12(config, community, preview_vbs, v1_trap)?
+    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+
+    if config.run_mode is .DryRun {
+        let (formatted, _) = format_varbinds_list(preview_vbs, val_opts)
         return PollReport {
             command: config.command.label(),
             target: agent.text(),
@@ -361,7 +1244,7 @@ pub fn execute(
             ok: true,
             request_bytes: .Some(req_wire.len()),
             request_hex: req_hex,
-            varbinds: preview_vbs,
+            varbinds: formatted,
         }
     }
 
@@ -392,6 +1275,93 @@ pub fn execute(
         }
     }
 
+    if config.command is .Table {
+        let .Some(entry_oid) = table_entry_oid else { fail .Usage("missing table entry OID") }
+        let walked: Vec<net.snmp.VarBind> = net.snmp.walk(client_opts, entry_oid.copy_owned(), config.max_entries) catch {
+            e => fail .Snmp(e)
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let (cols, rows) = build_table_data(reg, entry_oid, walked, val_opts)
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: ver_label,
+            dry_run: false,
+            ok: rows.len() > 0,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_wire.len()),
+            request_hex: req_hex,
+            table_columns: cols,
+            table_rows: rows,
+        }
+    }
+
+    if config.command is .Set {
+        let c: net.snmp.UdpClient = net.snmp.UdpClient.open(client_opts) catch { e => fail .Snmp(e) }
+        defer net.snmp.UdpClient.close(move c)
+        let raw_vbs: Vec<net.snmp.VarBind> = c.set(move extra_vbs) catch { e => fail .Snmp(e) }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let (formatted, any_ok) = format_varbinds_list(raw_vbs, val_opts)
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: ver_label,
+            dry_run: false,
+            ok: any_ok,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_wire.len()),
+            request_hex: req_hex,
+            varbinds: formatted,
+        }
+    }
+
+    if config.command is .Trap {
+        let c: net.snmp.UdpClient = net.snmp.UdpClient.open(client_opts) catch { e => fail .Snmp(e) }
+        defer net.snmp.UdpClient.close(move c)
+        if config.version is .V1 {
+            let .Some(trap) = v1_trap else { fail .Usage("missing SNMPv1 trap PDU") }
+            c.send_v1_trap(move trap.clone()) catch { e => fail .Snmp(e) }
+        } else {
+            let .Some(toid) = trap_oid else { fail .Usage("SNMPv2c trap requires --trap-oid <oid>") }
+            c.send_trap(config.trap_uptime, toid, move extra_vbs) catch { e => fail .Snmp(e) }
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let (formatted, _) = format_varbinds_list(preview_vbs, val_opts)
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: ver_label,
+            dry_run: false,
+            ok: true,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_wire.len()),
+            request_hex: req_hex,
+            varbinds: formatted,
+        }
+    }
+
+    if config.command is .Inform {
+        let .Some(toid) = trap_oid else { fail .Usage("inform requires --trap-oid <oid>") }
+        let c: net.snmp.UdpClient = net.snmp.UdpClient.open(client_opts) catch { e => fail .Snmp(e) }
+        defer net.snmp.UdpClient.close(move c)
+        let raw_vbs: Vec<net.snmp.VarBind> = c.send_inform(config.trap_uptime, toid, move extra_vbs) catch {
+            e => fail .Snmp(e)
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let (formatted, _) = format_varbinds_list(raw_vbs, val_opts)
+        return PollReport {
+            command: config.command.label(),
+            target: agent.text(),
+            version: ver_label,
+            dry_run: false,
+            ok: true,
+            rtt_us: .Some(rtt_us),
+            request_bytes: .Some(req_wire.len()),
+            request_hex: req_hex,
+            varbinds: formatted,
+        }
+    }
+
     let raw_vbs: Vec<net.snmp.VarBind> = match config.command {
         .Get | .SysInfo => net.snmp.Snmp.get(client_opts, resolved_oids) catch { e => fail .Snmp(e) },
         .GetNext => net.snmp.Snmp.get_next(client_opts, resolved_oids) catch { e => fail .Snmp(e) },
@@ -404,14 +1374,7 @@ pub fn execute(
         _ => [],
     }
     let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
-
-    let formatted: Vec<FormattedVarBind> = Vec.with_capacity(raw_vbs.len())
-    let any_ok: bool = false
-    for i in 0..raw_vbs.len() {
-        let fvb: FormattedVarBind = format_varbind(raw_vbs[i], val_opts)
-        if !fvb.is_exception { any_ok = true }
-        formatted.push(fvb)
-    }
+    let (formatted, any_ok) = format_varbinds_list(raw_vbs, val_opts)
 
     PollReport {
         command: config.command.label(),

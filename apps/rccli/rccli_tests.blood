@@ -1,6 +1,23 @@
 /// Unit, dry-run, and HTTP-stub integration tests for `rccli`.
 namespace rccli
 
+priv fn split_non_empty_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let line: str = text[start..i].trim()
+            if line.len() > 0 { lines.push(line) }
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let tail: str = text[start..text.len()].trim()
+        if tail.len() > 0 { lines.push(tail) }
+    }
+    lines
+}
+
 test "rccli handles encode-key, dry-run YANG Patch, and full stubbed RESTCONF flows" {
     provide {
         std.sys.Stdio.Capture,
@@ -47,5 +64,437 @@ test "rccli handles encode-key, dry-run YANG Patch, and full stubbed RESTCONF fl
         let rc_err: u8 = run_cli(["delete", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=none"])
         assert rc_err == EXIT_PROTOCOL
         assert std.sys.Stdio.Capture.stdout_text()?.contains("data-missing")
+    }
+}
+
+test "rccli subscribe supports dry-run url/headers, chunked sse streaming, --last-event-id, --count, ndjson, text, and errors" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. Dry-run text shows exact stream_url, Accept: text/event-stream, and Last-Event-ID
+        let rc_dry_txt: u8 = run_cli([
+            "subscribe", "https://pe1.isp.lab", "/streams/NETCONF",
+            "--filter", "/link-down",
+            "--start-time", "2026-12-27T00:00:00Z",
+            "--stop-time", "2026-12-27T01:00:00Z",
+            "--last-event-id", "41",
+            "--dry-run",
+        ])
+        assert rc_dry_txt == EXIT_OK
+        let dry_txt: str = std.sys.Stdio.Capture.stdout_text()?
+        assert dry_txt.contains("DRY-RUN GET https://pe1.isp.lab/streams/NETCONF?filter=%2Flink-down&start-time=2026-12-27T00%3A00%3A00Z&stop-time=2026-12-27T01%3A00%3A00Z")
+        assert dry_txt.contains("Accept: text/event-stream")
+        assert dry_txt.contains("Last-Event-ID: 41")
+
+        // 2. Dry-run JSON decodes cleanly
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dry_json: u8 = run_cli([
+            "subscribe", "https://pe1.isp.lab", "/streams/NETCONF",
+            "--filter", "/link-down",
+            "--last-event-id", "41",
+            "--dry-run", "--json",
+        ])
+        assert rc_dry_json == EXIT_OK
+        let dry_rep: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert dry_rep.command == "subscribe" && dry_rep.method == "GET" && dry_rep.dry_run
+        assert dry_rep.media_type == net.restconf.MEDIA_EVENT_STREAM
+        assert dry_rep.last_event_id == .Some("41")
+        assert dry_rep.url == "https://pe1.isp.lab/streams/NETCONF?filter=%2Flink-down"
+
+        // 3. Live stubbed chunked SSE stream with --count 2 and --json (NDJSON)
+        http.ClientStubCtrl.set_chunk_size(13)
+        let sse_payload: str = ": keepalive\r\nid: 101\r\nevent: link-down\r\nretry: 5000\r\ndata: {\"iface\":\"et-0/0/1\"}\r\n\r\nid: 102\r\nevent: link-up\r\ndata: {\"iface\":\"et-0/0/1\"}\r\n\r\nid: 103\r\ndata: {\"iface\":\"et-0/0/2\"}\r\n\r\n"
+        let sse_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        sse_hdrs.set("Content-Type", "text/event-stream; charset=utf-8")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/streams/NETCONF" },
+            200,
+            move sse_hdrs,
+            std.bytes.of_str(sse_payload),
+        ))
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ndjson: u8 = run_cli([
+            "subscribe", "https://pe1.isp.lab", "/streams/NETCONF",
+            "--filter", "/link-state",
+            "--last-event-id", "100",
+            "--count", "2",
+            "--json",
+        ])
+        assert rc_ndjson == EXIT_OK
+        let ndjson_lines: Vec<str> = split_non_empty_lines(std.sys.Stdio.Capture.stdout_text()?)
+        assert ndjson_lines.len() == 2
+        let ev1: SseEventRow = std.json.decode<SseEventRow>(ndjson_lines[0])?
+        let ev2: SseEventRow = std.json.decode<SseEventRow>(ndjson_lines[1])?
+        assert ev1.id == .Some("101") && ev1.event == .Some("link-down") && ev1.retry_ms == .Some(5000u64)
+        assert ev1.data == "{\"iface\":\"et-0/0/1\"}"
+        assert ev2.id == .Some("102") && ev2.event == .Some("link-up") && ev2.retry_ms is .None
+        assert ev2.data == "{\"iface\":\"et-0/0/1\"}"
+
+        // 4. Live stubbed SSE stream in text mode until clean EOF (reads all 3 events)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_txt: u8 = run_cli(["subscribe", "https://pe1.isp.lab", "/streams/NETCONF"])
+        assert rc_txt == EXIT_OK
+        let txt_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert txt_out.contains("EVENT #1  event=link-down  id=101  retry=5000ms")
+        assert txt_out.contains("EVENT #2  event=link-up  id=102")
+        assert txt_out.contains("EVENT #3  id=103")
+
+        // 5. SSE protocol error response parsed via XML errors
+        let err_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        err_hdrs.set("Content-Type", net.restconf.MEDIA_YANG_XML)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/streams/MISSING" },
+            404,
+            move err_hdrs,
+            std.bytes.of_str("<errors xmlns=\"urn:ietf:params:xml:ns:yang:ietf-restconf\"><error><error-type>application</error-type><error-tag>data-missing</error-tag><error-message>Unknown stream</error-message></error></errors>"),
+        ))
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_sse_err: u8 = run_cli(["subscribe", "https://pe1.isp.lab", "/streams/MISSING"])
+        assert rc_sse_err == EXIT_PROTOCOL
+        let sse_err_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert sse_err_out.contains("data-missing") && sse_err_out.contains("Unknown stream")
+
+        // 6. SSE rejects non-event-stream Content-Type with EXIT_NETWORK
+        let bad_ct_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        bad_ct_hdrs.set("Content-Type", net.restconf.MEDIA_YANG_JSON)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/streams/BAD_CT" },
+            200,
+            move bad_ct_hdrs,
+            std.bytes.of_str("{\"ok\":true}"),
+        ))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["subscribe", "https://pe1.isp.lab", "/streams/BAD_CT"]) == EXIT_NETWORK
+
+        // Verify wire request headers & URL for the first subscribe call
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Accept") == .Some(net.restconf.MEDIA_EVENT_STREAM)
+        assert reqs[0].headers.get("Last-Event-ID") == .Some("100")
+        assert reqs[0].url.contains("/streams/NETCONF?filter=%2Flink-state")
+    }
+}
+
+test "rccli supports rfc8527 nmda --datastore/--ds for get, create, replace, merge, and delete" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. Dry-run GET --datastore operational
+        let rc_dry_get: u8 = run_cli([
+            "get", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--datastore", "operational",
+            "--content", "all",
+            "--depth", "2",
+            "--dry-run", "--json",
+        ])
+        assert rc_dry_get == EXIT_OK
+        let rep_get: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_get.datastore == .Some("ietf-datastores:operational")
+        assert rep_get.url == "https://pe1.isp.lab/restconf/ds/ietf-datastores:operational/ietf-interfaces:interfaces?content=all&depth=2"
+
+        // 2. Dry-run CREATE --ds candidate with --insert first
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dry_create: u8 = run_cli([
+            "create", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--ds", "candidate",
+            "--insert", "first",
+            "-d", "{\"ietf-interfaces:interface\":[]}",
+            "--dry-run", "--json",
+        ])
+        assert rc_dry_create == EXIT_OK
+        let rep_create: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_create.method == "POST"
+        assert rep_create.datastore == .Some("ietf-datastores:candidate")
+        assert rep_create.url == "https://pe1.isp.lab/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces?insert=first"
+
+        // 3. Dry-run MERGE --datastore candidate
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dry_merge: u8 = run_cli([
+            "merge", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=et-0%2F0%2F1",
+            "--datastore", "candidate",
+            "-d", "{\"description\":\"Core\"}",
+            "--dry-run", "--json",
+        ])
+        assert rc_dry_merge == EXIT_OK
+        let rep_merge: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_merge.method == "PATCH"
+        assert rep_merge.url == "https://pe1.isp.lab/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F1"
+
+        // 4. Live stubbed NMDA GET operational + CREATE/MERGE/REPLACE/DELETE candidate
+        http.ClientStubCtrl.on_get(
+            "/restconf/ds/ietf-datastores:operational/ietf-interfaces:interfaces",
+            200,
+            "{\"ietf-interfaces:interfaces\":{\"interface\":[{\"name\":\"et-0/0/1\"}]}}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces",
+            201,
+            "",
+        )
+        http.ClientStubCtrl.on_patch(
+            "/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F1",
+            204,
+            "",
+        )
+        http.ClientStubCtrl.on_put(
+            "/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F2",
+            204,
+            "",
+        )
+        http.ClientStubCtrl.on_delete(
+            "/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F2",
+            204,
+            "",
+        )
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--datastore", "operational"]) == EXIT_OK
+        let op_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert op_out.contains("Datastore: ietf-datastores:operational") && op_out.contains("et-0/0/1")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "create", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--ds", "candidate", "--insert", "first", "-d", "{\"name\":\"et-0/0/0\"}",
+        ]) == EXIT_OK
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "merge", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=et-0%2F0%2F1",
+            "--ds", "candidate", "-d", "{\"description\":\"Core\"}",
+        ]) == EXIT_OK
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "replace", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=et-0%2F0%2F2",
+            "--ds", "candidate", "--insert", "last", "-d", "{\"name\":\"et-0/0/2\"}",
+        ]) == EXIT_OK
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "delete", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=et-0%2F0%2F2",
+            "--ds", "candidate",
+        ]) == EXIT_OK
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5
+        assert reqs[0].url.contains("/restconf/ds/ietf-datastores:operational/ietf-interfaces:interfaces")
+        assert reqs[1].url.contains("/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces?insert=first")
+        assert reqs[2].url.contains("/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F1")
+        assert reqs[3].url.contains("/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F2?insert=last")
+        assert reqs[4].url.contains("/restconf/ds/ietf-datastores:candidate/ietf-interfaces:interfaces/interface=et-0%2F0%2F2")
+
+        // Verify all 5 NMDA datastore names parse cleanly
+        assert parse_args(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--ds", "running"])?.datastore == .Some(.Running)
+        assert parse_args(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--ds", "startup"])?.datastore == .Some(.Startup)
+        assert parse_args(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--ds", "intended"])?.datastore == .Some(.Intended)
+
+        // 5. Validation errors for invalid NMDA usage
+        assert run_cli(["rpc", "https://pe1.isp.lab", "ietf-system:system-restart", "--ds", "running"]) == EXIT_USAGE
+        assert run_cli(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--ds", "invalid"]) == EXIT_USAGE
+        assert run_cli(["get", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--ds", "operational", "--if-none-match", "\"v1\""]) == EXIT_USAGE
+    }
+}
+
+test "rccli supports head, options, and ordered list write params (--insert/--point)" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. HEAD dry-run with query params
+        let rc_head_dry: u8 = run_cli([
+            "head", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--content", "config", "--depth", "2", "--fields", "interface(name)",
+            "--dry-run", "--json",
+        ])
+        assert rc_head_dry == EXIT_OK
+        let head_dry: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert head_dry.method == "HEAD" && head_dry.url.contains("content=config&depth=2&fields=")
+
+        // 2. HEAD live stub returning ETag, Last-Modified, Content-Type
+        let head_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        head_hdrs.set("ETag", "\"rev-42\"")?
+        head_hdrs.set("Last-Modified", "Sun, 27 Dec 2026 20:00:00 GMT")?
+        head_hdrs.set("Content-Type", net.restconf.MEDIA_YANG_JSON)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/restconf/data/ietf-interfaces:interfaces" },
+            200,
+            move head_hdrs,
+            [],
+        ))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["head", "https://pe1.isp.lab", "ietf-interfaces:interfaces"]) == EXIT_OK
+        let head_txt: str = std.sys.Stdio.Capture.stdout_text()?
+        assert head_txt.contains("status=200")
+        assert head_txt.contains("ETag: \"rev-42\"")
+        assert head_txt.contains("Last-Modified: Sun, 27 Dec 2026 20:00:00 GMT")
+        assert head_txt.contains("Content-Type: application/yang-data+json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["head", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--json"]) == EXIT_OK
+        let head_rep: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert head_rep.status == .Some(200u16)
+        assert head_rep.etag == .Some("\"rev-42\"")
+        assert head_rep.last_modified == .Some("Sun, 27 Dec 2026 20:00:00 GMT")
+        assert head_rep.content_type == .Some(net.restconf.MEDIA_YANG_JSON)
+
+        // 3. OPTIONS dry-run & live stub returning Allow header
+        let opt_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        opt_hdrs.set("Allow", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Options,
+            http.StubMatch.Exact { path: "/restconf/data/ietf-interfaces:interfaces" },
+            200,
+            move opt_hdrs,
+            [],
+        ))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["options", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--dry-run", "--json"]) == EXIT_OK
+        let opt_dry: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert opt_dry.method == "OPTIONS" && opt_dry.dry_run
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["options", "https://pe1.isp.lab", "ietf-interfaces:interfaces"]) == EXIT_OK
+        let opt_txt: str = std.sys.Stdio.Capture.stdout_text()?
+        assert opt_txt.contains("Allow: GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["options", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--json"]) == EXIT_OK
+        let opt_rep: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert opt_rep.allow == .Some("GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
+
+        // 4. Ordered list write parameters on create and replace (--insert before/after + --point)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "create", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--insert", "before",
+            "--point", "/ietf-interfaces:interfaces/interface=et-0/0/1",
+            "-d", "{\"ietf-interfaces:interface\":[{\"name\":\"et-0/0/0\"}]}",
+            "--dry-run", "--json",
+        ]) == EXIT_OK
+        let ins_dry: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ins_dry.url == "https://pe1.isp.lab/restconf/data/ietf-interfaces:interfaces?insert=before&point=%2Fietf-interfaces%3Ainterfaces%2Finterface%3Det-0%2F0%2F1"
+
+        http.ClientStubCtrl.on_post("/restconf/data/ietf-interfaces:interfaces", 201, "")
+        http.ClientStubCtrl.on_put("/restconf/data/ietf-interfaces:interfaces/interface=et-0%2F0%2F2", 204, "")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "create", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--insert", "before",
+            "--point", "/ietf-interfaces:interfaces/interface=et-0/0/1",
+            "-d", "{\"name\":\"et-0/0/0\"}",
+        ]) == EXIT_OK
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "replace", "https://pe1.isp.lab", "ietf-interfaces:interfaces/interface=et-0%2F0%2F2",
+            "--insert", "after",
+            "--point", "/ietf-interfaces:interfaces/interface=et-0/0/1",
+            "-d", "{\"name\":\"et-0/0/2\"}",
+        ]) == EXIT_OK
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[4].url.contains("?insert=before&point=%2Fietf-interfaces%3Ainterfaces%2Finterface%3Det-0%2F0%2F1")
+        assert reqs[5].url.contains("?insert=after&point=%2Fietf-interfaces%3Ainterfaces%2Finterface%3Det-0%2F0%2F1")
+
+        // 5. Validation errors for invalid --insert / --point combinations
+        assert run_cli(["create", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--insert", "before", "-d", "{}"]) == EXIT_USAGE
+        assert run_cli(["create", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--insert", "first", "--point", "/a", "-d", "{}"]) == EXIT_USAGE
+        assert run_cli(["merge", "https://pe1.isp.lab", "ietf-interfaces:interfaces", "--insert", "first", "-d", "{}"]) == EXIT_USAGE
+    }
+}
+
+test "rccli supports full xml encoding parity, xml yang-patch, and json/xml rfc8040 error parsing" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. Dry-run XML YANG Patch with module-qualified target and XML value
+        let rc_xml_dry: u8 = run_cli([
+            "yang-patch", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--xml",
+            "--patch-id", "xml-p1",
+            "--comment", "Add & remove",
+            "--edit", "create:/ietf-interfaces:interface=lo0:<interface><name>lo0</name></interface>",
+            "--edit", "delete:/ietf-interfaces:interface=old0",
+            "--dry-run", "--json",
+        ])
+        assert rc_xml_dry == EXIT_OK
+        let xml_dry: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert xml_dry.media_type == net.restconf.MEDIA_YANG_PATCH_XML
+        let xml_req_body: str = xml_dry.request_body ?? ""
+        assert xml_req_body.contains("<yang-patch xmlns=\"urn:ietf:params:xml:ns:yang:ietf-yang-patch\">")
+        assert xml_req_body.contains("<patch-id>xml-p1</patch-id>")
+        assert xml_req_body.contains("<comment>Add &amp; remove</comment>")
+        assert xml_req_body.contains("<target>/ietf-interfaces:interface=lo0</target>")
+        assert xml_req_body.contains("<value><interface><name>lo0</name></interface></value>")
+        assert xml_req_body.contains("<operation>delete</operation><target>/ietf-interfaces:interface=old0</target></edit>")
+
+        // 2. Live stubbed XML YANG Patch returning HTTP 409 XML RFC 8040 §7.1 <errors>
+        let xml_err_body: str = "<errors xmlns=\"urn:ietf:params:xml:ns:yang:ietf-restconf\"><error><error-type>application</error-type><error-tag>data-exists</error-tag><error-app-tag>dup-iface</error-app-tag><error-path>/interfaces/interface[name='lo0']</error-path><error-message>MTU must be &lt;= 9216</error-message></error></errors>"
+        let err_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        err_hdrs.set("Content-Type", net.restconf.MEDIA_YANG_XML)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Patch,
+            http.StubMatch.Exact { path: "/restconf/data/ietf-interfaces:interfaces" },
+            409,
+            move err_hdrs,
+            std.bytes.of_str(xml_err_body),
+        ))
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_xml_live: u8 = run_cli([
+            "yang-patch", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--xml",
+            "--edit", "create:/interface=lo0:<interface><name>lo0</name></interface>",
+            "--json",
+        ])
+        assert rc_xml_live == EXIT_PROTOCOL
+        let xml_live: ExchangeReport = std.json.decode<ExchangeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !xml_live.ok && xml_live.status == .Some(409u16)
+        assert xml_live.errors.len() == 1
+        assert xml_live.errors[0].error_type == "application"
+        assert xml_live.errors[0].error_tag == "data-exists"
+        assert xml_live.errors[0].error_app_tag == .Some("dup-iface")
+        assert xml_live.errors[0].error_path == .Some("/interfaces/interface[name='lo0']")
+        assert xml_live.errors[0].error_message == .Some("MTU must be <= 9216")
+
+        // Verify wire headers sent for XML YANG Patch
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Content-Type") == .Some(net.restconf.MEDIA_YANG_PATCH_XML)
+        assert reqs[0].headers.get("Accept") == .Some(net.restconf.MEDIA_YANG_XML)
+
+        // 3. Text rendering of XML error includes app-tag, path, and decoded message
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli([
+            "yang-patch", "https://pe1.isp.lab", "ietf-interfaces:interfaces",
+            "--xml",
+            "--edit", "create:/interface=lo0:<interface/>",
+        ]) == EXIT_PROTOCOL
+        let err_txt: str = std.sys.Stdio.Capture.stdout_text()?
+        assert err_txt.contains("RESTCONF-ERROR [application/data-exists app-tag=dup-iface] (/interfaces/interface[name='lo0']): MTU must be <= 9216")
+
+        // 4. Direct unit check of parse_restconf_errors for both XML and JSON
+        let parsed_xml: Vec<RestconfErrorRow> = parse_restconf_errors(xml_err_body, .Some(net.restconf.MEDIA_YANG_XML))
+        assert parsed_xml.len() == 1 && parsed_xml[0].error_tag == "data-exists" && parsed_xml[0].error_app_tag == .Some("dup-iface")
+
+        let json_err_body: str = "{\"ietf-restconf:errors\":{\"error\":[{\"error-type\":\"protocol\",\"error-tag\":\"lock-denied\",\"error-message\":\"Locked\"}]}}"
+        let parsed_json: Vec<RestconfErrorRow> = parse_restconf_errors(json_err_body, .Some(net.restconf.MEDIA_YANG_JSON))
+        assert parsed_json.len() == 1 && parsed_json[0].error_type == "protocol" && parsed_json[0].error_tag == "lock-denied"
     }
 }

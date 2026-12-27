@@ -8,12 +8,23 @@ priv fn format_rtt(rtt_us: u64) -> str {
     "${whole}.${pad}${frac} ms"
 }
 
+priv fn format_av_display(raw: str) -> str {
+    match (try net.tacacs.AvPair.parse(raw)).ok() {
+        .Some(pair) => {
+            let sep: str = if pair.mandatory { "=" } else { "*" }
+            let kind: str = if pair.mandatory { "mandatory" } else { "optional" }
+            "${pair.key}${sep}${pair.value} (${kind})"
+        },
+        .None => raw.clone(),
+    }
+}
+
 priv fn append_request_preview(mut out: str, req: RequestPreview) {
     out.push("Request: ${req.kind} (version=${req.version}, seq=${req.seq_no}, flags=${req.flags}, session=${req.session_id}, ${req.wire_bytes} bytes)\n")
     out.push("  user=${req.user}  tty=${req.tty}  rem_addr=${req.rem_addr}  priv_lvl=${req.priv_lvl}\n")
     if req.args.len() > 0 {
         out.push("  Request AV-Pairs:\n")
-        for i in 0..req.args.len() { out.push("    ${req.args[i]}\n") }
+        for i in 0..req.args.len() { out.push("    ${format_av_display(req.args[i])}\n") }
     }
     if req.body_hex is .Some(bh) { out.push("  Cleartext-Body-Hex: ${bh}\n") }
     if req.wire_hex is .Some(wh) { out.push("  Obfuscated-Wire-Hex: ${wh}\n") }
@@ -23,12 +34,12 @@ priv fn append_request_preview(mut out: str, req: RequestPreview) {
 pub fn render_report_text(report: ExchangeReport, show_request: bool) -> str {
     let out: str = ""
     if report.dry_run {
-        out.push("DRY-RUN ${report.command} -> ${report.target} (not transmitted)\n")
+        out.push("DRY-RUN ${report.command} -> ${report.target} (not transmitted, single_connect=${report.single_connect})\n")
         append_request_preview(mut out, report.request)
         return out
     }
     let tag: str = if report.ok { "PASS" } else { "DENIED/FAIL" }
-    out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}\n")
+    out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  single_connect=${report.single_connect}\n")
     if show_request {
         append_request_preview(mut out, report.request)
     }
@@ -40,7 +51,16 @@ pub fn render_report_text(report: ExchangeReport, show_request: bool) -> str {
         if s.args.len() > 0 {
             out.push("  Returned AV-Pairs:\n")
             for j in 0..s.args.len() {
-                out.push("    ${s.args[j]}\n")
+                out.push("    ${format_av_display(s.args[j])}\n")
+            }
+        }
+        if s.effective_args.len() > 0 {
+            out.push("  Effective AV-Pairs:\n")
+            for j in 0..s.effective_args.len() {
+                let av: AvPairEntry = s.effective_args[j]
+                let sep: str = if av.mandatory { "=" } else { "*" }
+                let kind: str = if av.mandatory { "mandatory" } else { "optional" }
+                out.push("    ${av.key}${sep}${av.value} (${kind})\n")
             }
         }
     }
@@ -65,6 +85,11 @@ pub fn format_error(err: Error) -> str {
             .Timeout => "TACACS+ error: timed out waiting for server reply",
             .ConnectionClosed => "TACACS+ error: server closed TCP connection (check shared secret or client ACL)",
             .BadBody => "TACACS+ error: malformed reply body (often indicates shared secret mismatch)",
+            .BadAvPair => "TACACS+ error: malformed AV-pair (expected key=value or key*value)",
+            .BadAuthData => "TACACS+ error: invalid authentication payload data",
+            .SeqExhausted => "TACACS+ error: session sequence numbers exhausted",
+            .BadPacketType { expected, got } => "TACACS+ error: unexpected packet type (expected ${expected}, got ${got})",
+            .BadSeq { expected, got } => "TACACS+ error: unexpected sequence number (expected ${expected}, got ${got})",
             .InvalidSecret => "TACACS+ error: shared secret cannot be empty unless --unencrypted is set",
             .UnencryptedRefused => "TACACS+ error: server replied unencrypted (pass --unencrypted to allow)",
             other => "TACACS+ error: ${other}",
@@ -89,35 +114,43 @@ pub fn render_help() -> str {
     out.push("  taccli <command> <server[:port]> -u <user> [options...]\n")
     out.push("  taccli help\n\n")
     out.push("COMMANDS (default TCP port 49):\n")
-    out.push("  authen (auth)    Test ASCII or PAP login authentication\n")
-    out.push("  author (authz)   Test shell login or per-command authorization (returns AV-pairs)\n")
-    out.push("  acct             Send TACACS+ accounting record (START / STOP / WATCHDOG)\n")
-    out.push("  check            Run authen + shell/command authorization in one smoke check\n\n")
+    out.push("  authen (auth)             Test ASCII, PAP, CHAP, MS-CHAPv1, or MS-CHAPv2 authentication\n")
+    out.push("  enable                    Test privilege elevation (AuthenService.Enable, default priv-lvl 15)\n")
+    out.push("  chpass (change-password)  Test interactive ASCII password change (AuthenAction.ChangePass)\n")
+    out.push("  author (authz)            Test shell login or per-command authorization (merged AV-pairs)\n")
+    out.push("  acct                      Send TACACS+ accounting record (START / STOP / WATCHDOG)\n")
+    out.push("  check                     Run authen + author (+ optional --acct) over SINGLE_CONNECT TCP\n\n")
     out.push("OPTIONS:\n")
-    out.push("  -s, --secret <str>       Shared secret (or set TACACS_SECRET env var)\n")
-    out.push("  --secret-env <VAR>       Read shared secret from environment variable <VAR>\n")
-    out.push("  --unencrypted            Allow RFC 8907 FLAG_UNENCRYPTED (lab debugging only)\n")
-    out.push("  -u, --user <name>        Username\n")
-    out.push("  -p, --password <str>     Password (for authen/check)\n")
-    out.push("  --password-env <VAR>     Read password from environment variable <VAR>\n")
-    out.push("  --ascii / --pap          Authentication protocol (default: --ascii)\n")
-    out.push("  --shell                  Authorize login shell (service=shell, cmd=)\n")
-    out.push("  -c, --cmd \"<line>\"       Split command into RFC 8907 service=shell / cmd / cmd-arg\n")
-    out.push("  -a, --arg <k=v|k*v>      Repeatable raw RFC 8907 AV-pair (mandatory '=' or optional '*')\n")
+    out.push("  -s, --secret <str>         Shared secret (or set TACACS_SECRET env var)\n")
+    out.push("  --secret-env <VAR>         Read shared secret from environment variable <VAR>\n")
+    out.push("  --unencrypted              Allow RFC 8907 FLAG_UNENCRYPTED (lab debugging only)\n")
+    out.push("  -u, --user <name>          Username\n")
+    out.push("  -p, --password <str>       Password (for authen/enable/chpass/check)\n")
+    out.push("  --password-env <VAR>       Read password from environment variable <VAR>\n")
+    out.push("  --new-password <str>       New password (for chpass)\n")
+    out.push("  --new-password-env <VAR>   Read new password from environment variable <VAR>\n")
+    out.push("  --ascii / --pap / --chap / --mschap / --mschap2\n")
+    out.push("                             Authentication protocol (default: --ascii)\n")
+    out.push("  --single-connect           Request RFC 8907 SINGLE_CONNECT persistent TCP reuse (default on check)\n")
+    out.push("  --no-single-connect        Disable SINGLE_CONNECT persistent TCP reuse\n")
+    out.push("  --acct                     Also run an accounting step during 'check'\n")
+    out.push("  --shell                    Authorize login shell (service=shell, cmd=)\n")
+    out.push("  -c, --cmd \"<line>\"         Split command into RFC 8907 service=shell / cmd / cmd-arg / <cr>\n")
+    out.push("  -a, --arg <k=v|k*v>        Repeatable raw RFC 8907 AV-pair (mandatory '=' or optional '*')\n")
     out.push("  --start|--stop|--watchdog  Accounting flag (default: --stop)\n")
-    out.push("  --task-id <str>          Accounting task_id AV-pair\n")
-    out.push("  --priv-lvl <0..15>       Privilege level (default: 1 authen, 15 author/acct)\n")
-    out.push("  --tty <str>              Client port/TTY name (default: tty0)\n")
-    out.push("  --rem-addr <str>         Client remote address (default: 127.0.0.1)\n")
-    out.push("  --authen-method <val>    Author/Acct authen_method (default: tacacsplus)\n")
-    out.push("  --authen-type <val>      Author/Acct authen_type (default: ascii)\n")
-    out.push("  --service <val>          RFC 8907 service (default: login)\n")
-    out.push("  --port <u16>             Override destination TCP port\n")
-    out.push("  --timeout-ms <u32>       Connect/read timeout in ms (default: 5000)\n")
-    out.push("  --dry-run                Build & sign packet without opening TCP\n")
-    out.push("  --show-request           Also print outgoing request metadata\n")
-    out.push("  --hex                    Show both cleartext body hex and MD5-obfuscated wire hex\n")
-    out.push("  --json                   Emit structured JSON output\n\n")
+    out.push("  --task-id <str>            Accounting task_id AV-pair (default: 1 with --cmd)\n")
+    out.push("  --priv-lvl <0..15>         Privilege level (default: 1 authen/chpass, 15 enable/author/acct)\n")
+    out.push("  --tty <str>                Client port/TTY name (default: tty0)\n")
+    out.push("  --rem-addr <str>           Client remote address (default: 127.0.0.1)\n")
+    out.push("  --authen-method <val>      Author/Acct authen_method (default: tacacsplus)\n")
+    out.push("  --authen-type <val>        Author/Acct authen_type (default: ascii)\n")
+    out.push("  --service <val>            RFC 8907 service (default: login)\n")
+    out.push("  --port <u16>               Override destination TCP port\n")
+    out.push("  --timeout-ms <u32>         Connect/read timeout in ms (default: 5000)\n")
+    out.push("  --dry-run                  Build & sign packet without opening TCP\n")
+    out.push("  --show-request             Also print outgoing request metadata\n")
+    out.push("  --hex                      Show both cleartext body hex and MD5-obfuscated wire hex\n")
+    out.push("  --json                     Emit structured JSON output\n\n")
     out.push("EXIT CODES:\n")
     out.push("  0  PASS / PASS_ADD / PASS_REPL / SUCCESS (or --dry-run)\n")
     out.push("  1  CLI usage or secret configuration error\n")

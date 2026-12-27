@@ -1,4 +1,4 @@
-/// Entrypoint for `taccli`: wires `std.sys.Host` and `net.tacacs.Tacacs.Live` around `run_cli`.
+/// Entrypoint for `taccli`: wires `std.sys.Host` and `TacacsSession.Live` around `run_cli`.
 namespace taccli
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
@@ -10,7 +10,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
 /// Testable CLI driver accepting explicit `args` and returning the process exit code.
 pub fn run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Random, std.sys.Clock, net.tacacs.Tacacs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Random, TacacsSession } {
     let config: CliConfig = parse_args(args) catch {
         e => {
             std.sys.Stdio.eprintln(format_error(e))
@@ -46,7 +46,7 @@ pub fn run_cli(
 
 /// Process entrypoint for the `taccli` binary.
 pub fn main() -> u8 {
-    provide { std.sys.Host, net.tacacs.Tacacs.Live } {
+    provide { std.sys.Host, TacacsSession.Live } {
         run_cli(std.os.args())
     }
 }

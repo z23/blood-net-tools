@@ -1,0 +1,243 @@
+/// Types, configuration, error variants, and output formatting for `syslogcli`.
+namespace syslogcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_NET: u8 = 2
+pub const EXIT_USAGE: u8 = 3
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 5000
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Send,
+    Listen,
+    Decode,
+    Help,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Transport {
+    Udp,
+    Tcp,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode {
+    Live,
+    DryRun,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+pub struct CliConfig {
+    pub command: Command = .Help,
+    pub transport: Transport = .Udp,
+    pub framing: net.syslog.Framing = .OctetCounted,
+    pub max_frame: u64 = net.syslog.MAX_FRAME_LEN,
+    pub max_buffer: u64 = net.syslog.DEFAULT_MAX_BUFFER,
+    pub target: str = "",
+    pub listen_ip: str = "0.0.0.0",
+    pub port_override: Option<u16> = .None,
+    pub wire_format: net.syslog.WireFormat = .Rfc5424,
+    pub strict: bool = false,
+    pub use_bom: bool = false,
+    pub facility: net.syslog.Facility = .Local7,
+    pub severity: net.syslog.Severity = .Notice,
+    pub min_severity: Option<net.syslog.Severity> = .None,
+    pub filter_facility: Option<net.syslog.Facility> = .None,
+    pub filter_facilities: Vec<net.syslog.Facility> = [],
+    pub filter_app: Option<str> = .None,
+    pub filter_host: Option<str> = .None,
+    pub filter_sd_id: Option<str> = .None,
+    pub contains_filter: Option<str> = .None,
+    pub hostname: Option<str> = .None,
+    pub app_name: Option<str> = .Some("syslogcli"),
+    pub proc_id: Option<str> = .None,
+    pub msg_id: Option<str> = .None,
+    pub timestamp: Option<str> = .None,
+    pub sd_specs: Vec<str> = [],
+    pub sd_time_quality: bool = false,
+    pub sd_tz_known: bool = false,
+    pub sd_is_synced: bool = false,
+    pub sd_sync_accuracy_us: Option<u64> = .None,
+    pub sd_origin_ip: Option<str> = .None,
+    pub sd_origin_enterprise: Option<str> = .None,
+    pub sd_origin_software: Option<str> = .None,
+    pub sd_origin_sw_version: Option<str> = .None,
+    pub sd_meta_seq: Option<u64> = .None,
+    pub sd_meta_uptime: Option<u64> = .None,
+    pub sd_meta_language: Option<str> = .None,
+    pub message_text: str = "",
+    pub max_messages: u64 = 0,
+    pub timeout_ms: u32 = 0,
+    pub run_mode: RunMode = .Live,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Show)
+pub enum Error {
+    Usage(str),
+    Resolve { host: str, detail: str },
+    Io(str),
+    Syslog(net.syslog.Error),
+}
+
+@derive(std.Json)
+pub struct SdElementOut {
+    pub id: str,
+    pub params: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct SyslogEventOut {
+    pub action: str,
+    pub transport: str = "udp",
+    pub framing: Option<str> = .None,
+    pub peer: str,
+    pub dry_run: bool = false,
+    pub pri: u8,
+    pub version: u8,
+    pub facility: str,
+    pub severity: str,
+    pub timestamp: Option<str> = .None,
+    pub hostname: Option<str> = .None,
+    pub app_name: Option<str> = .None,
+    pub proc_id: Option<str> = .None,
+    pub msg_id: Option<str> = .None,
+    pub structured_data: Vec<SdElementOut> = [],
+    pub msg: str,
+    pub wire_text: Option<str> = .None,
+    pub wire_hex: Option<str> = .None,
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0x0fu8 {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        out.push(hex_nibble(bytes[i] >> 4))
+        out.push(hex_nibble(bytes[i]))
+    }
+    out
+}
+
+pub fn framing_label(f: net.syslog.Framing) -> str {
+    match f {
+        .OctetCounted => "octet",
+        .Newline => "newline",
+    }
+}
+
+pub fn exit_code_for_error(err: Error) -> u8 {
+    match err {
+        .Usage(_) => EXIT_USAGE,
+        .Resolve { .. } | .Io(_) => EXIT_NET,
+        .Syslog(.Io { .. }) | .Syslog(.Timeout) | .Syslog(.ConnectionClosed) => EXIT_NET,
+        .Syslog(_) => EXIT_ERROR,
+    }
+}
+
+pub fn message_to_event(
+    action: str,
+    peer: str,
+    msg: net.syslog.Message,
+    wire_bytes: [u8],
+    config: CliConfig,
+) -> SyslogEventOut {
+    let sd_out: Vec<SdElementOut> = []
+    for i in 0..msg.structured_data.len() {
+        let el: net.syslog.SdElement = msg.structured_data[i]
+        let ps: Vec<str> = []
+        for j in 0..el.params.len() {
+            ps.push("${el.params[j].name}=${el.params[j].value}")
+        }
+        sd_out.push(SdElementOut { id: el.id.clone(), params: ps })
+    }
+    let transport_str: str = if action == "decode" {
+        "offline"
+    } else if config.transport is .Tcp {
+        "tcp"
+    } else {
+        "udp"
+    }
+    let framing_opt: Option<str> = if action == "send" && config.transport is .Tcp {
+        .Some(framing_label(config.framing))
+    } else {
+        .None
+    }
+    SyslogEventOut {
+        action: action.clone(),
+        transport: transport_str,
+        framing: framing_opt,
+        peer: peer.clone(),
+        dry_run: config.run_mode is .DryRun,
+        pri: net.syslog.pri_value(msg.facility, msg.severity),
+        version: msg.version,
+        facility: msg.facility.name(),
+        severity: msg.severity.name(),
+        timestamp: msg.timestamp.clone(),
+        hostname: msg.hostname.clone(),
+        app_name: msg.app_name.clone(),
+        proc_id: msg.proc_id.clone(),
+        msg_id: msg.msg_id.clone(),
+        structured_data: sd_out,
+        msg: msg.msg.clone(),
+        wire_text: if config.run_mode is .DryRun || config.show_hex {
+            .Some(std.text.from_utf8_lossy(wire_bytes))
+        } else {
+            .None
+        },
+        wire_hex: if config.show_hex { .Some(hex_encode(wire_bytes)) } else { .None },
+    }
+}
+
+pub fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}")
+    }
+}
+
+pub fn emit_event(ev: SyslogEventOut, fmt: OutputFormat) needs { std.sys.Stdio } {
+    if fmt is .Json {
+        write_line(std.json.encode(ev))
+        return
+    }
+    let head: str = "[${ev.facility}.${ev.severity} pri=${ev.pri} v${ev.version}]"
+    if ev.dry_run { head.push(" [dry-run]") }
+    if ev.transport == "tcp" {
+        match ev.framing {
+            .Some(fr) => head.push(" [tcp/${fr}]"),
+            .None => head.push(" [tcp]"),
+        }
+    }
+    head.push(" peer=${ev.peer}")
+    if ev.timestamp is .Some(ts) { head.push(" ts=${ts}") }
+    if ev.hostname is .Some(h) { head.push(" host=${h}") }
+    if ev.app_name is .Some(a) {
+        head.push(" app=${a}")
+        if ev.proc_id is .Some(p) { head.push("[${p}]") }
+    }
+    if ev.msg_id is .Some(m) { head.push(" msgid=${m}") }
+    for i in 0..ev.structured_data.len() {
+        let el: SdElementOut = ev.structured_data[i]
+        head.push(" [${el.id}")
+        for j in 0..el.params.len() { head.push(" ${el.params[j]}") }
+        head.push("]")
+    }
+    if ev.msg.len() > 0 { head.push(" -- ${ev.msg}") }
+    write_line(head)
+    if ev.wire_text is .Some(w) { write_line("  wire: ${w}") }
+    if ev.wire_hex is .Some(h) { write_line("  hex:  ${h}") }
+}

@@ -1,4 +1,5 @@
-/// Built-in ISP symbolic MIB/OID dictionary, OID parser, and SMI value formatter for `snmpcli`.
+/// Built-in ISP symbolic MIB/OID registry (merged with `net.snmp.MibRegistry.standard()`),
+/// OID parser, hex codec, and SMI value formatter for `snmpcli`.
 namespace snmpcli
 
 priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
@@ -33,6 +34,41 @@ pub fn hex_encode(data: [u8]) -> str {
     out
 }
 
+priv fn parse_hex_nibble(b: u8, raw: str) -> u8 fails { Error } {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 }
+    else { fail .Usage("invalid hex digit in '${raw}'") }
+}
+
+/// Decodes a hexadecimal string (optional `0x` prefix, optional `:` / whitespace separators) into bytes.
+pub fn hex_decode(raw: str) -> Vec<u8> fails { Error } {
+    let trimmed: str = raw.trim()
+    let body: str = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed[2..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let clean: Vec<u8> = Vec.with_capacity(body.len())
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ':' || b == ' ' || b == '-' || b == '\t' { continue }
+        clean.push(b)
+    }
+    if clean.len() % 2 != 0 {
+        fail .Usage("hex value '${raw}' has odd number of digits")
+    }
+    let out: Vec<u8> = Vec.with_capacity(clean.len() / 2)
+    let i: u64 = 0
+    while i < clean.len() {
+        let hi: u8 = parse_hex_nibble(clean[i], raw)?
+        let lo: u8 = parse_hex_nibble(clean[i + 1], raw)?
+        out.push((hi << 4u8) | lo)
+        i += 2
+    }
+    out
+}
+
 priv fn hex_colon(data: [u8]) -> str {
     let out: str = std.text.with_capacity(data.len() * 3)
     for i in 0..data.len() {
@@ -44,65 +80,161 @@ priv fn hex_colon(data: [u8]) -> str {
     out
 }
 
-/// Built-in ISP MIB catalog (SNMPv2-MIB, IF-MIB, IP-MIB, BGP4-MIB, ENTITY-MIB, Cisco, Juniper, 6WIND).
+priv fn register_vendor(mut reg: net.snmp.MibRegistry, module: str, name: str, move arcs: Vec<u32>) {
+    reg.entries.push(net.snmp.MibEntry {
+        module: module.clone(),
+        name: name.clone(),
+        oid: net.snmp.Oid { arcs },
+    })
+}
+
+/// Builds a [[net.snmp.MibRegistry]] merging `net.snmp.MibRegistry.standard()` with ISP
+/// subtree and vendor enterprise MIBs (Cisco, Juniper, 6WIND).
+pub fn merged_mib_registry() -> net.snmp.MibRegistry {
+    let reg: net.snmp.MibRegistry = net.snmp.MibRegistry.standard()
+
+    // SNMPv2-MIB system subtree root (1.3.6.1.2.1.1)
+    register_vendor(mut reg, "SNMPv2-MIB", "system", move [1u32, 3, 6, 1, 2, 1, 1])
+
+    // Vendor enterprise subtrees (Cisco, Juniper, 6WIND)
+    register_vendor(mut reg, "CISCO-PROCESS-MIB", "cpmCPUTotal5minRev", move [1u32, 3, 6, 1, 4, 1, 9, 9, 109, 1, 1, 1, 1, 8])
+    register_vendor(mut reg, "CISCO-MEMORY-POOL-MIB", "ciscoMemoryPoolUsed", move [1u32, 3, 6, 1, 4, 1, 9, 9, 48, 1, 1, 1, 5])
+    register_vendor(mut reg, "CISCO-BGP4-MIB", "cbgpPeer2State", move [1u32, 3, 6, 1, 4, 1, 9, 9, 187, 1, 2, 5, 1, 3])
+    register_vendor(mut reg, "CISCO-BGP4-MIB", "cbgpPeer2AcceptedPrefixes", move [1u32, 3, 6, 1, 4, 1, 9, 9, 187, 1, 2, 8, 1, 1])
+    register_vendor(mut reg, "JUNIPER-MIB", "jnxOperatingDescr", move [1u32, 3, 6, 1, 4, 1, 2636, 3, 1, 13, 1, 5])
+    register_vendor(mut reg, "JUNIPER-MIB", "jnxOperatingTemp", move [1u32, 3, 6, 1, 4, 1, 2636, 3, 1, 13, 1, 7])
+    register_vendor(mut reg, "JUNIPER-MIB", "jnxOperatingCPU", move [1u32, 3, 6, 1, 4, 1, 2636, 3, 1, 13, 1, 8])
+    register_vendor(mut reg, "6WIND-MIB", "sixwindEnterprise", move [1u32, 3, 6, 1, 4, 1, 7336])
+
+    reg
+}
+
+priv fn mib_summary(name: str) -> str {
+    match name {
+        "system" => "System subtree",
+        "sysDescr" => "Device OS/hardware description",
+        "sysObjectID" => "Vendor enterprise object ID",
+        "sysUpTime" => "Time since SNMP agent init (1/100s)",
+        "sysContact" => "Administrative contact",
+        "sysName" => "Configured hostname / FQDN",
+        "sysLocation" => "Physical site / rack location",
+        "sysServices" => "Supported OSI service layer bitmask",
+        "snmpTrapOID" => "Authoritative notification / trap OID",
+        "coldStart" => "Agent cold-start trap notification",
+        "warmStart" => "Agent warm-start trap notification",
+        "linkDown" => "Interface link-down notification",
+        "linkUp" => "Interface link-up notification",
+        "authenticationFailure" => "SNMP authentication failure notification",
+        "ifNumber" => "Total interface count",
+        "ifTable" => "32-bit interface table",
+        "ifEntry" => "32-bit interface table row entry",
+        "ifIndex" => "Interface index",
+        "ifDescr" => "Interface description/name",
+        "ifType" => "IANA interface type",
+        "ifMtu" => "Interface MTU",
+        "ifSpeed" => "Interface speed (bps, 32-bit)",
+        "ifPhysAddress" => "Interface MAC address",
+        "ifAdminStatus" => "Admin state (1=up, 2=down)",
+        "ifOperStatus" => "Oper state (1=up, 2=down)",
+        "ifLastChange" => "TimeTicks of last operational state change",
+        "ifInOctets" => "32-bit inbound octets",
+        "ifInUcastPkts" => "32-bit inbound unicast packets",
+        "ifInDiscards" => "Inbound discarded packets",
+        "ifInErrors" => "Inbound packet errors",
+        "ifOutOctets" => "32-bit outbound octets",
+        "ifOutUcastPkts" => "32-bit outbound unicast packets",
+        "ifOutDiscards" => "Outbound discarded packets",
+        "ifOutErrors" => "Outbound packet errors",
+        "ifXTable" => "64-bit high-capacity interface table",
+        "ifXEntry" => "64-bit interface table row entry",
+        "ifName" => "Short interface name (e.g. Hu0/0/0/0)",
+        "ifHCInOctets" => "64-bit inbound octets",
+        "ifHCInUcastPkts" => "64-bit inbound unicast packets",
+        "ifHCOutOctets" => "64-bit outbound octets",
+        "ifHCOutUcastPkts" => "64-bit outbound unicast packets",
+        "ifHighSpeed" => "Interface speed in Mbps",
+        "ifAlias" => "Operator interface description",
+        "ipForwarding" => "IPv4 forwarding enabled (1=forwarding, 2=notForwarding)",
+        "ipDefaultTTL" => "Default IPv4 TTL",
+        "ipAddrTable" => "IPv4 interface address table",
+        "ipAddrEntry" => "IPv4 interface address table row entry",
+        "ipAdEntAddr" => "IPv4 interface addresses",
+        "ipAdEntIfIndex" => "Interface index for IPv4 address",
+        "ipAdEntNetMask" => "IPv4 interface netmasks",
+        "ipNetToMediaTable" => "IPv4 ARP neighbor table",
+        "ipNetToMediaPhysAddress" => "ARP neighbor MAC address",
+        "ipNetToMediaNetAddress" => "ARP neighbor IPv4 address",
+        "ipAddressTable" => "RFC 4293 IPv4/IPv6 address table",
+        "ipNetToPhysicalTable" => "RFC 4293 IPv4/IPv6 neighbor table",
+        "bgpLocalAs" => "Local BGP ASN",
+        "bgpPeerTable" => "IPv4 BGP peer table",
+        "bgpPeerEntry" => "IPv4 BGP peer table row entry",
+        "bgpPeerIdentifier" => "BGP peer router ID",
+        "bgpPeerState" => "BGP FSM state (6=established)",
+        "bgpPeerAdminStatus" => "BGP admin status (1=stop, 2=start)",
+        "bgpPeerRemoteAddr" => "BGP peer IPv4 address",
+        "bgpPeerRemoteAs" => "BGP peer remote ASN",
+        "bgpPeerInUpdates" => "BGP UPDATE messages received",
+        "bgpPeerOutUpdates" => "BGP UPDATE messages sent",
+        "bgpPeerFsmEstablishedTime" => "BGP session uptime (seconds)",
+        "entPhysicalEntry" => "Hardware entity table row entry",
+        "entPhysicalDescr" => "Hardware component description",
+        "entPhysicalName" => "Hardware component name",
+        "entPhysicalSerialNum" => "Hardware serial number",
+        "entPhysicalModelName" => "Hardware model / PID",
+        "hrSystemUptime" => "OS host uptime (1/100s)",
+        "hrProcessorLoad" => "Per-CPU 1-min load (%)",
+        "usmStatsUnsupportedSecLevels" => "USM unsupported security level counter",
+        "usmStatsNotInTimeWindows" => "USM out-of-time-window counter",
+        "usmStatsUnknownUserNames" => "USM unknown username counter",
+        "usmStatsUnknownEngineIDs" => "USM unknown engineID discovery counter",
+        "usmStatsWrongDigests" => "USM authentication digest failure counter",
+        "usmStatsDecryptionErrors" => "USM privacy decryption error counter",
+        "cpmCPUTotal5minRev" => "Cisco 5-min CPU busy (%)",
+        "ciscoMemoryPoolUsed" => "Cisco memory pool bytes used",
+        "cbgpPeer2State" => "Cisco IPv4/IPv6 BGP peer state",
+        "cbgpPeer2AcceptedPrefixes" => "Cisco BGP accepted prefixes",
+        "jnxOperatingDescr" => "Juniper chassis component descr",
+        "jnxOperatingTemp" => "Juniper component temp (C)",
+        "jnxOperatingCPU" => "Juniper component CPU (%)",
+        "sixwindEnterprise" => "6WIND VSR enterprise subtree (PEN 7336)",
+        _ => "Standard MIB object",
+    }
+}
+
+/// Built-in ISP MIB catalog built from `merged_mib_registry()` (IETF standard + Cisco/Juniper/6WIND).
 pub fn mib_entries() -> Vec<MibEntry> {
-    [
-        // SNMPv2-MIB (system)
-        MibEntry { name: "system", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1", summary: "System subtree" },
-        MibEntry { name: "sysDescr", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1.1", summary: "Device OS/hardware description" },
-        MibEntry { name: "sysObjectID", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1.2", summary: "Vendor enterprise object ID" },
-        MibEntry { name: "sysUpTime", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1.3", summary: "Time since SNMP agent init (1/100s)" },
-        MibEntry { name: "sysContact", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1.4", summary: "Administrative contact" },
-        MibEntry { name: "sysName", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1.5", summary: "Configured hostname / FQDN" },
-        MibEntry { name: "sysLocation", mib: "SNMPv2-MIB", oid: "1.3.6.1.2.1.1.6", summary: "Physical site / rack location" },
-        // IF-MIB
-        MibEntry { name: "ifNumber", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.1", summary: "Total interface count" },
-        MibEntry { name: "ifTable", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2", summary: "32-bit interface table" },
-        MibEntry { name: "ifIndex", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.1", summary: "Interface index" },
-        MibEntry { name: "ifDescr", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.2", summary: "Interface description/name" },
-        MibEntry { name: "ifType", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.3", summary: "IANA interface type" },
-        MibEntry { name: "ifMtu", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.4", summary: "Interface MTU" },
-        MibEntry { name: "ifSpeed", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.5", summary: "Interface speed (bps, 32-bit)" },
-        MibEntry { name: "ifPhysAddress", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.6", summary: "Interface MAC address" },
-        MibEntry { name: "ifAdminStatus", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.7", summary: "Admin state (1=up, 2=down)" },
-        MibEntry { name: "ifOperStatus", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.8", summary: "Oper state (1=up, 2=down)" },
-        MibEntry { name: "ifInOctets", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.10", summary: "32-bit inbound octets" },
-        MibEntry { name: "ifInErrors", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.14", summary: "Inbound packet errors" },
-        MibEntry { name: "ifOutOctets", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.16", summary: "32-bit outbound octets" },
-        MibEntry { name: "ifOutErrors", mib: "IF-MIB", oid: "1.3.6.1.2.1.2.2.1.20", summary: "Outbound packet errors" },
-        MibEntry { name: "ifXTable", mib: "IF-MIB", oid: "1.3.6.1.2.1.31.1.1", summary: "64-bit high-capacity interface table" },
-        MibEntry { name: "ifName", mib: "IF-MIB", oid: "1.3.6.1.2.1.31.1.1.1.1", summary: "Short interface name (e.g. Hu0/0/0/0)" },
-        MibEntry { name: "ifHCInOctets", mib: "IF-MIB", oid: "1.3.6.1.2.1.31.1.1.1.6", summary: "64-bit inbound octets" },
-        MibEntry { name: "ifHCOutOctets", mib: "IF-MIB", oid: "1.3.6.1.2.1.31.1.1.1.10", summary: "64-bit outbound octets" },
-        MibEntry { name: "ifHighSpeed", mib: "IF-MIB", oid: "1.3.6.1.2.1.31.1.1.1.15", summary: "Interface speed in Mbps" },
-        MibEntry { name: "ifAlias", mib: "IF-MIB", oid: "1.3.6.1.2.1.31.1.1.1.18", summary: "Operator interface description" },
-        // IP-MIB & BGP4-MIB
-        MibEntry { name: "ipAdEntAddr", mib: "IP-MIB", oid: "1.3.6.1.2.1.4.20.1.1", summary: "IPv4 interface addresses" },
-        MibEntry { name: "ipAdEntNetMask", mib: "IP-MIB", oid: "1.3.6.1.2.1.4.20.1.3", summary: "IPv4 interface netmasks" },
-        MibEntry { name: "bgpLocalAs", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.2", summary: "Local BGP ASN" },
-        MibEntry { name: "bgpPeerTable", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.3", summary: "IPv4 BGP peer table" },
-        MibEntry { name: "bgpPeerState", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.3.1.2", summary: "BGP FSM state (6=established)" },
-        MibEntry { name: "bgpPeerAdminStatus", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.3.1.3", summary: "BGP admin status (1=stop, 2=start)" },
-        MibEntry { name: "bgpPeerRemoteAddr", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.3.1.7", summary: "BGP peer IPv4 address" },
-        MibEntry { name: "bgpPeerRemoteAs", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.3.1.9", summary: "BGP peer remote ASN" },
-        MibEntry { name: "bgpPeerFsmEstablishedTime", mib: "BGP4-MIB", oid: "1.3.6.1.2.1.15.3.1.16", summary: "BGP session uptime (seconds)" },
-        // ENTITY-MIB & HOST-RESOURCES-MIB
-        MibEntry { name: "entPhysicalDescr", mib: "ENTITY-MIB", oid: "1.3.6.1.2.1.47.1.1.1.1.2", summary: "Hardware component description" },
-        MibEntry { name: "entPhysicalName", mib: "ENTITY-MIB", oid: "1.3.6.1.2.1.47.1.1.1.1.7", summary: "Hardware component name" },
-        MibEntry { name: "entPhysicalSerialNum", mib: "ENTITY-MIB", oid: "1.3.6.1.2.1.47.1.1.1.1.11", summary: "Hardware serial number" },
-        MibEntry { name: "entPhysicalModelName", mib: "ENTITY-MIB", oid: "1.3.6.1.2.1.47.1.1.1.1.13", summary: "Hardware model / PID" },
-        MibEntry { name: "hrSystemUptime", mib: "HOST-RESOURCES-MIB", oid: "1.3.6.1.2.1.25.1.1", summary: "OS host uptime (1/100s)" },
-        MibEntry { name: "hrProcessorLoad", mib: "HOST-RESOURCES-MIB", oid: "1.3.6.1.2.1.25.3.3.1.2", summary: "Per-CPU 1-min load (%)" },
-        // Vendor enterprise subtrees (Cisco, Juniper, 6WIND)
-        MibEntry { name: "cpmCPUTotal5minRev", mib: "CISCO-PROCESS-MIB", oid: "1.3.6.1.4.1.9.9.109.1.1.1.1.8", summary: "Cisco 5-min CPU busy (%)" },
-        MibEntry { name: "ciscoMemoryPoolUsed", mib: "CISCO-MEMORY-POOL-MIB", oid: "1.3.6.1.4.1.9.9.48.1.1.1.5", summary: "Cisco memory pool bytes used" },
-        MibEntry { name: "cbgpPeer2State", mib: "CISCO-BGP4-MIB", oid: "1.3.6.1.4.1.9.9.187.1.2.5.1.3", summary: "Cisco IPv4/IPv6 BGP peer state" },
-        MibEntry { name: "cbgpPeer2AcceptedPrefixes", mib: "CISCO-BGP4-MIB", oid: "1.3.6.1.4.1.9.9.187.1.2.8.1.1", summary: "Cisco BGP accepted prefixes" },
-        MibEntry { name: "jnxOperatingDescr", mib: "JUNIPER-MIB", oid: "1.3.6.1.4.1.2636.3.1.13.1.5", summary: "Juniper chassis component descr" },
-        MibEntry { name: "jnxOperatingTemp", mib: "JUNIPER-MIB", oid: "1.3.6.1.4.1.2636.3.1.13.1.7", summary: "Juniper component temp (C)" },
-        MibEntry { name: "jnxOperatingCPU", mib: "JUNIPER-MIB", oid: "1.3.6.1.4.1.2636.3.1.13.1.8", summary: "Juniper component CPU (%)" },
-        MibEntry { name: "sixwindEnterprise", mib: "6WIND-MIB", oid: "1.3.6.1.4.1.7336", summary: "6WIND VSR enterprise subtree (PEN 7336)" },
-    ]
+    let reg: net.snmp.MibRegistry = merged_mib_registry()
+    let out: Vec<MibEntry> = Vec.with_capacity(reg.entries.len())
+    for i in 0..reg.entries.len() {
+        let e: view net.snmp.MibEntry = reg.entries[i]
+        out.push(MibEntry {
+            name: e.name.clone(),
+            mib: e.module.clone(),
+            oid: "${e.oid}",
+            summary: mib_summary(e.name),
+        })
+    }
+    out
+}
+
+/// Looks up the exact symbolic object name for `oid` in `reg` (e.g. `1.3.6.1.2.1.31.1.1.1.1` -> `"ifName"`).
+pub fn lookup_exact_symbol_name(reg: net.snmp.MibRegistry, oid: net.snmp.Oid) -> Option<str> {
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].oid == oid {
+            return .Some(reg.entries[i].name.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `oid` exactly matches a `*Table` container object (such as `ifTable` or
+/// `bgpPeerTable`) whose conceptual row entry lives at `<oid>.1`.
+pub fn is_table_root_oid(reg: net.snmp.MibRegistry, oid: net.snmp.Oid) -> bool {
+    match lookup_exact_symbol_name(reg, oid) {
+        .Some(name) => name.ends_with("Table"),
+        .None => false,
+    }
 }
 
 /// Resolves a numeric OID (`1.3.6.1...` / `.1.3.6...`) or symbolic name with optional suffix
@@ -110,30 +242,35 @@ pub fn mib_entries() -> Vec<MibEntry> {
 pub fn resolve_oid(spec: str) -> net.snmp.Oid fails { Error } {
     let trimmed: str = spec.trim()
     if trimmed.len() == 0 { fail .BadOid("empty OID") }
+    let reg: net.snmp.MibRegistry = merged_mib_registry()
 
-    // Strip optional `MIB-NAME::` prefix
-    let clean: str = match (try trimmed.find("::")).ok() {
-        .Some(pos) => trimmed[pos + 2..trimmed.len()].clone(),
-        .None => trimmed,
+    // 1. Primary path: net.snmp.MibRegistry.resolve (handles numeric + exact MODULE::name.suffix)
+    if (try reg.resolve(trimmed)).ok() is .Some(resolved) {
+        return resolved
     }
 
-    // Try direct numeric parse first
-    if (try net.snmp.Oid.parse(clean)).ok() is .Some(numeric) {
+    // 2. Fallback: case-insensitive lookup over merged registry entries
+    let (want_mod, rest): (Option<str>, str) = match (try trimmed.find("::")).ok() {
+        .Some(pos) => (.Some(ascii_lower(trimmed[0..pos].clone())), trimmed[pos + 2..trimmed.len()].clone()),
+        .None => (.None, trimmed.clone()),
+    }
+    if (try net.snmp.Oid.parse(rest)).ok() is .Some(numeric) {
         return numeric
     }
-
-    // Split symbolic base from optional `.suffix` (e.g. `sysUpTime.0` or `ifHCInOctets.101`)
-    let (sym, suffix) = match (try clean.find(".")).ok() {
-        .Some(dot) => (clean[0..dot].clone(), clean[dot..clean.len()].clone()),
-        .None => (clean.clone(), ""),
+    let (sym, suffix): (str, str) = match (try rest.find(".")).ok() {
+        .Some(dot) => (rest[0..dot].clone(), rest[dot..rest.len()].clone()),
+        .None => (rest.clone(), ""),
     }
     let want: str = ascii_lower(sym)
-    for entry in mib_entries() {
-        if ascii_lower(entry.name) == want {
-            let full: str = "${entry.oid}${suffix}"
-            return net.snmp.Oid.parse(full) catch {
-                _ => fail .BadOid("invalid OID suffix in '${spec}'")
-            }
+    let i: u64 = reg.entries.len()
+    while i > 0 {
+        i -= 1
+        let e: view net.snmp.MibEntry = reg.entries[i]
+        if ascii_lower(e.name) != want { continue }
+        if want_mod is .Some(m) && ascii_lower(e.module) != m { continue }
+        let full: str = "${e.oid}${suffix}"
+        return net.snmp.Oid.parse(full) catch {
+            _ => fail .BadOid("invalid OID suffix in '${spec}'")
         }
     }
     fail .BadOid("unknown OID or MIB symbol '${spec}' (run 'snmpcli mibs' for built-in symbols)")
@@ -141,21 +278,8 @@ pub fn resolve_oid(spec: str) -> net.snmp.Oid fails { Error } {
 
 /// Finds the longest symbolic MIB match for `oid` (e.g. `1.3.6.1.2.1.31.1.1.1.6.101` -> `IF-MIB::ifHCInOctets.101`).
 pub fn symbolize_oid(oid: net.snmp.Oid) -> Option<str> {
-    let best_len: u64 = 0
-    let best_label: Option<str> = .None
-    for entry in mib_entries() {
-        if (try net.snmp.Oid.parse(entry.oid)).ok() is .Some(prefix) {
-            if prefix.is_prefix_of(oid) && prefix.arcs.len() > best_len {
-                best_len = prefix.arcs.len()
-                let suffix: str = ""
-                for i in prefix.arcs.len()..oid.arcs.len() {
-                    suffix.push(".${oid.arcs[i]}")
-                }
-                best_label = .Some("${entry.mib}::${entry.name}${suffix}")
-            }
-        }
-    }
-    best_label
+    let formatted: str = merged_mib_registry().format_oid(oid)
+    if formatted.contains("::") { .Some(formatted) } else { .None }
 }
 
 /// Formats SNMP `TimeTicks` (hundredths of a second) into `Xd HH:MM:SS.cc (raw)`.
@@ -227,6 +351,7 @@ pub fn format_varbind(vb: net.snmp.VarBind, options: ValueFormatOptions) -> Form
     let is_bgp_state: bool = oid_matches_prefix(vb.oid, "1.3.6.1.2.1.15.3.1.2")
         || oid_matches_prefix(vb.oid, "1.3.6.1.4.1.9.9.187.1.2.5.1.3")
     let is_mac: bool = oid_matches_prefix(vb.oid, "1.3.6.1.2.1.2.2.1.6")
+        || oid_matches_prefix(vb.oid, "1.3.6.1.2.1.4.22.1.2")
 
     let (vtype, val_str, exc): (str, str, bool) = match vb.value {
         .Integer(n) => if is_if_status {

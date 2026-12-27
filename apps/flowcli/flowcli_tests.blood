@@ -1,4 +1,4 @@
-/// Unit and live UDP loopback NetFlow v5 + stateful IPFIX v10 collector tests for `flowcli`.
+/// Unit, exporter-scoped cache, live UDP, and live TCP loopback tests for `flowcli`.
 namespace flowcli
 
 test "flowcli decodes IPFIX/NFv5 and caches templates across live UDP datagrams" {
@@ -93,6 +93,353 @@ test "flowcli decodes IPFIX/NFv5 and caches templates across live UDP datagrams"
             }
             let _ = sender.join()?
             coll_res?
+        }
+    }
+}
+
+test "flowcli formats MAC and Text values, resolves v0.6.0 IANA IEs, and parses new CLI flags" {
+    assert field_value_text(.Mac([0x00, 0x0a, 0xbb, 0xcc, 0xdd, 0xff])) == "00:0a:bb:cc:dd:ff"
+    assert field_value_text(.Text("et-0/0/1")) == "et-0/0/1"
+
+    assert ie_name(net.ipfix.IE_SOURCE_MAC_ADDRESS, .None) == "sourceMacAddress"
+    assert ie_name(net.ipfix.IE_DESTINATION_MAC_ADDRESS, .None) == "destinationMacAddress"
+    assert ie_name(net.ipfix.IE_INTERFACE_NAME, .None) == "interfaceName"
+    assert ie_name(net.ipfix.IE_APPLICATION_NAME, .None) == "applicationName"
+    assert ie_name(net.ipfix.IE_POST_NAT_SOURCE_IPV4_ADDRESS, .None) == "postNATSourceIPv4Address"
+    assert ie_name(net.ipfix.IE_VRF_NAME, .None) == "VRFname"
+    assert ie_name(net.ipfix.IE_DOT1Q_VLAN_ID, .None) == "dot1qVlanId"
+    assert ie_name(42u16, .Some(9u32)) == "pen9.ie42"
+    assert ie_name(9999u16, .None) == "ie9999"
+
+    // L3 + L2 + NAT + VRF + Text record formatting
+    let rich_tmpl: net.ipfix.Template = net.ipfix.Template {
+        id: 260u16,
+        fields: [
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, length: 6u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_MAC_ADDRESS, length: 6u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DOT1Q_VLAN_ID, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_POST_NAT_SOURCE_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_POST_NAPT_SOURCE_TRANSPORT_PORT, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_VRF_NAME, length: 8u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_INTERFACE_NAME, length: 12u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_APPLICATION_NAME, length: net.ipfix.VARLEN_INDICATOR },
+        ],
+    }
+    let rich_rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+        template_id: 260u16,
+        fields: [
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([10, 10, 0, 5])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 8])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, value: .Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_MAC_ADDRESS, value: .Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DOT1Q_VLAN_ID, value: .Uint(200u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_POST_NAT_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 99])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_POST_NAPT_SOURCE_TRANSPORT_PORT, value: .Uint(40001u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_VRF_NAME, value: .Text("cust-a") },
+            net.ipfix.DataField { element_id: net.ipfix.IE_INTERFACE_NAME, value: .Text("et-0/0/1") },
+            net.ipfix.DataField { element_id: net.ipfix.IE_APPLICATION_NAME, value: .Text("https") },
+        ],
+    }
+    // Pure L2 record (MAC + VLAN + counters, no IP)
+    let l2_tmpl: net.ipfix.Template = net.ipfix.Template {
+        id: 261u16,
+        fields: [
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, length: 6u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_MAC_ADDRESS, length: 6u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_VLAN_ID, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_TOTAL_COUNT, length: 8u16 },
+        ],
+    }
+    let l2_rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+        template_id: 261u16,
+        fields: [
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, value: .Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_MAC_ADDRESS, value: .Mac([0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_VLAN_ID, value: .Uint(42u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_OCTET_TOTAL_COUNT, value: .Uint(8192u64) },
+        ],
+    }
+
+    let enc_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+    let wire: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message {
+            domain_id: 7u32,
+            sequence_number: 1u32,
+            templates: [rich_tmpl, l2_tmpl],
+            records: [rich_rec, l2_rec],
+        },
+        enc_cache,
+    )?
+    let dec_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+    let sum: PacketSummaryOut = decode_packet_summary(wire.view_of(), "offline", mut dec_cache, false)?
+    assert sum.records_decoded == 2u64
+    assert sum.records[0].summary.contains("10.10.0.5 -> 198.51.100.8")
+    assert sum.records[0].summary.contains("mac=aa:bb:cc:dd:ee:01->aa:bb:cc:dd:ee:02")
+    assert sum.records[0].summary.contains("vlan=200")
+    assert sum.records[0].summary.contains("nat=203.0.113.99:40001")
+    assert sum.records[0].summary.contains("vrf=cust-a")
+    assert sum.records[0].summary.contains("iface=et-0/0/1")
+    assert sum.records[0].summary.contains("app=https")
+    assert sum.records[0].fields[2].name == "sourceMacAddress"
+    assert sum.records[0].fields[2].value == "aa:bb:cc:dd:ee:01"
+    assert sum.records[0].fields[7].name == "VRFname"
+    assert sum.records[0].fields[7].value == "cust-a"
+    assert sum.records[0].fields[9].name == "applicationName"
+    assert sum.records[0].fields[9].value == "https"
+    assert sum.records[1].summary.contains("00:11:22:33:44:55 -> 66:77:88:99:aa:bb")
+    assert sum.records[1].summary.contains("vlan=42")
+    assert sum.records[1].summary.contains("bytes=8192")
+
+    // CLI flag parsing for UDP defaults, TCP defaults, and custom TTL / cache / buffer limits
+    let udp_cfg: CliConfig = parse_args(["listen"])?
+    assert !udp_cfg.tcp
+    assert udp_cfg.port == net.ipfix.PORT_NETFLOW
+    assert udp_cfg.template_ttl_secs == DEFAULT_TEMPLATE_TTL_SECS
+    assert udp_cfg.max_templates == net.ipfix.DEFAULT_MAX_TEMPLATES
+    assert udp_cfg.max_buffer == net.ipfix.DEFAULT_TCP_MAX_BUF
+
+    let tcp_default: CliConfig = parse_args(["listen", "--tcp"])?
+    assert tcp_default.tcp
+    assert tcp_default.port == net.ipfix.PORT_IPFIX
+
+    let tcp_custom: CliConfig = parse_args([
+        "listen", "--tcp", "--port", "4740", "--max-buffer", "65536",
+        "--template-ttl", "300", "--max-templates", "128",
+    ])?
+    assert tcp_custom.tcp
+    assert tcp_custom.port == 4740u16
+    assert tcp_custom.max_buffer == 65536u64
+    assert tcp_custom.template_ttl_secs == 300u64
+    assert tcp_custom.max_templates == 128u64
+
+    assert (try parse_args(["listen", "--max-templates", "0"])) is .Err(.Usage(_))
+    assert (try parse_args(["listen", "--max-buffer", "8"])) is .Err(.Usage(_))
+
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["fields", "mac"]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("sourceMacAddress")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["fields", "vrf"]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("VRFname")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", hex_encode(wire.view_of()), "--json"]) == EXIT_OK
+            let js: str = std.sys.Stdio.Capture.stdout_text()?
+            assert js.contains("\"sourceMacAddress\"")
+            assert js.contains("\"aa:bb:cc:dd:ee:01\"")
+            assert js.contains("\"VRFname\"")
+            assert js.contains("\"cust-a\"")
+            assert js.contains("\"withdrawn_templates\"")
+        }
+    }
+}
+
+test "flowcli exporter-scoped cache isolates colliding template ID 256, handles withdrawal, and enforces TTL expiry" {
+    let r1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    let r2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]))
+
+    // Router 1 uses Template ID 256 for IPv4 + octets + VRF
+    let t_r1: net.ipfix.Template = net.ipfix.Template {
+        id: 256u16,
+        fields: [
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_VRF_NAME, length: 8u16 },
+        ],
+    }
+    let rec_r1: net.ipfix.DataRecord = net.ipfix.DataRecord {
+        template_id: 256u16,
+        fields: [
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([10, 1, 2, 3])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, value: .Uint(9000u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_VRF_NAME, value: .Text("edge-r1") },
+        ],
+    }
+
+    // Router 2 ALSO uses domain_id=10 and Template ID 256, with an incompatible L2 + App schema!
+    let t_r2: net.ipfix.Template = net.ipfix.Template {
+        id: 256u16,
+        fields: [
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, length: 6u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_APPLICATION_NAME, length: net.ipfix.VARLEN_INDICATOR },
+        ],
+    }
+    let rec_r2: net.ipfix.DataRecord = net.ipfix.DataRecord {
+        template_id: 256u16,
+        fields: [
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, value: .Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_APPLICATION_NAME, value: .Text("dns-tls") },
+        ],
+    }
+
+    let tx_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+    tx_cache.insert_for(r1, 10u32, t_r1, 1000u64)
+    tx_cache.insert_for(r2, 10u32, t_r2, 1020u64)
+
+    let r1_tmpl_wire: Vec<u8> = net.ipfix.encode_ipfix_for(
+        net.ipfix.Message { domain_id: 10u32, sequence_number: 1u32, templates: [t_r1] },
+        tx_cache, r1, 1000u64,
+    )?
+    let r2_tmpl_wire: Vec<u8> = net.ipfix.encode_ipfix_for(
+        net.ipfix.Message { domain_id: 10u32, sequence_number: 1u32, templates: [t_r2] },
+        tx_cache, r2, 1020u64,
+    )?
+    let r1_data_wire: Vec<u8> = net.ipfix.encode_ipfix_for(
+        net.ipfix.Message { domain_id: 10u32, sequence_number: 2u32, records: [rec_r1] },
+        tx_cache, r1, 1040u64,
+    )?
+    let r2_data_wire: Vec<u8> = net.ipfix.encode_ipfix_for(
+        net.ipfix.Message { domain_id: 10u32, sequence_number: 2u32, records: [rec_r2] },
+        tx_cache, r2, 1040u64,
+    )?
+    let r2_wd_wire: Vec<u8> = net.ipfix.encode_ipfix_for(
+        net.ipfix.Message { domain_id: 10u32, sequence_number: 3u32, withdrawn_template_ids: [256u16] },
+        tx_cache, r2, 1070u64,
+    )?
+
+    // Collector cache with SipHash seed, max_templates=16, TTL=60s
+    let rx_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.with_options([0x42u8; 16], 16u64, 60u64)
+
+    let s1_t: PacketSummaryOut = decode_packet_summary_from(r1_tmpl_wire.view_of(), r1, 1000u64, mut rx_cache, false)?
+    let s2_t: PacketSummaryOut = decode_packet_summary_from(r2_tmpl_wire.view_of(), r2, 1020u64, mut rx_cache, false)?
+    assert s1_t.templates_learned == 1u64
+    assert s2_t.templates_learned == 1u64
+    assert rx_cache.len() == 2u64
+
+    // Both routers decode their own Template ID 256 schema without colliding!
+    let s1_d: PacketSummaryOut = decode_packet_summary_from(r1_data_wire.view_of(), r1, 1040u64, mut rx_cache, false)?
+    let s2_d: PacketSummaryOut = decode_packet_summary_from(r2_data_wire.view_of(), r2, 1040u64, mut rx_cache, false)?
+    assert s1_d.exporter == "198.51.100.1"
+    assert s1_d.records_decoded == 1u64
+    assert s1_d.records[0].summary.contains("10.1.2.3")
+    assert s1_d.records[0].summary.contains("bytes=9000")
+    assert s1_d.records[0].summary.contains("vrf=edge-r1")
+
+    assert s2_d.exporter == "198.51.100.2"
+    assert s2_d.records_decoded == 1u64
+    assert s2_d.records[0].summary.contains("00:11:22:33:44:55")
+    assert s2_d.records[0].summary.contains("app=dns-tls")
+
+    // At t=1065: r1's template (inserted 1000, expires 1060) is purged; r2's (inserted 1020, expires 1080) survives!
+    let purged: u64 = rx_cache.purge_expired(1065u64)
+    assert purged == 1u64
+    assert rx_cache.len() == 1u64
+
+    let s1_exp: PacketSummaryOut = decode_packet_summary_from(r1_data_wire.view_of(), r1, 1065u64, mut rx_cache, false)?
+    assert s1_exp.records_decoded == 0u64
+    assert s1_exp.skipped_templates == [256u16]
+
+    let s2_live: PacketSummaryOut = decode_packet_summary_from(r2_data_wire.view_of(), r2, 1065u64, mut rx_cache, false)?
+    assert s2_live.records_decoded == 1u64
+
+    // RFC 7011 §8.1 template withdrawal removes r2's template 256 cleanly
+    let s2_wd: PacketSummaryOut = decode_packet_summary_from(r2_wd_wire.view_of(), r2, 1070u64, mut rx_cache, false)?
+    assert s2_wd.withdrawn_templates == [256u16]
+    assert rx_cache.len() == 0u64
+
+    let s2_after: PacketSummaryOut = decode_packet_summary_from(r2_data_wire.view_of(), r2, 1071u64, mut rx_cache, false)?
+    assert s2_after.records_decoded == 0u64
+    assert s2_after.skipped_templates == [256u16]
+}
+
+test "flowcli live TCP loopback collector reassembles chunked IPFIX messages via TcpStream" {
+    let tmpl: net.ipfix.Template = net.ipfix.Template {
+        id: 256u16,
+        fields: [
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_IPV4_ADDRESS, length: 4u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_TRANSPORT_PORT, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_DESTINATION_TRANSPORT_PORT, length: 2u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_PROTOCOL_IDENTIFIER, length: 1u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, length: 6u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_VRF_NAME, length: 12u16 },
+            net.ipfix.FieldSpec { element_id: net.ipfix.IE_APPLICATION_NAME, length: net.ipfix.VARLEN_INDICATOR },
+        ],
+    }
+    let rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+        template_id: 256u16,
+        fields: [
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 10])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 20])) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_TRANSPORT_PORT, value: .Uint(50000u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_DESTINATION_TRANSPORT_PORT, value: .Uint(179u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_PROTOCOL_IDENTIFIER, value: .Uint(6u64) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_SOURCE_MAC_ADDRESS, value: .Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]) },
+            net.ipfix.DataField { element_id: net.ipfix.IE_VRF_NAME, value: .Text("core-vrf") },
+            net.ipfix.DataField { element_id: net.ipfix.IE_APPLICATION_NAME, value: .Text("bgp-session") },
+        ],
+    }
+
+    let tx_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+    tx_cache.insert(77u32, tmpl.clone())
+    let m1: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message { domain_id: 77u32, sequence_number: 1u32, templates: [tmpl] },
+        tx_cache,
+    )?
+    let m2: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message { domain_id: 77u32, sequence_number: 2u32, records: [rec] },
+        tx_cache,
+    )?
+    let m3: Vec<u8> = net.ipfix.encode_ipfix(
+        net.ipfix.Message { domain_id: 77u32, sequence_number: 3u32, withdrawn_template_ids: [256u16] },
+        tx_cache,
+    )?
+
+    let stream_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream_bytes.push_bytes(m1.view_of())
+    stream_bytes.push_bytes(m2.view_of())
+    stream_bytes.push_bytes(m3.view_of())
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        scope {
+            let sender = fork {
+                let conn: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move conn)
+                let raw: [u8] = stream_bytes.view_of()
+                let at: u64 = 0u64
+                while at < raw.len() {
+                    let end: u64 = if at + 7u64 < raw.len() { at + 7u64 } else { raw.len() }
+                    std.sys.Net.send(conn, raw[at..end])?
+                    at = end
+                }
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig {
+                        command: .Listen,
+                        tcp: true,
+                        max_packets: 3u64,
+                        timeout_ms: 5000u32,
+                        max_buffer: 65536u64,
+                    }
+                    let n: u64 = run_flow_tcp_collector(listener, cfg)?
+                    assert n == 3u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("ipfix-v10")
+                    assert out.contains("192.0.2.10:50000 -> 198.51.100.20:179 TCP(6)")
+                    assert out.contains("src_mac=aa:bb:cc:dd:ee:ff")
+                    assert out.contains("vrf=core-vrf")
+                    assert out.contains("app=bgp-session")
+                    assert out.contains("withdrawn template id(s): 256")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+
+        // Also verify `run_cli` `--tcp` path binds and exits cleanly on timeout
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["listen", "--tcp", "--listen", "127.0.0.1", "--port", "0", "--timeout-ms", "50"]) == EXIT_OK
         }
     }
 }

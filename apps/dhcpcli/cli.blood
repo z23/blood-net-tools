@@ -38,14 +38,26 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         "discover" | "v4-discover" => .Discover,
         "dora" | "v4-dora" => .Dora,
         "request" | "v4-request" => .Request,
+        "renew" | "v4-renew" => .Renew,
+        "rebind" | "v4-rebind" => .Rebind,
         "release" | "v4-release" => .Release,
+        "decline" | "v4-decline" => .Decline,
         "inform" | "v4-inform" => .Inform,
         "leasequery" | "lq" | "v4-lq" => .LeaseQuery,
+        "bulk-lq" | "bulk-leasequery" | "v4-bulk-lq" => .BulkLeaseQuery,
         "solicit" | "v6-solicit" => .Solicit,
         "sarr" | "v6-sarr" => .Sarr,
+        "v6-renew" | "renew6" => .V6Renew,
+        "v6-rebind" | "rebind6" => .V6Rebind,
+        "v6-release" | "release6" => .V6Release,
+        "v6-confirm" | "confirm6" => .V6Confirm,
+        "v6-decline" | "decline6" => .V6Decline,
+        "v6-info" | "v6-info-request" | "info6" => .V6Info,
+        "v6-lq" | "v6-leasequery" | "lq6" => .V6LeaseQuery,
+        "v6-bulk-lq" | "v6-bulk-leasequery" | "bulk-lq6" => .V6BulkLeaseQuery,
         "options" | "opts" | "dict" => .Options,
         "help" | "-h" | "--help" => return CliConfig { command: .Help },
-        _ => fail .Usage("unknown command '${args[0]}' (expected discover, dora, request, release, inform, leasequery, solicit, sarr, options, help)"),
+        _ => fail .Usage("unknown command '${args[0]}' (run 'dhcpcli help' for usage)"),
     }
 
     let config: CliConfig = CliConfig { command }
@@ -57,6 +69,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         return config
     }
 
+    let auth_secret_flag_set: bool = false
     let i: u64 = 1
     while i < args.len() {
         let tok: str = args[i]
@@ -93,7 +106,12 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.server_id = .Some(parse_ipv4_flag(take_val(args, i, tok)?, tok)?)
             i += 2
         } else if tok == "--ip" {
-            config.query_ip = .Some(parse_ipv4_flag(take_val(args, i, tok)?, tok)?)
+            let raw_ip: str = take_val(args, i, tok)?
+            if config.command.is_v6() {
+                config.query_ipv6 = .Some(parse_ipv6_flag(raw_ip, tok)?)
+            } else {
+                config.query_ip = .Some(parse_ipv4_flag(raw_ip, tok)?)
+            }
             i += 2
         } else if tok == "--hostname" {
             config.hostname = .Some(take_val(args, i, tok)?)
@@ -111,7 +129,22 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.relay_suboptions.push(.CircuitId(parse_bytes_or_text(take_val(args, i, tok)?)?))
             i += 2
         } else if tok == "--remote-id" {
-            config.relay_suboptions.push(.RemoteId(parse_bytes_or_text(take_val(args, i, tok)?)?))
+            let raw_rid: str = take_val(args, i, tok)?
+            if config.command.is_v6() {
+                let (pen, rdata) = parse_v6_remote_id_spec(raw_rid)?
+                config.v6_remote_id_pen = .Some(pen)
+                config.v6_remote_id_data = .Some(rdata)
+            } else {
+                config.relay_suboptions.push(.RemoteId(parse_bytes_or_text(raw_rid)?))
+            }
+            i += 2
+        } else if tok == "--relay-id" {
+            let raw_rel: str = take_val(args, i, tok)?
+            if config.command.is_v6() {
+                config.v6_relay_id = .Some(parse_bytes_or_text(raw_rel)?)
+            } else {
+                config.relay_suboptions.push(.Raw { code: 12u8, data: parse_bytes_or_text(raw_rel)? })
+            }
             i += 2
         } else if tok == "--link-select" {
             config.relay_suboptions.push(.LinkSelection(parse_ipv4_flag(take_val(args, i, tok)?, tok)?))
@@ -128,11 +161,54 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         } else if tok == "--opt82-raw" {
             config.relay_suboptions.push(parse_raw_opt82(take_val(args, i, tok)?)?)
             i += 2
+        } else if tok == "--opt43-tlv" {
+            config.opt43_tlvs.push(parse_opt43_tlv(take_val(args, i, tok)?)?)
+            i += 2
         } else if tok == "--opt" {
             config.extra_v4_options.push(parse_raw_v4_opt(take_val(args, i, tok)?)?)
             i += 2
+        } else if tok == "--auth-key-id" {
+            config.auth_key_id = .Some(parse_u32_any(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--auth-secret" {
+            config.auth_secret_source = .Inline(take_val(args, i, tok)?)
+            auth_secret_flag_set = true
+            i += 2
+        } else if tok == "--auth-secret-env" {
+            config.auth_secret_source = .EnvVar(take_val(args, i, tok)?)
+            auth_secret_flag_set = true
+            i += 2
+        } else if tok == "--auth-replay" {
+            config.auth_replay = .Some(parse_u64_any(take_val(args, i, tok)?)?)
+            auth_secret_flag_set = true
+            i += 2
+        } else if tok == "--max-leases" {
+            let ml: u64 = parse_u64_any(take_val(args, i, tok)?)?
+            if ml == 0u64 { fail .Usage("--max-leases must be >= 1") }
+            config.max_leases = .Some(ml)
+            i += 2
+        } else if tok == "--max-buffer" {
+            let mb: u64 = parse_u64_any(take_val(args, i, tok)?)?
+            if mb < 256u64 { fail .Usage("--max-buffer must be >= 256 bytes") }
+            config.max_buffer = mb
+            i += 2
         } else if tok == "--duid" {
             config.duid = .Some(parse_duid_spec(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--server-duid" {
+            config.server_duid = .Some(parse_duid_spec(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--requestor-duid" {
+            config.requestor_duid = .Some(parse_duid_spec(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--lq-link" {
+            config.lq_link = .Some(parse_ipv6_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--ia-addr" {
+            config.v6_ia_addrs.push(parse_ipv6_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--ia-prefix" {
+            config.v6_ia_prefixes.push(parse_ipv6_prefix(take_val(args, i, tok)?)?)
             i += 2
         } else if tok == "--ia-na" {
             config.use_ia_na = true
@@ -207,6 +283,12 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         }
     }
 
+    if auth_secret_flag_set && config.auth_key_id is .None {
+        fail .Usage("--auth-secret, --auth-secret-env, and --auth-replay require --auth-key-id <u32>")
+    }
+    if config.auth_key_id is .Some(_) && config.command.is_v6() {
+        fail .Usage("--auth-key-id (RFC 3118 DHCPv4 Delayed Auth) is only supported on DHCPv4 commands")
+    }
     if config.target.len() == 0 {
         fail .Usage("command '${config.command.label()}' requires a DHCP server host[:port]")
     }
@@ -286,8 +368,8 @@ priv fn random_mac() -> [u8; 6] needs { std.sys.Random } fails { Error } {
     [(raw[0] & 0xfeu8) | 0x02u8, raw[1], raw[2], raw[3], raw[4], raw[5]]
 }
 
-priv fn apply_v4_overrides(mut pkt: net.dhcp.V4Packet, config: CliConfig) {
-    pkt.broadcast = config.broadcast
+priv fn apply_v4_overrides(mut pkt: net.dhcp.V4Packet, config: CliConfig) fails { Error } {
+    if config.broadcast { pkt.broadcast = true }
     if config.hops_override is .Some(h) { pkt.hops = h }
     if config.hostname is .Some(h) { pkt.options.push(.HostName(h.clone())) }
     if config.vendor_class is .Some(vc) { pkt.options.push(.VendorClassId(vc.clone())) }
@@ -310,6 +392,12 @@ priv fn apply_v4_overrides(mut pkt: net.dhcp.V4Packet, config: CliConfig) {
             }
         }
         if !replaced { pkt.options.push(.ParameterRequestList(config.prl.clone())) }
+    }
+    if config.opt43_tlvs.len() > 0 {
+        let encoded43: Vec<u8> = net.dhcp.encode_option43_tlvs(config.opt43_tlvs) catch {
+            e => fail .Dhcp(e)
+        }
+        pkt.options.push(.VendorSpecific(encoded43))
     }
     for i in 0..config.extra_v4_options.len() {
         pkt.options.push(config.extra_v4_options[i].clone())
@@ -335,6 +423,26 @@ priv fn build_v4_packet(config: CliConfig) -> net.dhcp.V4Packet needs { std.sys.
             }
             net.dhcp.build_v4_request(xid, mac, req_ip, srv_id, config.giaddr, config.relay_suboptions)
         },
+        .Renew => {
+            let leased_ip: std.sys.Ipv4Addr = if config.ciaddr != std.sys.Ipv4Addr.UNSPECIFIED {
+                config.ciaddr
+            } else if config.query_ip is .Some(qip) {
+                qip
+            } else {
+                fail .Usage("renew requires --client-ip <ipv4> (or --ciaddr / --ip)")
+            }
+            net.dhcp.build_v4_renew(xid, mac, leased_ip, config.giaddr, config.relay_suboptions)
+        },
+        .Rebind => {
+            let leased_ip: std.sys.Ipv4Addr = if config.ciaddr != std.sys.Ipv4Addr.UNSPECIFIED {
+                config.ciaddr
+            } else if config.query_ip is .Some(qip) {
+                qip
+            } else {
+                fail .Usage("rebind requires --client-ip <ipv4> (or --ciaddr / --ip)")
+            }
+            net.dhcp.build_v4_rebind(xid, mac, leased_ip, config.giaddr, config.relay_suboptions)
+        },
         .Release => {
             if config.ciaddr == std.sys.Ipv4Addr.UNSPECIFIED {
                 fail .Usage("release requires --client-ip <ipv4> (or --ciaddr)")
@@ -343,6 +451,21 @@ priv fn build_v4_packet(config: CliConfig) -> net.dhcp.V4Packet needs { std.sys.
                 fail .Usage("release requires --server-id <ipv4>")
             }
             net.dhcp.build_v4_release(xid, mac, config.ciaddr, srv_id)
+        },
+        .Decline => {
+            let declined_ip: std.sys.Ipv4Addr = if config.requested_ip is .Some(rip) {
+                rip
+            } else if config.query_ip is .Some(qip) {
+                qip
+            } else if config.ciaddr != std.sys.Ipv4Addr.UNSPECIFIED {
+                config.ciaddr
+            } else {
+                fail .Usage("decline requires --requested-ip <ipv4> (or --ip)")
+            }
+            let .Some(srv_id) = config.server_id else {
+                fail .Usage("decline requires --server-id <ipv4>")
+            }
+            net.dhcp.build_v4_decline(xid, mac, declined_ip, srv_id)
         },
         .Inform => {
             if config.ciaddr == std.sys.Ipv4Addr.UNSPECIFIED {
@@ -359,10 +482,156 @@ priv fn build_v4_packet(config: CliConfig) -> net.dhcp.V4Packet needs { std.sys.
                 fail .Usage("leasequery requires --ip <ipv4> or --mac <mac>")
             }
         },
+        .BulkLeaseQuery => {
+            let has_selector: bool = config.query_ip is .Some(_)
+                || config.mac is .Some(_)
+                || config.client_id is .Some(_)
+                || config.relay_suboptions.len() > 0
+                || config.giaddr != std.sys.Ipv4Addr.UNSPECIFIED
+            if !has_selector {
+                fail .Usage("bulk-lq requires a query selector: --ip, --mac, --client-id, --remote-id, --relay-id, --circuit-id, or --giaddr")
+            }
+            let opts: Vec<net.dhcp.V4Option> = [
+                .MessageType(.BulkLeaseQuery),
+                .ParameterRequestList([
+                    net.dhcp.OPT4_LEASE_TIME,
+                    net.dhcp.OPT4_RELAY_AGENT_INFO,
+                    net.dhcp.OPT4_CLIENT_LAST_TX_TIME,
+                    net.dhcp.OPT4_ASSOCIATED_IP,
+                ]),
+            ]
+            if config.relay_suboptions.len() > 0 {
+                opts.push(.RelayAgentInfo(config.relay_suboptions.clone()))
+            }
+            let (htype, hlen, chaddr): (u8, u8, [u8; 16]) = match config.mac {
+                .Some(qmac) => (net.dhcp.HTYPE_ETHERNET, 6u8, net.dhcp.mac_to_chaddr(qmac)),
+                .None => (0u8, 0u8, [0u8; 16]),
+            }
+            net.dhcp.V4Packet {
+                op: .BootRequest,
+                htype,
+                hlen,
+                xid,
+                ciaddr: config.query_ip ?? std.sys.Ipv4Addr.UNSPECIFIED,
+                giaddr: config.giaddr,
+                chaddr,
+                options: opts,
+            }
+        },
         _ => fail .Usage("internal: non-v4 command"),
     }
-    apply_v4_overrides(mut pkt, config)
+    apply_v4_overrides(mut pkt, config)?
     pkt
+}
+
+priv fn build_v6_ia_options(config: CliConfig, include_default_pd: bool) -> Vec<net.dhcp.V6Option> {
+    let addrs: Vec<std.sys.Ipv6Addr> = config.v6_ia_addrs.clone()
+    if config.query_ipv6 is .Some(qip) {
+        addrs.push(qip)
+    }
+    let out: Vec<net.dhcp.V6Option> = []
+    if addrs.len() > 0 {
+        let sub: Vec<net.dhcp.V6Option> = Vec.with_capacity(addrs.len())
+        for i in 0..addrs.len() {
+            sub.push(.IaAddr(net.dhcp.IaAddr {
+                addr: addrs[i],
+                preferred_lifetime: 0u32,
+                valid_lifetime: 0u32,
+                options: [],
+            }))
+        }
+        out.push(.IaNa { iaid: config.ia_na_id, t1: 0u32, t2: 0u32, options: sub })
+    } else if config.use_ia_na && config.v6_ia_prefixes.len() == 0 {
+        out.push(.IaNa { iaid: config.ia_na_id, t1: 0u32, t2: 0u32, options: [] })
+    }
+
+    if config.v6_ia_prefixes.len() > 0 {
+        let sub: Vec<net.dhcp.V6Option> = Vec.with_capacity(config.v6_ia_prefixes.len())
+        for i in 0..config.v6_ia_prefixes.len() {
+            sub.push(.IaPrefix(config.v6_ia_prefixes[i].clone()))
+        }
+        out.push(.IaPd { iaid: config.ia_pd_id, t1: 0u32, t2: 0u32, options: sub })
+    } else if include_default_pd && config.use_ia_pd && (config.pd_hint > 0u8 || addrs.len() == 0) {
+        let pd_sub: Vec<net.dhcp.V6Option> = if config.pd_hint > 0u8 {
+            [.IaPrefix(net.dhcp.IaPrefix {
+                preferred_lifetime: 0u32,
+                valid_lifetime: 0u32,
+                prefix_len: config.pd_hint,
+                prefix: std.sys.Ipv6Addr.UNSPECIFIED,
+                options: [],
+            })]
+        } else {
+            []
+        }
+        out.push(.IaPd { iaid: config.ia_pd_id, t1: 0u32, t2: 0u32, options: pd_sub })
+    }
+    out
+}
+
+priv fn build_v6_bulk_lq_remote_id(
+    txid: u32,
+    requestor_id: net.dhcp.Duid,
+    link_addr: std.sys.Ipv6Addr,
+    enterprise_id: u32,
+    remote_data: Vec<u8>,
+) -> net.dhcp.V6Message fails { Error } {
+    if remote_data.len() > 65531u64 { fail .Dhcp(.PacketTooLarge) }
+    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(25 + remote_data.len())
+    q.push_byte(5u8) // RFC 5460 QUERY_BY_REMOTE_ID
+    q.push_bytes(link_addr.octets())
+    q.push_u16_be(net.dhcp.OPT6_REMOTE_ID)
+    q.push_u16_be((4 + remote_data.len()).to_u16())
+    q.push_u32_be(enterprise_id)
+    q.push_bytes(remote_data.view_of())
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .Raw { code: net.dhcp.OPT6_LQ_QUERY, data: q.into_vec() },
+        ],
+    }
+}
+
+priv fn build_v6_bulk_lq_relay_id(
+    txid: u32,
+    requestor_id: net.dhcp.Duid,
+    link_addr: std.sys.Ipv6Addr,
+    relay_id: Vec<u8>,
+) -> net.dhcp.V6Message fails { Error } {
+    if relay_id.len() > 65535u64 { fail .Dhcp(.PacketTooLarge) }
+    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(21 + relay_id.len())
+    q.push_byte(3u8) // RFC 5460 QUERY_BY_RELAY_ID
+    q.push_bytes(link_addr.octets())
+    q.push_u16_be(53u16) // OPTION_RELAY_ID (RFC 5460)
+    q.push_u16_be(relay_id.len().to_u16())
+    q.push_bytes(relay_id.view_of())
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .Raw { code: net.dhcp.OPT6_LQ_QUERY, data: q.into_vec() },
+        ],
+    }
+}
+
+priv fn build_v6_bulk_lq_link(
+    txid: u32,
+    requestor_id: net.dhcp.Duid,
+    link_addr: std.sys.Ipv6Addr,
+) -> net.dhcp.V6Message {
+    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17)
+    q.push_byte(4u8) // RFC 5460 QUERY_BY_LINK_ADDRESS
+    q.push_bytes(link_addr.octets())
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .Raw { code: net.dhcp.OPT6_LQ_QUERY, data: q.into_vec() },
+        ],
+    }
 }
 
 priv fn build_v6_message(config: CliConfig) -> net.dhcp.V6Message needs { std.sys.Random } fails { Error } {
@@ -377,16 +646,108 @@ priv fn build_v6_message(config: CliConfig) -> net.dhcp.V6Message needs { std.sy
     } else {
         [net.dhcp.OPT6_DNS_SERVERS, net.dhcp.OPT6_DOMAIN_SEARCH]
     }
-    let sol_cfg: net.dhcp.SolicitConfig = net.dhcp.SolicitConfig {
-        transaction_id: txid,
-        client_id: duid,
-        ia_na_id: if config.use_ia_na { .Some(config.ia_na_id) } else { .None },
-        ia_pd_id: if config.use_ia_pd { .Some(config.ia_pd_id) } else { .None },
-        prefix_len_hint: config.pd_hint,
-        rapid_commit: config.rapid_commit,
-        oro,
+
+    let inner: net.dhcp.V6Message = match config.command {
+        .Solicit | .Sarr => {
+            let sol_cfg: net.dhcp.SolicitConfig = net.dhcp.SolicitConfig {
+                transaction_id: txid,
+                client_id: duid.clone(),
+                ia_na_id: if config.use_ia_na { .Some(config.ia_na_id) } else { .None },
+                ia_pd_id: if config.use_ia_pd { .Some(config.ia_pd_id) } else { .None },
+                prefix_len_hint: config.pd_hint,
+                rapid_commit: config.rapid_commit,
+                oro,
+            }
+            net.dhcp.build_v6_solicit(sol_cfg)
+        },
+        .V6Renew => {
+            let .Some(srv_duid) = config.server_duid else {
+                fail .Usage("v6-renew requires --server-duid <ll:mac|en:pen:val|hex:...>")
+            }
+            net.dhcp.build_v6_renew(txid, duid, srv_duid, build_v6_ia_options(config, true), oro)
+        },
+        .V6Rebind => {
+            net.dhcp.build_v6_rebind(txid, duid, build_v6_ia_options(config, true), oro)
+        },
+        .V6Release => {
+            let .Some(srv_duid) = config.server_duid else {
+                fail .Usage("v6-release requires --server-duid <ll:mac|en:pen:val|hex:...>")
+            }
+            net.dhcp.build_v6_release(txid, duid, srv_duid, build_v6_ia_options(config, true))
+        },
+        .V6Confirm => {
+            net.dhcp.build_v6_confirm(txid, duid, build_v6_ia_options(config, false))
+        },
+        .V6Decline => {
+            let .Some(srv_duid) = config.server_duid else {
+                fail .Usage("v6-decline requires --server-duid <ll:mac|en:pen:val|hex:...>")
+            }
+            net.dhcp.build_v6_decline(txid, duid, srv_duid, build_v6_ia_options(config, false))
+        },
+        .V6Info => {
+            let cid_opt: Option<net.dhcp.Duid> = if config.duid is .Some(d) {
+                .Some(d.clone())
+            } else if config.mac is .Some(m) {
+                .Some(net.dhcp.Duid.ethernet(m))
+            } else {
+                .None
+            }
+            let info_oro: Vec<u16> = if config.oro.len() > 0 {
+                config.oro.clone()
+            } else {
+                [net.dhcp.OPT6_DNS_SERVERS, net.dhcp.OPT6_DOMAIN_SEARCH, net.dhcp.OPT6_INFO_REFRESH_TIME]
+            }
+            net.dhcp.build_v6_info_request(txid, cid_opt, info_oro)
+        },
+        .V6LeaseQuery => {
+            let lq_link: std.sys.Ipv6Addr = config.lq_link ?? config.relay_link ?? std.sys.Ipv6Addr.UNSPECIFIED
+            let requestor: net.dhcp.Duid = match config.requestor_duid {
+                .Some(r) => r.clone(),
+                .None => duid.clone(),
+            }
+            if config.query_ipv6 is .Some(qip) {
+                net.dhcp.build_v6_leasequery_by_addr(txid, requestor, lq_link, qip)
+            } else if config.duid is .Some(target_duid) {
+                net.dhcp.build_v6_leasequery_by_duid(txid, requestor, lq_link, target_duid) catch {
+                    e => fail .Dhcp(e)
+                }
+            } else if config.mac is .Some(qmac) {
+                net.dhcp.build_v6_leasequery_by_duid(txid, requestor, lq_link, net.dhcp.Duid.ethernet(qmac)) catch {
+                    e => fail .Dhcp(e)
+                }
+            } else {
+                fail .Usage("v6-lq requires --ip <ipv6>, --duid <spec>, or --mac <mac>")
+            }
+        },
+        .V6BulkLeaseQuery => {
+            let lq_link: std.sys.Ipv6Addr = config.lq_link ?? config.relay_link ?? std.sys.Ipv6Addr.UNSPECIFIED
+            let requestor: net.dhcp.Duid = match config.requestor_duid {
+                .Some(r) => r.clone(),
+                .None => duid.clone(),
+            }
+            if config.query_ipv6 is .Some(qip) {
+                net.dhcp.build_v6_leasequery_by_addr(txid, requestor, lq_link, qip)
+            } else if config.duid is .Some(target_duid) {
+                net.dhcp.build_v6_leasequery_by_duid(txid, requestor, lq_link, target_duid) catch {
+                    e => fail .Dhcp(e)
+                }
+            } else if config.mac is .Some(qmac) {
+                net.dhcp.build_v6_leasequery_by_duid(txid, requestor, lq_link, net.dhcp.Duid.ethernet(qmac)) catch {
+                    e => fail .Dhcp(e)
+                }
+            } else if config.v6_remote_id_pen is .Some(pen) && config.v6_remote_id_data is .Some(rdata) {
+                build_v6_bulk_lq_remote_id(txid, requestor, lq_link, pen, rdata)?
+            } else if config.v6_relay_id is .Some(rid) {
+                build_v6_bulk_lq_relay_id(txid, requestor, lq_link, rid)?
+            } else if config.lq_link is .Some(_) || config.relay_link is .Some(_) {
+                build_v6_bulk_lq_link(txid, requestor, lq_link)
+            } else {
+                fail .Usage("v6-bulk-lq requires --ip <ipv6>, --duid <spec>, --mac <mac>, --remote-id <val>, --relay-id <val>, or --lq-link <ipv6>")
+            }
+        },
+        _ => fail .Usage("internal: non-v6 command"),
     }
-    let inner: net.dhcp.V6Message = net.dhcp.build_v6_solicit(sol_cfg)
+
     if config.extra_v6_options.len() > 0 {
         if inner is .ClientServer { msg_type, transaction_id, options } {
             let merged: Vec<net.dhcp.V6Option> = options.clone()
@@ -394,6 +755,9 @@ priv fn build_v6_message(config: CliConfig) -> net.dhcp.V6Message needs { std.sy
             inner = .ClientServer { msg_type, transaction_id, options: merged }
         }
     }
+
+    // RFC 5460 Bulk Leasequery runs directly over TCP without Relay-Forw encapsulation.
+    if config.command is .V6BulkLeaseQuery { return inner }
 
     let wants_relay: bool = config.relay_link is .Some(_)
         || config.relay_peer is .Some(_)
@@ -474,22 +838,543 @@ priv fn is_positive_v4_reply(command: Command, pkt: net.dhcp.V4Packet) -> bool {
     let mt: Option<net.dhcp.V4MessageType> = pkt.message_type()
     match command {
         .Discover => mt is .Some(.Offer),
-        .Dora | .Request | .Inform => mt is .Some(.Ack),
+        .Dora | .Request | .Renew | .Rebind | .Inform => mt is .Some(.Ack),
         .LeaseQuery => mt is .Some(.LeaseActive),
-        .Release => true,
+        .Release | .Decline => true,
         _ => true,
     }
 }
 
-/// Executes a parsed [[CliConfig]] (dry-run preview or live DHCPv4/v6 exchange).
+priv fn v6_has_error_status(msg: net.dhcp.V6Message) -> bool {
+    if (try net.dhcp.unwrap_v6_inner(msg)).ok() is .Some(.ClientServer { options, .. }) {
+        for i in 0..options.len() {
+            if options[i] is .StatusCode { code, .. } && code != net.dhcp.V6_STATUS_SUCCESS {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_positive_v6_reply(command: Command, reply: net.dhcp.V6Message) -> bool {
+    if v6_has_error_status(reply) { return false }
+    let inner_res = try net.dhcp.unwrap_v6_inner(reply)
+    let .Ok(.ClientServer { msg_type, .. }) = inner_res else { return false }
+    match command {
+        .Solicit => msg_type is .Advertise | .Reply,
+        .V6LeaseQuery => msg_type is .LeaseQueryReply,
+        .V6Renew | .V6Rebind | .V6Release | .V6Confirm | .V6Decline | .V6Info => msg_type is .Reply,
+        _ => true,
+    }
+}
+
+priv fn resolve_auth_secret(config: CliConfig) -> Vec<u8> needs { std.sys.Env } fails { Error } {
+    let text: str = match config.auth_secret_source {
+        .Inline(s) => {
+            if s.len() == 0 { fail .Usage("empty --auth-secret") }
+            s.clone()
+        },
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(val) if val.len() > 0 => val,
+            _ => fail .Usage("auth secret environment variable '${name}' is unset or empty"),
+        },
+        .DefaultEnv => match std.sys.Env.var("DHCP_AUTH_SECRET") {
+            .Some(val) if val.len() > 0 => val,
+            _ => fail .Usage("RFC 3118 auth secret required: pass --auth-secret, --auth-secret-env <VAR>, or set DHCP_AUTH_SECRET"),
+        },
+    }
+    std.bytes.of_str(text)
+}
+
+priv fn initial_auth_replay(config: CliConfig) -> u64 needs { std.sys.Clock } {
+    match config.auth_replay {
+        .Some(r) => r,
+        .None => {
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns == 0u64 { 1u64 } else { now_ns }
+        },
+    }
+}
+
+priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+    }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(std.sys.IoError { kind, .. }) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(std.sys.IoError { kind: ck, .. }) { fail .Dhcp(.Io { kind: ck }) }
+        fail .Dhcp(.Io { kind })
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind }) }
+    match wait_res {
+        .Ok(ready) => ready > 0,
+        .Err(std.sys.IoError { kind, .. }) => fail .Dhcp(.Io { kind }),
+    }
+}
+
+priv fn open_udp_for_server(server: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = match server {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Dhcp(.Io { kind })
+    }
+    fd
+}
+
+priv fn exchange_v4_raw_udp(
+    fd: std.os.Fd,
+    server: std.sys.SocketAddr,
+    wire: [u8],
+    expect_xid: u32,
+    timeout_ms: u32,
+) -> (net.dhcp.V4Packet, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let _sent: u64 = std.sys.Net.send_to(fd, server, wire) catch {
+        std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+    }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Dhcp(.Timeout) }
+        if !wait_readable_ns(fd.borrow(), deadline_ns - now)? { fail .Dhcp(.Timeout) }
+        loop {
+            if std.perf.now_ns() >= deadline_ns { fail .Dhcp(.Timeout) }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(fd, mut rx, 4096)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(i) => i,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(std.sys.IoError { kind, .. }) => fail .Dhcp(.Io { kind }),
+            }
+            if info.addr != server { continue }
+            let raw_slice: [u8] = rx.view_of()
+            let dec_res = try net.dhcp.decode_v4(raw_slice)
+            let dec: net.dhcp.V4Packet = match dec_res {
+                .Ok(p) => p,
+                .Err(_) => continue,
+            }
+            if dec.op == .BootReply && dec.xid == expect_xid {
+                let raw_vec: Vec<u8> = Vec.with_capacity(raw_slice.len())
+                for k in 0..raw_slice.len() { raw_vec.push(raw_slice[k]) }
+                return (move dec, move raw_vec)
+            }
+        }
+    }
+}
+
+priv fn connect_tcp(server: std.sys.SocketAddr, timeout_ms: u32) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000
+    let nsec: i64 = (timeout_ms.to_i64() % 1000) * 1_000_000
+    std.sys.Net.connect(server, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+    }
+}
+
+priv fn execute_bulk_v4(
+    config: CliConfig,
+    server: std.sys.SocketAddr,
+) -> ExchangeReport needs { std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let req_pkt: net.dhcp.V4Packet = build_v4_packet(config)?
+    let auth_key_opt: Option<(u32, Vec<u8>)> = match config.auth_key_id {
+        .Some(kid) => .Some((kid, resolve_auth_secret(config)?)),
+        .None => .None,
+    }
+    let framed: Vec<u8> = match auth_key_opt {
+        .Some((kid, key)) => {
+            let replay: u64 = initial_auth_replay(config)
+            let signed_wire: Vec<u8> = net.dhcp.sign_v4_delayed_auth(req_pkt, kid, key.view_of(), replay) catch {
+                e => fail .Dhcp(e)
+            }
+            let signed_pkt: net.dhcp.V4Packet = net.dhcp.decode_v4(signed_wire.view_of()) catch {
+                e => fail .Dhcp(e)
+            }
+            req_pkt = signed_pkt
+            net.dhcp.frame_bulk_v4(req_pkt) catch { e => fail .Dhcp(e) }
+        },
+        .None => net.dhcp.frame_bulk_v4(req_pkt) catch { e => fail .Dhcp(e) },
+    }
+    let req_summary: PacketSummary = summarize_v4(req_pkt, framed.view_of(), config.show_hex)
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: true,
+            ok: true,
+            request: req_summary,
+        }
+    }
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let fd: std.os.Fd = connect_tcp(server, config.timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.send(fd, framed.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+    }
+
+    let stream: net.dhcp.BulkLeasequeryV4Stream = net.dhcp.BulkLeasequeryV4Stream.with_max_buffer(config.max_buffer)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), config.timeout_ms.to_u64() * 1_000_000)
+    let leases: Vec<PacketSummary> = []
+    let done_pkt: Option<PacketSummary> = .None
+    let done_received: bool = false
+    let hit_max_leases: bool = false
+    let timed_out: bool = false
+    let last_replay: Option<u64> = .None
+    let verified_any: bool = false
+
+    while !done_received && !hit_max_leases {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { timed_out = true; break }
+        if !wait_readable_ns(fd.borrow(), deadline_ns - now)? { timed_out = true; break }
+        rx.clear()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 8192) catch {
+            std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+        }
+        if n == 0 { break }
+        stream.push(rx.view_of()) catch { e => fail .Dhcp(e) }
+        loop {
+            let next: Option<net.dhcp.V4Packet> = stream.next_packet() catch { e => fail .Dhcp(e) }
+            let .Some(pkt) = next else { break }
+            let wire: Vec<u8> = net.dhcp.encode_v4(pkt) catch { e => fail .Dhcp(e) }
+            if auth_key_opt is .Some((kid, key)) {
+                let ver: net.dhcp.VerifiedDelayedAuthV4 = net.dhcp.verify_v4_delayed_auth(
+                    wire.view_of(), kid, key.view_of(), last_replay,
+                ) catch { e => fail .Dhcp(e) }
+                match ver {
+                    .Authenticated { replay_detection, .. } | .AuthRequest { replay_detection, .. } => {
+                        last_replay = .Some(replay_detection)
+                        verified_any = true
+                    },
+                }
+            }
+            let summary: PacketSummary = summarize_v4(pkt, wire.view_of(), config.show_hex)
+            if pkt.message_type() is .Some(.LeaseQueryDone) {
+                done_pkt = .Some(summary)
+                done_received = true
+                break
+            }
+            leases.push(summary)
+            if config.max_leases is .Some(limit) && leases.len() >= limit {
+                hit_max_leases = true
+                break
+            }
+        }
+    }
+
+    let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+    if timed_out && leases.len() == 0 && done_pkt is .None {
+        fail .Dhcp(.Timeout)
+    }
+
+    let ok: bool = done_received || hit_max_leases
+    let note: str = if done_received {
+        "received ${leases.len()} lease(s), terminated by DHCPLEASEQUERYDONE"
+    } else if hit_max_leases {
+        "stopped after --max-leases ${leases.len()}"
+    } else if timed_out {
+        "timed out after ${leases.len()} lease(s) before DHCPLEASEQUERYDONE"
+    } else {
+        "TCP connection closed after ${leases.len()} lease(s) before DHCPLEASEQUERYDONE"
+    }
+
+    ExchangeReport {
+        command: config.command.label(),
+        target: server.text(),
+        dry_run: false,
+        ok,
+        rtt_us: .Some(rtt_us),
+        note: .Some(note),
+        request: req_summary,
+        response: done_pkt,
+        responses: .Some(leases),
+        auth_verified: if verified_any { .Some(true) } else { .None },
+        auth_replay: last_replay,
+    }
+}
+
+priv fn execute_bulk_v6(
+    config: CliConfig,
+    server: std.sys.SocketAddr,
+) -> ExchangeReport needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let req_msg: net.dhcp.V6Message = build_v6_message(config)?
+    let framed: Vec<u8> = net.dhcp.frame_bulk_v6(req_msg) catch { e => fail .Dhcp(e) }
+    let req_summary: PacketSummary = summarize_v6(req_msg, framed.view_of(), config.show_hex)
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: true,
+            ok: true,
+            request: req_summary,
+        }
+    }
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let fd: std.os.Fd = connect_tcp(server, config.timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.send(fd, framed.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+    }
+
+    let stream: net.dhcp.BulkLeasequeryV6Stream = net.dhcp.BulkLeasequeryV6Stream.with_max_buffer(config.max_buffer)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), config.timeout_ms.to_u64() * 1_000_000)
+    let leases: Vec<PacketSummary> = []
+    let done_msg: Option<PacketSummary> = .None
+    let done_received: bool = false
+    let done_has_error: bool = false
+    let hit_max_leases: bool = false
+    let timed_out: bool = false
+
+    while !done_received && !hit_max_leases {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { timed_out = true; break }
+        if !wait_readable_ns(fd.borrow(), deadline_ns - now)? { timed_out = true; break }
+        rx.clear()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 8192) catch {
+            std.sys.IoError { kind, .. } => fail .Dhcp(.Io { kind })
+        }
+        if n == 0 { break }
+        stream.push(rx.view_of()) catch { e => fail .Dhcp(e) }
+        loop {
+            let next: Option<net.dhcp.V6Message> = stream.next_message() catch { e => fail .Dhcp(e) }
+            let .Some(msg) = next else { break }
+            let wire: Vec<u8> = net.dhcp.encode_v6(msg) catch { e => fail .Dhcp(e) }
+            let summary: PacketSummary = summarize_v6(msg, wire.view_of(), config.show_hex)
+            if msg is .ClientServer { msg_type: .LeaseQueryDone, .. } {
+                done_has_error = v6_has_error_status(msg)
+                done_msg = .Some(summary)
+                done_received = true
+                break
+            }
+            leases.push(summary)
+            if config.max_leases is .Some(limit) && leases.len() >= limit {
+                hit_max_leases = true
+                break
+            }
+        }
+    }
+
+    let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+    if timed_out && leases.len() == 0 && done_msg is .None {
+        fail .Dhcp(.Timeout)
+    }
+
+    let ok: bool = (done_received && !done_has_error) || hit_max_leases
+    let note: str = if done_received && done_has_error {
+        "server terminated bulk query with error status after ${leases.len()} record(s)"
+    } else if done_received {
+        "received ${leases.len()} record(s), terminated by LEASEQUERY-DONE"
+    } else if hit_max_leases {
+        "stopped after --max-leases ${leases.len()}"
+    } else if timed_out {
+        "timed out after ${leases.len()} record(s) before LEASEQUERY-DONE"
+    } else {
+        "TCP connection closed after ${leases.len()} record(s) before LEASEQUERY-DONE"
+    }
+
+    ExchangeReport {
+        command: config.command.label(),
+        target: server.text(),
+        dry_run: false,
+        ok,
+        rtt_us: .Some(rtt_us),
+        note: .Some(note),
+        request: req_summary,
+        response: done_msg,
+        responses: .Some(leases),
+    }
+}
+
+priv fn execute_v4_authenticated(
+    config: CliConfig,
+    server: std.sys.SocketAddr,
+    req_pkt: net.dhcp.V4Packet,
+    key_id: u32,
+) -> ExchangeReport needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let secret: Vec<u8> = resolve_auth_secret(config)?
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+
+    let replay1: u64 = initial_auth_replay(config)
+    let req_wire: Vec<u8> = net.dhcp.sign_v4_delayed_auth(req_pkt, key_id, secret.view_of(), replay1) catch {
+        e => fail .Dhcp(e)
+    }
+    let signed_req: net.dhcp.V4Packet = net.dhcp.decode_v4(req_wire.view_of()) catch { e => fail .Dhcp(e) }
+    let req_summary: PacketSummary = summarize_v4(signed_req, req_wire.view_of(), config.show_hex)
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: true,
+            ok: true,
+            request: req_summary,
+        }
+    }
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let fd: std.os.Fd = open_udp_for_server(server)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    if config.command is .Dora {
+        let (offer_pkt, offer_wire) = exchange_v4_raw_udp(fd, server, req_wire.view_of(), req_pkt.xid, config.timeout_ms)?
+        let offer_ver: net.dhcp.VerifiedDelayedAuthV4 = net.dhcp.verify_v4_delayed_auth(
+            offer_wire.view_of(), key_id, secret.view_of(), .None,
+        ) catch { e => fail .Dhcp(e) }
+        let .Authenticated { replay_detection: offer_replay, .. } = offer_ver else {
+            fail .Dhcp(.BadAuth)
+        }
+        match offer_pkt.message_type() {
+            .Some(.Offer) => (),
+            .Some(.Nak) => fail .Dhcp(.NakReceived),
+            _ => fail .Dhcp(.NoOffer),
+        }
+        let .Some(srv_id) = offer_pkt.server_id() else { fail .Dhcp(.BadReply) }
+        let .Some(mac) = req_pkt.mac() else { fail .Dhcp(.BadReply) }
+        let step2_req: net.dhcp.V4Packet = net.dhcp.build_v4_request(
+            req_pkt.xid,
+            mac,
+            offer_pkt.yiaddr,
+            srv_id,
+            req_pkt.giaddr,
+            req_pkt.relay_agent_info(),
+        )
+        apply_v4_overrides(mut step2_req, config)?
+        let replay2: u64 = if replay1 == std.u64.MAX { replay1 } else { replay1 + 1u64 }
+        let req2_wire: Vec<u8> = net.dhcp.sign_v4_delayed_auth(step2_req, key_id, secret.view_of(), replay2) catch {
+            e => fail .Dhcp(e)
+        }
+        let (ack_pkt, ack_wire) = exchange_v4_raw_udp(fd, server, req2_wire.view_of(), req_pkt.xid, config.timeout_ms)?
+        let ack_ver: net.dhcp.VerifiedDelayedAuthV4 = net.dhcp.verify_v4_delayed_auth(
+            ack_wire.view_of(), key_id, secret.view_of(), .Some(offer_replay),
+        ) catch { e => fail .Dhcp(e) }
+        let .Authenticated { replay_detection: ack_replay, .. } = ack_ver else {
+            fail .Dhcp(.BadAuth)
+        }
+        match ack_pkt.message_type() {
+            .Some(.Ack) => (),
+            .Some(.Nak) => fail .Dhcp(.NakReceived),
+            _ => fail .Dhcp(.BadReply),
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+        let lease: net.dhcp.LeaseV4 = net.dhcp.extract_lease_v4(ack_pkt)
+        let resp_summary: PacketSummary = summarize_v4(ack_pkt, ack_wire.view_of(), config.show_hex)
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: false,
+            ok: true,
+            rtt_us: .Some(rtt_us),
+            lease_v4: .Some(lease_v4_summary(lease)),
+            request: req_summary,
+            response: .Some(resp_summary),
+            auth_verified: .Some(true),
+            auth_replay: .Some(ack_replay),
+        }
+    }
+
+    if config.command is .Release | .Decline {
+        let res = try exchange_v4_raw_udp(fd, server, req_wire.view_of(), req_pkt.xid, 200u32)
+        let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+        match res {
+            .Ok((reply_pkt, reply_wire)) => {
+                let ver: net.dhcp.VerifiedDelayedAuthV4 = net.dhcp.verify_v4_delayed_auth(
+                    reply_wire.view_of(), key_id, secret.view_of(), .None,
+                ) catch { e => fail .Dhcp(e) }
+                let rep_cnt: u64 = match ver {
+                    .Authenticated { replay_detection, .. } | .AuthRequest { replay_detection, .. } => replay_detection,
+                }
+                return ExchangeReport {
+                    command: config.command.label(),
+                    target: server.text(),
+                    dry_run: false,
+                    ok: true,
+                    rtt_us: .Some(rtt_us),
+                    request: req_summary,
+                    response: .Some(summarize_v4(reply_pkt, reply_wire.view_of(), config.show_hex)),
+                    auth_verified: .Some(true),
+                    auth_replay: .Some(rep_cnt),
+                }
+            },
+            .Err(.Dhcp(.Timeout)) => {
+                let label: str = if config.command is .Decline { "DHCPDECLINE" } else { "DHCPRELEASE" }
+                return ExchangeReport {
+                    command: config.command.label(),
+                    target: server.text(),
+                    dry_run: false,
+                    ok: true,
+                    rtt_us: .Some(rtt_us),
+                    note: .Some("${label} sent with RFC 3118 signature (RFC 2131 servers do not send a reply)"),
+                    request: req_summary,
+                }
+            },
+            .Err(e) => fail e,
+        }
+    }
+
+    let (reply_pkt, reply_wire) = exchange_v4_raw_udp(fd, server, req_wire.view_of(), req_pkt.xid, config.timeout_ms)?
+    let ver: net.dhcp.VerifiedDelayedAuthV4 = net.dhcp.verify_v4_delayed_auth(
+        reply_wire.view_of(), key_id, secret.view_of(), .None,
+    ) catch { e => fail .Dhcp(e) }
+    let rep_cnt: u64 = match ver {
+        .Authenticated { replay_detection, .. } | .AuthRequest { replay_detection, .. } => replay_detection,
+    }
+    let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
+    let resp_summary: PacketSummary = summarize_v4(reply_pkt, reply_wire.view_of(), config.show_hex)
+    let lease_opt: Option<LeaseV4Summary> = if (config.command is .Renew | .Rebind) && reply_pkt.message_type() is .Some(.Ack) {
+        .Some(lease_v4_summary(net.dhcp.extract_lease_v4(reply_pkt)))
+    } else {
+        .None
+    }
+    ExchangeReport {
+        command: config.command.label(),
+        target: server.text(),
+        dry_run: false,
+        ok: is_positive_v4_reply(config.command, reply_pkt),
+        rtt_us: .Some(rtt_us),
+        lease_v4: lease_opt,
+        request: req_summary,
+        response: .Some(resp_summary),
+        auth_verified: .Some(true),
+        auth_replay: .Some(rep_cnt),
+    }
+}
+
+/// Executes a parsed [[CliConfig]] (dry-run preview or live DHCPv4/v6 UDP/TCP exchange).
 pub fn execute(
     config: CliConfig,
-) -> ExchangeReport needs { std.sys.Dns, std.sys.Random, std.sys.Clock, net.dhcp.Dhcp } fails { Error } {
+) -> ExchangeReport needs { std.sys.Env, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, net.dhcp.Dhcp } fails { Error } {
     let server: std.sys.SocketAddr = resolve_target(
         config.target,
         config.command.default_port(),
         config.port_override,
     )?
+
+    if config.command is .BulkLeaseQuery {
+        return execute_bulk_v4(config, server)?
+    }
+    if config.command is .V6BulkLeaseQuery {
+        return execute_bulk_v6(config, server)?
+    }
 
     if config.command.is_v6() {
         let req_msg: net.dhcp.V6Message = build_v6_message(config)?
@@ -530,14 +1415,23 @@ pub fn execute(
         let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
         let resp_wire: Vec<u8> = net.dhcp.encode_v6(reply_msg) catch { e => fail .Dhcp(e) }
         let resp_summary: PacketSummary = summarize_v6(reply_msg, resp_wire.view_of(), config.show_hex)
-        let inner: net.dhcp.V6Message = net.dhcp.unwrap_v6_inner(reply_msg) catch { e => fail .Dhcp(e) }
-        let ok: bool = inner is .ClientServer { msg_type: .Advertise | .Reply, .. }
+        let ok: bool = is_positive_v6_reply(config.command, reply_msg)
+        let lease_opt: Option<LeaseV6Summary> = if ok && (config.command is .V6Renew | .V6Rebind) {
+            if (try net.dhcp.extract_lease_v6(reply_msg)).ok() is .Some(l6) {
+                .Some(lease_v6_summary(l6))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
         return ExchangeReport {
             command: config.command.label(),
             target: server.text(),
             dry_run: false,
             ok,
             rtt_us: .Some(rtt_us),
+            lease_v6: lease_opt,
             request: req_summary,
             response: .Some(resp_summary),
         }
@@ -545,6 +1439,10 @@ pub fn execute(
 
     // DHCPv4 path
     let req_pkt: net.dhcp.V4Packet = build_v4_packet(config)?
+    if config.auth_key_id is .Some(key_id) {
+        return execute_v4_authenticated(config, server, req_pkt, key_id)?
+    }
+
     let req_wire: Vec<u8> = net.dhcp.encode_v4(req_pkt) catch { e => fail .Dhcp(e) }
     let req_summary: PacketSummary = summarize_v4(req_pkt, req_wire.view_of(), config.show_hex)
 
@@ -578,8 +1476,8 @@ pub fn execute(
         }
     }
 
-    // RFC 2131 DHCPRELEASE has no server reply; fire via exchange_v4 only if not Release, or handle timeout gracefully.
-    if config.command is .Release {
+    // RFC 2131 DHCPRELEASE / DHCPDECLINE have no server reply; handle timeout gracefully.
+    if config.command is .Release | .Decline {
         let res = try net.dhcp.Dhcp.exchange_v4(server, req_pkt, 200u32)
         let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
         match res {
@@ -595,14 +1493,17 @@ pub fn execute(
                     response: .Some(summarize_v4(reply, rw.view_of(), config.show_hex)),
                 }
             },
-            .Err(.Timeout) => return ExchangeReport {
-                command: config.command.label(),
-                target: server.text(),
-                dry_run: false,
-                ok: true,
-                rtt_us: .Some(rtt_us),
-                note: .Some("DHCPRELEASE sent (RFC 2131 servers do not send a reply)"),
-                request: req_summary,
+            .Err(.Timeout) => {
+                let label: str = if config.command is .Decline { "DHCPDECLINE" } else { "DHCPRELEASE" }
+                return ExchangeReport {
+                    command: config.command.label(),
+                    target: server.text(),
+                    dry_run: false,
+                    ok: true,
+                    rtt_us: .Some(rtt_us),
+                    note: .Some("${label} sent (RFC 2131 servers do not send a reply)"),
+                    request: req_summary,
+                }
             },
             .Err(e) => fail .Dhcp(e),
         }
@@ -614,12 +1515,18 @@ pub fn execute(
     let rtt_us: u64 = (std.sys.Clock.now() - started_ns) / 1000u64
     let resp_wire: Vec<u8> = net.dhcp.encode_v4(reply_pkt) catch { e => fail .Dhcp(e) }
     let resp_summary: PacketSummary = summarize_v4(reply_pkt, resp_wire.view_of(), config.show_hex)
+    let lease_opt: Option<LeaseV4Summary> = if (config.command is .Renew | .Rebind) && reply_pkt.message_type() is .Some(.Ack) {
+        .Some(lease_v4_summary(net.dhcp.extract_lease_v4(reply_pkt)))
+    } else {
+        .None
+    }
     ExchangeReport {
         command: config.command.label(),
         target: server.text(),
         dry_run: false,
         ok: is_positive_v4_reply(config.command, reply_pkt),
         rtt_us: .Some(rtt_us),
+        lease_v4: lease_opt,
         request: req_summary,
         response: .Some(resp_summary),
     }

@@ -1,4 +1,4 @@
-/// RFC 5880/5881/5883 BFD control session probe and packet decoder (`bfdcli`).
+/// RFC 5880/5881/5883/7880/7881 BFD, Seamless BFD (S-BFD), and BFD Echo CLI (`bfdcli`).
 namespace bfdcli
 
 pub const EXIT_OK: u8 = 0
@@ -6,16 +6,26 @@ pub const EXIT_USAGE: u8 = 1
 pub const EXIT_DOWN: u8 = 2
 pub const EXIT_NETWORK: u8 = 3
 
+pub const DEFAULT_AUTH_SECRET_ENV: str = "BFD_AUTH_SECRET"
+
+priv const MAX_INTERVAL_MS: u32 = 4_294_967
 priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
 
 @derive(std.Eq, std.Show, Copy)
-pub enum Command { Probe, Decode, Help }
+pub enum Command { Probe, Sbfd, Reflector, Echo, Decode, Help }
 
 @derive(std.Eq, std.Show, Copy)
 pub enum OutputFormat { Text, Json }
 
 @derive(std.Eq, std.Show, Copy)
 pub enum RunMode { Live, DryRun }
+
+@derive(std.Eq, std.Show)
+pub enum SecretSource {
+    DefaultEnv,
+    Inline(str),
+    EnvVar(str),
+}
 
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -29,15 +39,25 @@ pub enum Error {
 pub struct CliConfig {
     pub command: Command,
     pub target: str = "",
+    pub listen_ip: str = "0.0.0.0",
     pub port_override: Option<u16> = .None,
     pub multihop: bool = false,
     pub bind_port: u16 = 0,
     pub local_disc: Option<u32> = .None,
+    pub remote_disc: Option<u32> = .None,
     pub min_tx_ms: u32 = 300,
     pub min_rx_ms: u32 = 300,
     pub detect_mult: u8 = 3,
+    pub admin_down: bool = false,
     pub max_packets: u64 = 5,
     pub timeout_ms: u32 = 2000,
+    pub auth_type: Option<net.bfd.AuthType> = .None,
+    pub auth_key_id: u8 = 1,
+    pub auth_secret: SecretSource = .DefaultEnv,
+    pub auth_seq: Option<u32> = .None,
+    pub echo_mode: bool = false,
+    pub echo_seq: u32 = 1,
+    pub echo_payload: str = "",
     pub decode_hex: str = "",
     pub show_hex: bool = false,
     pub run_mode: RunMode = .Live,
@@ -56,6 +76,26 @@ pub struct PacketView {
     pub desired_min_tx_us: u32,
     pub required_min_rx_us: u32,
     @std.Json(omit_empty)
+    pub auth_type: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub auth_key_id: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub auth_seq: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub auth_verified: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub hex: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct EchoView {
+    pub discriminator: str,
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub payload_len: u64,
+    @std.Json(omit_empty)
+    pub payload_hex: Option<str> = .None,
+    @std.Json(omit_empty)
     pub hex: Option<str> = .None,
 }
 
@@ -72,7 +112,15 @@ pub struct BfdReport {
     pub packets_sent: u64 = 0,
     pub packets_received: u64 = 0,
     @std.Json(omit_empty)
+    pub rtt_us: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub auth_verified: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub auth_errors: Option<u64> = .None,
+    @std.Json(omit_empty)
     pub last_packet: Option<PacketView> = .None,
+    @std.Json(omit_empty)
+    pub echo_packet: Option<EchoView> = .None,
 }
 
 pub fn ascii_lower(text: str) -> str {
@@ -133,7 +181,49 @@ priv fn diag_label(d: net.bfd.Diag) -> str {
     if s.starts_with("Diag.") { s[5..s.len()].clone() } else { s }
 }
 
-pub fn packet_to_view(pkt: net.bfd.ControlPacket, wire: [u8], include_hex: bool) -> PacketView {
+priv fn auth_type_label(at: net.bfd.AuthType) -> str {
+    match at {
+        .SimplePassword => "simple",
+        .KeyedMd5 => "md5",
+        .MeticulousKeyedMd5 => "meticulous-md5",
+        .KeyedSha1 => "sha1",
+        .MeticulousKeyedSha1 => "meticulous-sha1",
+    }
+}
+
+priv fn is_meticulous_auth(at: net.bfd.AuthType) -> bool {
+    at is .MeticulousKeyedMd5 | .MeticulousKeyedSha1
+}
+
+priv fn parse_auth_type(raw: str) -> net.bfd.AuthType fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "simple" | "simple-password" => .SimplePassword,
+        "md5" | "keyed-md5" => .KeyedMd5,
+        "meticulous-md5" | "meticulous-keyed-md5" => .MeticulousKeyedMd5,
+        "sha1" | "keyed-sha1" => .KeyedSha1,
+        "meticulous-sha1" | "meticulous-keyed-sha1" => .MeticulousKeyedSha1,
+        _ => fail .Usage("invalid --auth '${raw}' (expected simple|md5|meticulous-md5|sha1|meticulous-sha1)"),
+    }
+}
+
+priv fn auth_summary(auth: Option<net.bfd.Auth>) -> (Option<str>, Option<u8>, Option<u32>) {
+    match auth {
+        .None => (.None, .None, .None),
+        .Some(.SimplePassword { key_id, .. }) => (.Some("simple"), .Some(key_id), .None),
+        .Some(.KeyedMd5 { key_id, seq, .. }) => (.Some("md5"), .Some(key_id), .Some(seq)),
+        .Some(.MeticulousKeyedMd5 { key_id, seq, .. }) => (.Some("meticulous-md5"), .Some(key_id), .Some(seq)),
+        .Some(.KeyedSha1 { key_id, seq, .. }) => (.Some("sha1"), .Some(key_id), .Some(seq)),
+        .Some(.MeticulousKeyedSha1 { key_id, seq, .. }) => (.Some("meticulous-sha1"), .Some(key_id), .Some(seq)),
+        .Some(.Unknown { auth_type, .. }) => (.Some("unknown(${auth_type})"), .None, .None),
+    }
+}
+
+pub fn packet_to_view_verified(
+    pkt: net.bfd.ControlPacket,
+    wire: [u8],
+    include_hex: bool,
+    auth_verified: Option<bool>,
+) -> PacketView {
     let fl: Vec<str> = []
     if pkt.poll { fl.push("P") }
     if pkt.final_bit { fl.push("F") }
@@ -141,6 +231,7 @@ pub fn packet_to_view(pkt: net.bfd.ControlPacket, wire: [u8], include_hex: bool)
     if pkt.auth is .Some(_) { fl.push("A") }
     if pkt.demand { fl.push("D") }
     if pkt.multipoint { fl.push("M") }
+    let (auth_type, auth_key_id, auth_seq) = auth_summary(pkt.auth)
     PacketView {
         version: pkt.version,
         state: state_label(pkt.state),
@@ -151,6 +242,25 @@ pub fn packet_to_view(pkt: net.bfd.ControlPacket, wire: [u8], include_hex: bool)
         your_disc: format_u32_hex(pkt.your_discriminator),
         desired_min_tx_us: pkt.desired_min_tx_us,
         required_min_rx_us: pkt.required_min_rx_us,
+        auth_type,
+        auth_key_id,
+        auth_seq,
+        auth_verified,
+        hex: if include_hex { .Some(hex_encode(wire)) } else { .None },
+    }
+}
+
+pub fn packet_to_view(pkt: net.bfd.ControlPacket, wire: [u8], include_hex: bool) -> PacketView {
+    packet_to_view_verified(pkt, wire, include_hex, .None)
+}
+
+pub fn echo_to_view(pkt: net.bfd.EchoPacket, wire: [u8], include_hex: bool) -> EchoView {
+    EchoView {
+        discriminator: format_u32_hex(pkt.discriminator),
+        seq: pkt.seq,
+        timestamp_us: pkt.timestamp_us,
+        payload_len: pkt.payload.len(),
+        payload_hex: if pkt.payload.len() > 0 { .Some(hex_encode(pkt.payload.view_of())) } else { .None },
         hex: if include_hex { .Some(hex_encode(wire)) } else { .None },
     }
 }
@@ -161,7 +271,23 @@ priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
 }
 
 priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
-    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+    let clean: str = raw.trim()
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let digits: str = clean[2..clean.len()].clone()
+        if digits.len() == 0 || digits.len() > 8 {
+            fail .Usage("invalid hex integer for ${flag}: '${raw}'")
+        }
+        let acc: u64 = 0
+        for i in 0..digits.len() {
+            let .Some(n) = parse_hex_nibble(digits.byte(i)) else {
+                fail .Usage("invalid hex integer for ${flag}: '${raw}'")
+            }
+            acc = (acc << 4u64) | n.to_u64()
+        }
+        if acc > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
+        return acc.to_u32()
+    }
+    let n: u64 = std.num.parse_u64(clean) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
     }
     if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
@@ -172,19 +298,32 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
     let command: Command = match ascii_lower(args[0]) {
         "probe" | "ping" => .Probe,
+        "sbfd" => .Sbfd,
+        "reflector" => .Reflector,
+        "echo" => .Echo,
         "decode" => .Decode,
         "help" | "-h" | "--help" => return CliConfig { command: .Help },
-        _ => fail .Usage("unknown command '${args[0]}' (expected probe, decode, help)"),
+        _ => fail .Usage("unknown command '${args[0]}' (expected probe, sbfd, reflector, echo, decode, help)"),
     }
     let config: CliConfig = CliConfig { command }
+    let count_set: bool = false
+    let timeout_set: bool = false
+    let min_rx_set: bool = false
+    let key_id_set: bool = false
+
     let i: u64 = 1
     while i < args.len() {
         let tok: str = args[i]
         if tok == "-h" || tok == "--help" { return CliConfig { command: .Help } }
         else if tok == "--multihop" { config.multihop = true; i += 1 }
+        else if tok == "--admin-down" { config.admin_down = true; i += 1 }
+        else if tok == "--echo" { config.echo_mode = true; i += 1 }
+        else if tok == "--listen" { config.listen_ip = take_val(args, i, tok)?; i += 2 }
         else if tok == "--port" {
             let p: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
-            if p == 0u32 || p > 65535u32 { fail .Usage("--port must be 1..65535") }
+            if p > 65535u32 || (!(command is .Reflector) && p == 0u32) {
+                fail .Usage("--port must be 1..65535")
+            }
             config.port_override = .Some(p.to_u16()); i += 2
         }
         else if tok == "--bind-port" {
@@ -192,16 +331,65 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             if p > 65535u32 { fail .Usage("--bind-port must be 0..65535") }
             config.bind_port = p.to_u16(); i += 2
         }
-        else if tok == "--my-disc" { config.local_disc = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?); i += 2 }
-        else if tok == "--min-tx-ms" { config.min_tx_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
-        else if tok == "--min-rx-ms" { config.min_rx_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--my-disc" {
+            let d: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if d == 0u32 { fail .Usage("--my-disc must be non-zero") }
+            config.local_disc = .Some(d); i += 2
+        }
+        else if tok == "--remote-disc" {
+            let d: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if d == 0u32 { fail .Usage("--remote-disc must be non-zero") }
+            config.remote_disc = .Some(d); i += 2
+        }
+        else if tok == "--min-tx-ms" {
+            let v: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if v > MAX_INTERVAL_MS { fail .Usage("--min-tx-ms exceeds maximum (${MAX_INTERVAL_MS})") }
+            config.min_tx_ms = v; i += 2
+        }
+        else if tok == "--min-rx-ms" {
+            let v: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if v > MAX_INTERVAL_MS { fail .Usage("--min-rx-ms exceeds maximum (${MAX_INTERVAL_MS})") }
+            config.min_rx_ms = v; min_rx_set = true; i += 2
+        }
         else if tok == "--mult" {
             let m: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
             if m == 0u32 || m > 255u32 { fail .Usage("--mult must be 1..255") }
             config.detect_mult = m.to_u8(); i += 2
         }
-        else if tok == "--count" { config.max_packets = parse_u32_flag(take_val(args, i, tok)?, tok)?.to_u64(); i += 2 }
-        else if tok == "--timeout-ms" { config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--count" {
+            config.max_packets = parse_u32_flag(take_val(args, i, tok)?, tok)?.to_u64()
+            count_set = true
+            i += 2
+        }
+        else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            timeout_set = true
+            i += 2
+        }
+        else if tok == "--auth" {
+            config.auth_type = .Some(parse_auth_type(take_val(args, i, tok)?)?)
+            i += 2
+        }
+        else if tok == "--key-id" {
+            let k: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if k > 255u32 { fail .Usage("--key-id must be 0..255") }
+            config.auth_key_id = k.to_u8(); key_id_set = true; i += 2
+        }
+        else if tok == "--secret" || tok == "-s" {
+            config.auth_secret = .Inline(take_val(args, i, tok)?); i += 2
+        }
+        else if tok == "--secret-env" {
+            config.auth_secret = .EnvVar(take_val(args, i, tok)?); i += 2
+        }
+        else if tok == "--auth-seq" {
+            config.auth_seq = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?); i += 2
+        }
+        else if tok == "--seq" {
+            config.echo_seq = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2
+        }
+        else if tok == "--payload" {
+            config.echo_payload = take_val(args, i, tok)?; i += 2
+        }
         else if tok == "--dry-run" { config.run_mode = .DryRun; i += 1 }
         else if tok == "--hex" { config.show_hex = true; i += 1 }
         else if tok == "--json" { config.output_format = .Json; i += 1 }
@@ -210,13 +398,43 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         else if config.target.len() == 0 { config.target = tok.clone(); i += 1 }
         else { fail .Usage("unexpected argument '${tok}'") }
     }
+
+    if config.auth_type is .None && (key_id_set || !(config.auth_secret is .DefaultEnv) || config.auth_seq is .Some(_)) {
+        fail .Usage("--key-id, --secret, --secret-env, and --auth-seq require --auth <mode>")
+    }
+    if command is .Reflector {
+        if !count_set { config.max_packets = 0 }
+        if !timeout_set { config.timeout_ms = 0 }
+        if !min_rx_set { config.min_rx_ms = 50 }
+        if config.local_disc is .None { fail .Usage("reflector requires --my-disc <u32>") }
+    }
     if command is .Probe && config.target.len() == 0 { fail .Usage("probe requires a peer host[:port]") }
-    if command is .Decode && config.decode_hex.len() == 0 { fail .Usage("decode requires a BFD packet hex string") }
+    if command is .Sbfd {
+        if config.target.len() == 0 { fail .Usage("sbfd requires a peer host[:port]") }
+        if config.remote_disc is .None { fail .Usage("sbfd requires --remote-disc <u32>") }
+    }
+    if command is .Echo {
+        if config.target.len() == 0 { fail .Usage("echo requires a peer host[:port]") }
+        if config.auth_type is .Some(_) { fail .Usage("BFD Echo packets do not support --auth") }
+    }
+    if (command is .Probe | .Sbfd | .Echo) && config.max_packets == 0u64 {
+        fail .Usage("--count must be >= 1")
+    }
+    if command is .Decode {
+        if config.decode_hex.len() == 0 { fail .Usage("decode requires a BFD packet hex string") }
+        if config.echo_mode && config.auth_type is .Some(_) {
+            fail .Usage("BFD Echo packets do not support --auth")
+        }
+    }
     config
 }
 
 priv fn resolve_peer(config: CliConfig) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let default_port: u16 = if config.multihop { net.bfd.PORT_MULTIHOP } else { net.bfd.PORT_SINGLE_HOP }
+    let default_port: u16 = match config.command {
+        .Sbfd => net.bfd.PORT_SBFD,
+        .Echo => net.bfd.PORT_ECHO,
+        _ => if config.multihop { net.bfd.PORT_MULTIHOP } else { net.bfd.PORT_SINGLE_HOP },
+    }
     if (try std.sys.SocketAddr.parse(config.target)).ok() is .Some(sa) {
         return match config.port_override { .Some(p) => sa.with_port(p), .None => sa }
     }
@@ -233,7 +451,51 @@ priv fn resolve_peer(config: CliConfig) -> std.sys.SocketAddr needs { std.sys.Dn
     }
 }
 
-priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+priv fn resolve_listen_addr(config: CliConfig) -> std.sys.SocketAddr fails { Error } {
+    if (try std.sys.SocketAddr.parse(config.listen_ip)).ok() is .Some(sa) {
+        return match config.port_override { .Some(p) => sa.with_port(p), .None => sa }
+    }
+    let port: u16 = config.port_override ?? net.bfd.PORT_SBFD
+    std.sys.SocketAddr.parse_ip(config.listen_ip, port) catch {
+        std.Malformed { .. } => fail .Usage("invalid --listen IP '${config.listen_ip}'")
+    }
+}
+
+priv fn bind_addr_for(peer: std.sys.SocketAddr, bind_port: u16) -> std.sys.SocketAddr {
+    match peer {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(bind_port),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, bind_port),
+    }
+}
+
+priv fn resolve_auth_key(config: CliConfig) -> Option<net.bfd.AuthKey> needs { std.sys.Env } fails { Error } {
+    let .Some(auth_type) = config.auth_type else { return .None }
+    let secret_text: str = match config.auth_secret {
+        .Inline(s) => {
+            if s.len() == 0 { fail .Usage("BFD auth secret must not be empty") }
+            s.clone()
+        },
+        .EnvVar(var_name) => match std.sys.Env.var(var_name) {
+            .Some(val) if val.len() > 0 => val,
+            _ => fail .Usage("environment variable '${var_name}' is unset or empty"),
+        },
+        .DefaultEnv => match std.sys.Env.var(DEFAULT_AUTH_SECRET_ENV) {
+            .Some(val) if val.len() > 0 => val,
+            _ => fail .Usage("BFD auth secret required: pass --secret, --secret-env <VAR>, or set ${DEFAULT_AUTH_SECRET_ENV}"),
+        },
+    }
+    let secret: Vec<u8> = std.bytes.of_str(secret_text)
+    let max_len: u64 = match auth_type {
+        .SimplePassword | .KeyedMd5 | .MeticulousKeyedMd5 => 16u64,
+        .KeyedSha1 | .MeticulousKeyedSha1 => 20u64,
+    }
+    if secret.len() == 0u64 || secret.len() > max_len {
+        fail .Usage("BFD auth secret for ${auth_type_label(auth_type)} must be 1..${max_len} bytes (got ${secret.len()})")
+    }
+    .Some(net.bfd.AuthKey { auth_type, key_id: config.auth_key_id, secret: move secret })
+}
+
+priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io("poll: ${e}") }
     let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
     if reg is .Err(e) {
@@ -241,34 +503,139 @@ priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { st
         fail .Io("poll reg: ${e}")
     }
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let w = try std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms.to_u64() * 1_000_000))
+    let w = try std.sys.Poll.wait(mut poller, mut evs, .Some(wait_ns))
     std.sys.Poll.close(mut poller) catch { e => fail .Io("poll close: ${e}") }
     match w { .Ok(n) => n > 0, .Err(e) => fail .Io("poll wait: ${e}") }
 }
 
-priv fn random_disc() -> u32 needs { std.sys.Random } fails { Error } {
+priv fn random_u32() -> u32 needs { std.sys.Random } fails { Error } {
     let raw: Vec<u8> = std.sys.Random.bytes(4) catch { std.os.Errno { code } => fail .Io("random: ${code}") }
     if raw.len() != 4 { return 0x1020_3040u32 }
-    let v: u32 = std.bytes.load_u32_be(raw.view_of(), 0)
+    std.bytes.load_u32_be(raw.view_of(), 0)
+}
+
+priv fn random_disc() -> u32 needs { std.sys.Random } fails { Error } {
+    let v: u32 = random_u32()?
     if v == 0u32 { 1u32 } else { v }
 }
 
-pub fn execute(
+priv fn random_sip_seed() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail .Io("random: ${code}") }
+    let seed: [u8; 16] = [0u8; 16]
+    let n: u64 = if raw.len() < 16 { raw.len() } else { 16 }
+    for i in 0..n { seed[i] = raw[i] }
+    seed
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn add_u32_wrap(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn init_tx_replay(
     config: CliConfig,
-) -> BfdReport needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
-    if config.command is .Decode {
-        let raw: Vec<u8> = hex_decode(config.decode_hex)?
-        let pkt: net.bfd.ControlPacket = net.bfd.decode_control(raw.view_of()) catch { e => fail .Bfd(e) }
-        let view: PacketView = packet_to_view(pkt, raw.view_of(), config.show_hex)
+    auth_key: Option<net.bfd.AuthKey>,
+) -> net.bfd.AuthReplayState needs { std.sys.Random } fails { Error } {
+    match auth_key {
+        .Some(k) => {
+            let seq0: u32 = match config.auth_seq { .Some(s) => s, .None => random_u32()? }
+            net.bfd.AuthReplayState.new(seq0, is_meticulous_auth(k.auth_type))
+        },
+        .None => net.bfd.AuthReplayState.new(0u32, true),
+    }
+}
+
+priv fn take_tx_seq(
+    mut tx_replay: net.bfd.AuthReplayState,
+    mut sent_first: bool,
+    force_increment: bool,
+) -> u32 {
+    if !sent_first {
+        sent_first = true
+        return tx_replay.xmit_auth_seq
+    }
+    tx_replay.next_tx_seq(force_increment)
+}
+
+priv fn encode_preview_control(
+    pkt: net.bfd.ControlPacket,
+    auth_key: Option<net.bfd.AuthKey>,
+    initial_seq: u32,
+) -> (net.bfd.ControlPacket, Vec<u8>) fails { Error } {
+    match auth_key {
+        .Some(key) => {
+            let wire: Vec<u8> = net.bfd.sign_control(pkt, key, initial_seq) catch { e => fail .Bfd(e) }
+            let dec: net.bfd.ControlPacket = net.bfd.decode_control(wire.view_of()) catch { e => fail .Bfd(e) }
+            (move dec, move wire)
+        },
+        .None => {
+            let wire: Vec<u8> = net.bfd.encode_control(pkt) catch { e => fail .Bfd(e) }
+            (pkt.clone(), move wire)
+        },
+    }
+}
+
+priv fn send_control_ep(
+    ep: net.bfd.UdpEndpoint,
+    dst: std.sys.SocketAddr,
+    pkt: net.bfd.ControlPacket,
+    auth_key: Option<net.bfd.AuthKey>,
+    mut tx_replay: net.bfd.AuthReplayState,
+    mut sent_first: bool,
+    force_increment: bool,
+) needs { std.sys.Net } fails { Error } {
+    match auth_key {
+        .Some(key) => {
+            let seq: u32 = take_tx_seq(mut tx_replay, mut sent_first, force_increment)
+            ep.send_signed_control(dst, pkt, key, seq) catch { e => fail .Bfd(e) }
+        },
+        .None => {
+            ep.send_control(dst, pkt) catch { e => fail .Bfd(e) }
+        },
+    }
+}
+
+priv fn execute_decode(config: CliConfig) -> BfdReport needs { std.sys.Env } fails { Error } {
+    let raw: Vec<u8> = hex_decode(config.decode_hex)?
+    if config.echo_mode {
+        let epkt: net.bfd.EchoPacket = net.bfd.decode_echo(raw.view_of()) catch { e => fail .Bfd(e) }
+        let ev: EchoView = echo_to_view(epkt, raw.view_of(), config.show_hex)
         return BfdReport {
             command: "decode", target: "offline", dry_run: false, ok: true,
-            final_state: view.state.clone(), tx_interval_us: pkt.desired_min_tx_us.to_u64(),
-            detect_time_us: pkt.required_min_rx_us.to_u64() * pkt.detect_mult.to_u64(),
-            last_packet: .Some(view),
+            final_state: "Echo", tx_interval_us: 0, detect_time_us: 0,
+            echo_packet: .Some(ev),
         }
     }
+    let auth_key: Option<net.bfd.AuthKey> = resolve_auth_key(config)?
+    let (pkt, verified): (net.bfd.ControlPacket, Option<bool>) = match auth_key {
+        .Some(key) => {
+            let vp: net.bfd.ControlPacket = net.bfd.verify_control(raw.view_of(), key) catch { e => fail .Bfd(e) }
+            (move vp, .Some(true))
+        },
+        .None => {
+            let dp: net.bfd.ControlPacket = net.bfd.decode_control(raw.view_of()) catch { e => fail .Bfd(e) }
+            (move dp, .None)
+        },
+    }
+    let view: PacketView = packet_to_view_verified(pkt, raw.view_of(), config.show_hex, verified)
+    BfdReport {
+        command: "decode", target: "offline", dry_run: false, ok: true,
+        final_state: view.state.clone(), tx_interval_us: pkt.desired_min_tx_us.to_u64(),
+        detect_time_us: pkt.required_min_rx_us.to_u64() * pkt.detect_mult.to_u64(),
+        auth_verified: verified,
+        last_packet: .Some(view),
+    }
+}
 
+priv fn execute_probe(
+    config: CliConfig,
+) -> BfdReport needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
     let peer: std.sys.SocketAddr = resolve_peer(config)?
+    let auth_key: Option<net.bfd.AuthKey> = resolve_auth_key(config)?
     let disc: u32 = match config.local_disc { .Some(d) => d, .None => random_disc()? }
     let scfg: net.bfd.SessionConfig = net.bfd.SessionConfig {
         local_disc: disc,
@@ -277,10 +644,11 @@ pub fn execute(
         detect_mult: config.detect_mult,
     }
     let sess: net.bfd.Session = net.bfd.Session.new(scfg)
-    let first_pkt: net.bfd.ControlPacket = sess.build_packet(.None)
-    let first_wire: Vec<u8> = net.bfd.encode_control(first_pkt) catch { e => fail .Bfd(e) }
+    let tx_replay: net.bfd.AuthReplayState = init_tx_replay(config, auth_key)?
+    let sent_first: bool = false
 
     if config.run_mode is .DryRun {
+        let (first_pkt, first_wire) = encode_preview_control(sess.build_packet(.None), auth_key, tx_replay.xmit_auth_seq)?
         let pv: PacketView = packet_to_view(first_pkt, first_wire.view_of(), config.show_hex)
         return BfdReport {
             command: "probe", target: peer.text(), dry_run: true, ok: true,
@@ -289,69 +657,410 @@ pub fn execute(
         }
     }
 
-    let bind_addr: std.sys.SocketAddr = match peer {
-        .V4 { .. } => std.sys.SocketAddr.unspecified(config.bind_port),
-        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, config.bind_port),
-    }
-    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io("bind: ${e}") }
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io("nonblock: ${e}") }
+    let ep: net.bfd.UdpEndpoint = net.bfd.UdpEndpoint.bind(bind_addr_for(peer, config.bind_port)) catch { e => fail .Bfd(e) }
+    defer net.bfd.UdpEndpoint.close(move ep)
 
     let transitions: Vec<str> = []
     let sent_count: u64 = 0
     let recv_count: u64 = 0
+    let last_rtt_us: Option<u64> = .None
+    let any_auth_ok: bool = false
+    let pending_state_change: bool = false
     let last_view: Option<PacketView> = .None
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
 
     for _ in 0..config.max_packets {
         let out_pkt: net.bfd.ControlPacket = sess.build_packet(.None)
-        let out_wire: Vec<u8> = net.bfd.encode_control(out_pkt) catch { e => fail .Bfd(e) }
-        let _ = std.sys.Net.send_to(fd, peer, out_wire.view_of()) catch { e => fail .Io("send: ${e}") }
+        let send_ns: u64 = std.perf.now_ns()
+        send_control_ep(ep, peer, out_pkt, auth_key, mut tx_replay, mut sent_first, pending_state_change)?
+        pending_state_change = false
         sent_count += 1
 
-        if !wait_readable(fd.borrow(), config.timeout_ms)? { break }
-        rx.clear()
-        let got: bool = try {
-            let _ = std.sys.Net.recv_from(fd, mut rx, 512)?
-            true
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => false,
-            e => fail .Io("recv: ${e}"),
-        }
-        if !got { continue }
-        let in_pkt: net.bfd.ControlPacket = net.bfd.decode_control(rx.view_of()) catch { e => fail .Bfd(e) }
+        let rx_opt = ep.recv_control(config.timeout_ms) catch { e => fail .Bfd(e) }
+        let .Some((_, raw_wire, in_pkt)) = rx_opt else { break }
+        let now_ns: u64 = std.perf.now_ns()
+        last_rtt_us = .Some(if now_ns >= send_ns { (now_ns - send_ns) / 1000u64 } else { 0u64 })
         recv_count += 1
-        last_view = .Some(packet_to_view(in_pkt, rx.view_of(), config.show_hex))
         let now_us: u64 = std.sys.Clock.now() / 1000u64
-        let events: Vec<net.bfd.SessionEvent> = sess.receive(in_pkt, now_us)
+
+        let events: Vec<net.bfd.SessionEvent> = match auth_key {
+            .Some(key) => {
+                let evs: Vec<net.bfd.SessionEvent> = sess.receive_authenticated(raw_wire.view_of(), key, now_us) catch {
+                    e => fail .Bfd(e)
+                }
+                any_auth_ok = true
+                evs
+            },
+            .None => sess.receive(in_pkt, now_us),
+        }
+        let ver_flag: Option<bool> = if auth_key is .Some(_) { .Some(true) } else { .None }
+        last_view = .Some(packet_to_view_verified(in_pkt, raw_wire.view_of(), config.show_hex, ver_flag))
+
         for j in 0..events.len() {
             match events[j] {
-                .StateChanged(tr) => transitions.push("${state_label(tr.from)} -> ${state_label(tr.to)} (diag=${diag_label(tr.diag)})"),
+                .StateChanged(tr) => {
+                    pending_state_change = true
+                    transitions.push("${state_label(tr.from)} -> ${state_label(tr.to)} (diag=${diag_label(tr.diag)})")
+                },
                 .Send(p) => {
-                    let pw: Vec<u8> = net.bfd.encode_control(p) catch { e => fail .Bfd(e) }
-                    let _ = std.sys.Net.send_to(fd, peer, pw.view_of()) catch { e => fail .Io("send: ${e}") }
+                    send_control_ep(ep, peer, p, auth_key, mut tx_replay, mut sent_first, pending_state_change)?
+                    pending_state_change = false
                     sent_count += 1
                 },
             }
         }
-        if sess.build_packet(.None).state is .Up {
+        if sess.state is .Up {
             // Complete the 3-way handshake so the remote peer transitions Init -> Up.
-            let up_wire: Vec<u8> = net.bfd.encode_control(sess.build_packet(.None)) catch { e => fail .Bfd(e) }
-            let _ = std.sys.Net.send_to(fd, peer, up_wire.view_of()) catch { e => fail .Io("send: ${e}") }
+            send_control_ep(ep, peer, sess.build_packet(.None), auth_key, mut tx_replay, mut sent_first, true)?
             sent_count += 1
             break
         }
     }
 
-    let final_st: net.bfd.State = sess.build_packet(.None).state
     BfdReport {
         command: "probe", target: peer.text(), dry_run: false,
-        ok: final_st is .Up,
-        final_state: state_label(final_st),
+        ok: sess.state is .Up,
+        final_state: state_label(sess.state),
         tx_interval_us: sess.tx_interval_us(),
         detect_time_us: sess.detect_time_us(),
         transitions, packets_sent: sent_count, packets_received: recv_count,
+        rtt_us: last_rtt_us,
+        auth_verified: if any_auth_ok { .Some(true) } else { .None },
         last_packet: last_view,
+    }
+}
+
+priv fn execute_sbfd(
+    config: CliConfig,
+) -> BfdReport needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let peer: std.sys.SocketAddr = resolve_peer(config)?
+    let auth_key: Option<net.bfd.AuthKey> = resolve_auth_key(config)?
+    let disc: u32 = match config.local_disc { .Some(d) => d, .None => random_disc()? }
+    let .Some(remote_disc) = config.remote_disc else { fail .Usage("sbfd requires --remote-disc <u32>") }
+    let init: net.bfd.SbfdInitiator = net.bfd.SbfdInitiator.new(
+        disc,
+        remote_disc,
+        config.min_tx_ms * 1000u32,
+        config.detect_mult,
+    )
+    let tx_replay: net.bfd.AuthReplayState = init_tx_replay(config, auth_key)?
+    let sent_first: bool = false
+
+    if config.run_mode is .DryRun {
+        let probe: net.bfd.ControlPacket = init.take_probe()
+        let (first_pkt, first_wire) = encode_preview_control(probe, auth_key, tx_replay.xmit_auth_seq)?
+        let pv: PacketView = packet_to_view(first_pkt, first_wire.view_of(), config.show_hex)
+        return BfdReport {
+            command: "sbfd", target: peer.text(), dry_run: true, ok: true,
+            final_state: state_label(init.state), tx_interval_us: init.tx_interval_us(),
+            detect_time_us: init.detect_time_us(), last_packet: .Some(pv),
+        }
+    }
+
+    let ep: net.bfd.UdpEndpoint = net.bfd.UdpEndpoint.bind(bind_addr_for(peer, config.bind_port)) catch { e => fail .Bfd(e) }
+    defer net.bfd.UdpEndpoint.close(move ep)
+
+    let transitions: Vec<str> = []
+    let sent_count: u64 = 0
+    let recv_count: u64 = 0
+    let last_rtt_us: Option<u64> = .None
+    let any_auth_ok: bool = false
+    let pending_state_change: bool = false
+    let last_view: Option<PacketView> = .None
+
+    for _ in 0..config.max_packets {
+        let probe: net.bfd.ControlPacket = init.take_probe()
+        let send_ns: u64 = std.perf.now_ns()
+        send_control_ep(ep, peer, probe, auth_key, mut tx_replay, mut sent_first, pending_state_change)?
+        pending_state_change = false
+        sent_count += 1
+
+        let rx_opt = ep.recv_control(config.timeout_ms) catch { e => fail .Bfd(e) }
+        let .Some((_, raw_wire, in_pkt)) = rx_opt else { break }
+        let now_ns: u64 = std.perf.now_ns()
+        last_rtt_us = .Some(if now_ns >= send_ns { (now_ns - send_ns) / 1000u64 } else { 0u64 })
+        recv_count += 1
+        let now_us: u64 = std.sys.Clock.now() / 1000u64
+
+        let events: Vec<net.bfd.SessionEvent> = match auth_key {
+            .Some(key) => {
+                let evs: Vec<net.bfd.SessionEvent> = init.receive_authenticated(raw_wire.view_of(), key, now_us) catch {
+                    e => fail .Bfd(e)
+                }
+                any_auth_ok = true
+                evs
+            },
+            .None => init.receive(in_pkt, now_us),
+        }
+        let ver_flag: Option<bool> = if auth_key is .Some(_) { .Some(true) } else { .None }
+        last_view = .Some(packet_to_view_verified(in_pkt, raw_wire.view_of(), config.show_hex, ver_flag))
+
+        for j in 0..events.len() {
+            match events[j] {
+                .StateChanged(tr) => {
+                    pending_state_change = true
+                    transitions.push("${state_label(tr.from)} -> ${state_label(tr.to)} (diag=${diag_label(tr.diag)})")
+                },
+                .Send(p) => {
+                    send_control_ep(ep, peer, p, auth_key, mut tx_replay, mut sent_first, pending_state_change)?
+                    pending_state_change = false
+                    sent_count += 1
+                },
+            }
+        }
+        if init.state is .Up || init.remote_admin_down { break }
+    }
+
+    BfdReport {
+        command: "sbfd", target: peer.text(), dry_run: false,
+        ok: init.state is .Up,
+        final_state: state_label(init.state),
+        tx_interval_us: init.tx_interval_us(),
+        detect_time_us: init.detect_time_us(),
+        transitions, packets_sent: sent_count, packets_received: recv_count,
+        rtt_us: last_rtt_us,
+        auth_verified: if any_auth_ok { .Some(true) } else { .None },
+        last_packet: last_view,
+    }
+}
+
+/// Runs the RFC 7880 S-BFD reflector loop on an already-bound `net.bfd.UdpEndpoint`.
+pub fn run_reflector_on(
+    ep: net.bfd.UdpEndpoint,
+    bind_label: str,
+    config: CliConfig,
+    auth_key: Option<net.bfd.AuthKey>,
+) -> BfdReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let .Some(disc) = config.local_disc else { fail .Usage("reflector requires --my-disc <u32>") }
+    let reflector: net.bfd.SbfdReflector = net.bfd.SbfdReflector {
+        local_disc: disc,
+        min_rx_us: config.min_rx_ms * 1000u32,
+        admin_down: config.admin_down,
+    }
+    let tx_replay: net.bfd.AuthReplayState = init_tx_replay(config, auth_key)?
+    let sent_first: bool = false
+    let replay_map: std.SecureMap<u32, net.bfd.AuthReplayState> = std.SecureMap.with_key(
+        std.crypto.SipKey.from_bytes(random_sip_seed()?),
+    )
+
+    let transitions: Vec<str> = []
+    let sent_count: u64 = 0
+    let recv_count: u64 = 0
+    let auth_errors: u64 = 0
+    let any_auth_ok: bool = false
+    let last_view: Option<PacketView> = .None
+
+    while config.max_packets == 0u64 || sent_count < config.max_packets {
+        let wait_ms: u32 = if config.timeout_ms == 0u32 { 1000u32 } else { config.timeout_ms }
+        let rx_opt = ep.recv_control(wait_ms) catch { e => fail .Bfd(e) }
+        let .Some((src, raw_wire, raw_pkt)) = rx_opt else {
+            if config.timeout_ms == 0u32 { continue }
+            break
+        }
+        recv_count += 1
+        let now_us: u64 = std.sys.Clock.now() / 1000u64
+
+        let req_pkt: net.bfd.ControlPacket = match auth_key {
+            .Some(key) => {
+                let replay: net.bfd.AuthReplayState = match replay_map.get_cloned(raw_pkt.my_discriminator) {
+                    .Some(r) => r,
+                    .None => net.bfd.AuthReplayState.new(0u32, is_meticulous_auth(key.auth_type)),
+                }
+                let mult: u8 = if raw_pkt.detect_mult == 0u8 { 1u8 } else { raw_pkt.detect_mult }
+                let eff_tx: u64 = max_u64(raw_pkt.desired_min_tx_us.to_u64(), reflector.min_rx_us.to_u64())
+                let detect_time_us: u64 = eff_tx * mult.to_u64()
+                let ver_res = try net.bfd.verify_control_with_replay(
+                    raw_wire.view_of(),
+                    key,
+                    mut replay,
+                    mult,
+                    now_us,
+                    detect_time_us,
+                )
+                match ver_res {
+                    .Ok(vp) => {
+                        let _ = replay_map.insert(vp.my_discriminator, replay)
+                        any_auth_ok = true
+                        vp
+                    },
+                    .Err(be) => {
+                        auth_errors += 1
+                        transitions.push("Rejected ${src.text()} (${be})")
+                        continue
+                    },
+                }
+            },
+            .None => raw_pkt,
+        }
+
+        let .Some(resp) = reflector.handle(req_pkt) else { continue }
+        match auth_key {
+            .Some(key) => {
+                let seq: u32 = take_tx_seq(mut tx_replay, mut sent_first, false)
+                ep.send_signed_control(src, resp, key, seq) catch { e => fail .Bfd(e) }
+                let (signed_pkt, signed_wire) = encode_preview_control(resp, auth_key, seq)?
+                last_view = .Some(packet_to_view_verified(signed_pkt, signed_wire.view_of(), config.show_hex, .Some(true)))
+            },
+            .None => {
+                ep.send_control(src, resp) catch { e => fail .Bfd(e) }
+                let resp_wire: Vec<u8> = net.bfd.encode_control(resp) catch { e => fail .Bfd(e) }
+                last_view = .Some(packet_to_view(resp, resp_wire.view_of(), config.show_hex))
+            },
+        }
+        sent_count += 1
+        transitions.push("Reflected ${src.text()} my=${format_u32_hex(req_pkt.my_discriminator)} -> ${state_label(resp.state)}")
+    }
+
+    let final_state: str = if reflector.admin_down {
+        "AdminDown"
+    } else if sent_count > 0 {
+        "Up"
+    } else {
+        "Down"
+    }
+    BfdReport {
+        command: "reflector",
+        target: bind_label.clone(),
+        dry_run: false,
+        ok: sent_count > 0,
+        final_state,
+        tx_interval_us: 0,
+        detect_time_us: reflector.min_rx_us.to_u64(),
+        transitions,
+        packets_sent: sent_count,
+        packets_received: recv_count,
+        auth_verified: if any_auth_ok { .Some(true) } else { .None },
+        auth_errors: if auth_errors > 0 { .Some(auth_errors) } else { .None },
+        last_packet: last_view,
+    }
+}
+
+priv fn execute_reflector(
+    config: CliConfig,
+) -> BfdReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = resolve_listen_addr(config)?
+    let auth_key: Option<net.bfd.AuthKey> = resolve_auth_key(config)?
+    let .Some(disc) = config.local_disc else { fail .Usage("reflector requires --my-disc <u32>") }
+    if config.run_mode is .DryRun {
+        let state: str = if config.admin_down { "AdminDown" } else { "Up" }
+        return BfdReport {
+            command: "reflector",
+            target: bind_addr.text(),
+            dry_run: true,
+            ok: true,
+            final_state: state,
+            tx_interval_us: 0,
+            detect_time_us: (config.min_rx_ms * 1000u32).to_u64(),
+            transitions: ["Configured S-BFD reflector disc=${format_u32_hex(disc)} min_rx=${config.min_rx_ms}ms"],
+        }
+    }
+    let ep: net.bfd.UdpEndpoint = net.bfd.UdpEndpoint.bind(bind_addr) catch { e => fail .Bfd(e) }
+    defer net.bfd.UdpEndpoint.close(move ep)
+    let bound_port: u16 = ep.local_port() catch { e => fail .Bfd(e) }
+    let label: str = bind_addr.with_port(bound_port).text()
+    run_reflector_on(ep, label, config, auth_key)?
+}
+
+priv fn execute_echo(
+    config: CliConfig,
+) -> BfdReport needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let peer: std.sys.SocketAddr = resolve_peer(config)?
+    let disc: u32 = match config.local_disc { .Some(d) => d, .None => random_disc()? }
+    let payload: Vec<u8> = if config.echo_payload.len() > 0 { std.bytes.of_str(config.echo_payload) } else { [] }
+
+    if config.run_mode is .DryRun {
+        let pkt: net.bfd.EchoPacket = net.bfd.EchoPacket {
+            discriminator: disc,
+            seq: config.echo_seq,
+            timestamp_us: std.sys.Clock.now() / 1000u64,
+            payload,
+        }
+        let wire: Vec<u8> = net.bfd.encode_echo(pkt) catch { e => fail .Bfd(e) }
+        return BfdReport {
+            command: "echo",
+            target: peer.text(),
+            dry_run: true,
+            ok: true,
+            final_state: "Echo",
+            tx_interval_us: 0,
+            detect_time_us: 0,
+            echo_packet: .Some(echo_to_view(pkt, wire.view_of(), config.show_hex)),
+        }
+    }
+
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr_for(peer, config.bind_port)) catch { e => fail .Io("bind: ${e}") }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io("nonblock: ${e}") }
+
+    let sent_count: u64 = 0
+    let recv_count: u64 = 0
+    let last_rtt_us: Option<u64> = .None
+    let last_echo: Option<EchoView> = .None
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+
+    for i in 0..config.max_packets {
+        let seq: u32 = add_u32_wrap(config.echo_seq, i.to_u32())
+        let out_pkt: net.bfd.EchoPacket = net.bfd.EchoPacket {
+            discriminator: disc,
+            seq,
+            timestamp_us: std.sys.Clock.now() / 1000u64,
+            payload: payload.clone(),
+        }
+        let out_wire: Vec<u8> = net.bfd.encode_echo(out_pkt) catch { e => fail .Bfd(e) }
+        let send_ns: u64 = std.perf.now_ns()
+        let _ = std.sys.Net.send_to(fd, peer, out_wire.view_of()) catch { e => fail .Io("send: ${e}") }
+        sent_count += 1
+
+        let deadline_ns: u64 = std.u64.saturating_add(send_ns, config.timeout_ms.to_u64() * 1_000_000)
+        loop {
+            let now_ns: u64 = std.perf.now_ns()
+            if now_ns >= deadline_ns { break }
+            if !wait_readable_ns(fd.borrow(), deadline_ns - now_ns)? { break }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(fd, mut rx, 1500)
+            match recv_res {
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+                .Err(e) => fail .Io("recv: ${e}"),
+                .Ok(_) => {},
+            }
+            let dec_res = try net.bfd.decode_echo(rx.view_of())
+            let .Ok(in_echo) = dec_res else { continue }
+            if in_echo.discriminator != disc || in_echo.seq != seq { continue }
+            let done_ns: u64 = std.perf.now_ns()
+            last_rtt_us = .Some(if done_ns >= send_ns { (done_ns - send_ns) / 1000u64 } else { 0u64 })
+            recv_count += 1
+            last_echo = .Some(echo_to_view(in_echo, rx.view_of(), config.show_hex))
+            break
+        }
+    }
+
+    BfdReport {
+        command: "echo",
+        target: peer.text(),
+        dry_run: false,
+        ok: recv_count > 0,
+        final_state: if recv_count > 0 { "Up" } else { "Down" },
+        tx_interval_us: 0,
+        detect_time_us: 0,
+        packets_sent: sent_count,
+        packets_received: recv_count,
+        rtt_us: last_rtt_us,
+        echo_packet: last_echo,
+    }
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> BfdReport needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    match config.command {
+        .Decode => execute_decode(config)?,
+        .Probe => execute_probe(config)?,
+        .Sbfd => execute_sbfd(config)?,
+        .Reflector => execute_reflector(config)?,
+        .Echo => execute_echo(config)?,
+        .Help => BfdReport {
+            command: "help", target: "", dry_run: false, ok: true,
+            final_state: "Help", tx_interval_us: 0, detect_time_us: 0,
+        },
     }
 }
 
@@ -364,25 +1073,53 @@ pub fn render_report(report: BfdReport, fmt: OutputFormat) -> str {
     }
     let out: str = ""
     if report.dry_run {
-        out.push("DRY-RUN bfd probe -> ${report.target} (not transmitted)\n")
+        out.push("DRY-RUN bfd ${report.command} -> ${report.target} (not transmitted)\n")
     } else {
         let tag: str = if report.ok { "UP" } else { "NOT-UP" }
-        out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  state=${report.final_state}  tx=${report.tx_interval_us}us  detect=${report.detect_time_us}us  (tx=${report.packets_sent} rx=${report.packets_received})\n")
+        out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  state=${report.final_state}  tx=${report.tx_interval_us}us  detect=${report.detect_time_us}us  (tx=${report.packets_sent} rx=${report.packets_received})")
+        if report.rtt_us is .Some(r) { out.push("  rtt=${r}us") }
+        out.push("\n")
+    }
+    if report.auth_errors is .Some(errs) && errs > 0 {
+        out.push("  Auth-Errors: ${errs}\n")
     }
     for i in 0..report.transitions.len() { out.push("  Transition: ${report.transitions[i]}\n") }
     if report.last_packet is .Some(pv) {
-        out.push("  Packet: v${pv.version} state=${pv.state} diag=${pv.diag} flags=[${pv.flags}] mult=${pv.detect_mult} my=${pv.my_disc} your=${pv.your_disc} min_tx=${pv.desired_min_tx_us}us min_rx=${pv.required_min_rx_us}us\n")
+        out.push("  Packet: v${pv.version} state=${pv.state} diag=${pv.diag} flags=[${pv.flags}] mult=${pv.detect_mult} my=${pv.my_disc} your=${pv.your_disc} min_tx=${pv.desired_min_tx_us}us min_rx=${pv.required_min_rx_us}us")
+        if pv.auth_type is .Some(at) {
+            out.push(" auth=${at}")
+            if pv.auth_key_id is .Some(kid) {
+                if pv.auth_seq is .Some(seq) {
+                    out.push("(kid=${kid},seq=${seq})")
+                } else {
+                    out.push("(kid=${kid})")
+                }
+            }
+            if pv.auth_verified is .Some(true) { out.push(" [verified]") }
+        }
+        out.push("\n")
         if pv.hex is .Some(h) { out.push("  Wire-Hex: ${h}\n") }
+    }
+    if report.echo_packet is .Some(ev) {
+        out.push("  Echo: disc=${ev.discriminator} seq=${ev.seq} timestamp_us=${ev.timestamp_us} payload_len=${ev.payload_len}")
+        if ev.payload_hex is .Some(ph) { out.push(" payload_hex=${ph}") }
+        out.push("\n")
+        if ev.hex is .Some(h) { out.push("  Wire-Hex: ${h}\n") }
     }
     out
 }
 
 pub fn render_help() -> str {
     let out: str = ""
-    out.push("bfdcli — RFC 5880/5881/5883 BFD control session probe & packet decoder\n\n")
+    out.push("bfdcli — RFC 5880/5881/5883/7880/7881 BFD, S-BFD & Echo probe, reflector & decoder\n\n")
     out.push("USAGE:\n")
-    out.push("  bfdcli probe <peer[:port]> [--multihop] [--min-tx-ms 300] [--min-rx-ms 300] [--mult 3] [--dry-run] [--hex] [--json]\n")
-    out.push("  bfdcli decode <hex-packet> [--json]\n")
+    out.push("  bfdcli probe <peer[:port]> [--multihop] [--port <u16>] [--bind-port <u16>] [--my-disc <u32>] [--min-tx-ms 300] [--min-rx-ms 300] [--mult 3] [--count 5] [--timeout-ms 2000] [--auth <mode>] [--key-id <u8>] [--secret <str>|--secret-env <VAR>] [--auth-seq <u32>] [--dry-run] [--hex] [--json]\n")
+    out.push("  bfdcli sbfd <peer[:port]> --remote-disc <u32> [--port 7784] [--bind-port <u16>] [--my-disc <u32>] [--min-tx-ms 300] [--mult 3] [--count 5] [--timeout-ms 2000] [--auth <mode>] [--key-id <u8>] [--secret <str>|--secret-env <VAR>] [--auth-seq <u32>] [--dry-run] [--hex] [--json]\n")
+    out.push("  bfdcli reflector [--listen 0.0.0.0] [--port 7784] --my-disc <u32> [--min-rx-ms 50] [--admin-down] [--count <n>] [--timeout-ms <ms>] [--auth <mode>] [--key-id <u8>] [--secret <str>|--secret-env <VAR>] [--auth-seq <u32>] [--dry-run] [--hex] [--json]\n")
+    out.push("  bfdcli echo <peer[:3785]> [--my-disc <u32>] [--seq 1] [--payload <str>] [--count 5] [--timeout-ms 2000] [--dry-run] [--hex] [--json]\n")
+    out.push("  bfdcli decode [--echo] <hex-packet> [--auth <mode>] [--key-id <u8>] [--secret <str>|--secret-env <VAR>] [--hex] [--json]\n\n")
+    out.push("AUTH MODES:\n")
+    out.push("  simple | md5 | meticulous-md5 | sha1 | meticulous-sha1  (default secret env: BFD_AUTH_SECRET)\n")
     out
 }
 
@@ -392,7 +1129,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
 
 pub fn run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let config: CliConfig = parse_args(args) catch {
         e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
     }

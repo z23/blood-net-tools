@@ -101,6 +101,23 @@ pub fn parse_u32_any(raw: str) -> u32 fails { Error } {
     val.to_u32()
 }
 
+/// Parses a `u64` in decimal or `0x`-prefixed hex.
+pub fn parse_u64_any(raw: str) -> u64 fails { Error } {
+    let clean: str = raw.trim()
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let bytes: Vec<u8> = hex_decode(clean)?
+        if bytes.len() == 0 || bytes.len() > 8 {
+            fail .Parse("hex u64 '${raw}' must be 1..8 bytes")
+        }
+        let acc: u64 = 0u64
+        for i in 0..bytes.len() { acc = (acc << 8u64) | bytes[i].to_u64() }
+        return acc
+    }
+    std.num.parse_u64(clean) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Parse("invalid integer '${raw}'")
+    }
+}
+
 /// Parses raw bytes as `0x...` hex or UTF-8 string bytes.
 pub fn parse_bytes_or_text(raw: str) -> Vec<u8> fails { Error } {
     let clean: str = raw.trim()
@@ -247,6 +264,61 @@ pub fn parse_raw_opt82(spec: str) -> net.dhcp.RelaySubOption fails { Error } {
     .Raw { code: code_u32.to_u8(), data }
 }
 
+/// Parses `--opt43-tlv <code>=<value>` into a DHCPv4 Option 43 [[net.dhcp.VendorTlv]].
+pub fn parse_opt43_tlv(spec: str) -> net.dhcp.VendorTlv fails { Error } {
+    let eq: u64 = spec.find("=") catch {
+        NotFound {} => fail .Parse("Option 43 TLV '${spec}' must be '<code>=<value>'")
+    }
+    let code_u32: u32 = parse_u32_any(spec[0..eq].clone())?
+    if code_u32 == 0u32 || code_u32 >= 255u32 {
+        fail .Parse("Option 43 TLV code must be 1..254, got ${code_u32}")
+    }
+    let data: Vec<u8> = parse_typed_option_bytes(spec[eq + 1..spec.len()].clone())?
+    if data.len() > 255u64 {
+        fail .Parse("Option 43 TLV ${code_u32} payload exceeds 255 bytes")
+    }
+    net.dhcp.VendorTlv { code: code_u32.to_u8(), data }
+}
+
+/// Parses an IPv6 prefix spec `<ipv6>/<len>` into a DHCPv6 [[net.dhcp.IaPrefix]].
+pub fn parse_ipv6_prefix(raw: str) -> net.dhcp.IaPrefix fails { Error } {
+    let clean: str = raw.trim()
+    let slash: u64 = clean.find("/") catch {
+        NotFound {} => fail .Parse("IPv6 prefix '${raw}' must be '<ipv6>/<len>'")
+    }
+    let addr_str: str = clean[0..slash].clone()
+    let len_str: str = clean[slash + 1..clean.len()].clone()
+    let prefix: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse(addr_str) catch {
+        std.Malformed { .. } => fail .Parse("invalid IPv6 prefix address '${addr_str}'")
+    }
+    let plen_u32: u32 = parse_u32_any(len_str)?
+    if plen_u32 > 128u32 { fail .Parse("IPv6 prefix length must be 0..128, got ${plen_u32}") }
+    net.dhcp.IaPrefix {
+        preferred_lifetime: 0u32,
+        valid_lifetime: 0u32,
+        prefix_len: plen_u32.to_u8(),
+        prefix,
+        options: [],
+    }
+}
+
+/// Parses a DHCPv6 Remote-ID spec (`<enterprise-id>:<text-or-0xhex>` or `<text-or-0xhex>` with enterprise 0).
+pub fn parse_v6_remote_id_spec(raw: str) -> (u32, Vec<u8>) fails { Error } {
+    let clean: str = raw.trim()
+    if clean.starts_with("0x") || clean.starts_with("0X") || clean.starts_with("hex:") || clean.starts_with("str:") {
+        return (0u32, parse_bytes_or_text(clean)?)
+    }
+    let colon_res = try clean.find(":")
+    if colon_res is .Ok(colon) && colon > 0 {
+        let head: str = clean[0..colon].clone()
+        if (try std.num.parse_u64(head)).ok() is .Some(pen64) && pen64 <= std.u32.MAX_U64 {
+            let data: Vec<u8> = parse_bytes_or_text(clean[colon + 1..clean.len()].clone())?
+            return (pen64.to_u32(), data)
+        }
+    }
+    (0u32, std.bytes.of_str(clean))
+}
+
 /// Parses `--v6-opt <code>=<value>` into a raw DHCPv6 option.
 pub fn parse_raw_v6_opt(spec: str) -> net.dhcp.V6Option fails { Error } {
     let eq: u64 = spec.find("=") catch {
@@ -298,7 +370,11 @@ priv fn format_relay_subopt(sub: net.dhcp.RelaySubOption) -> str {
         .ServerIdOverride(ip) => "server-id-override=${ip.text()}",
         .VrfName(vrf) => "vrf=\"${vrf}\"",
         .VpnId { oui, index } => "vpn-id=${hex_encode(oui)}:${index}",
-        .Raw { code, data } => "sub${code}=${format_bytes_smart(data.view_of())}",
+        .Raw { code, data } => if code == 12u8 {
+            "relay-id=${format_bytes_smart(data.view_of())}"
+        } else {
+            "sub${code}=${format_bytes_smart(data.view_of())}"
+        },
     }
 }
 
@@ -318,6 +394,8 @@ pub fn v4_msg_type_label(t: net.dhcp.V4MessageType) -> str {
         .LeaseUnassigned => "DHCPLEASEUNASSIGNED",
         .LeaseUnknown => "DHCPLEASEUNKNOWN",
         .LeaseActive => "DHCPLEASEACTIVE",
+        .BulkLeaseQuery => "DHCPBULKLEASEQUERY",
+        .LeaseQueryDone => "DHCPLEASEQUERYDONE",
         .Other(v) => "DHCP-Type-${v}",
     }
 }
@@ -340,11 +418,13 @@ pub fn v6_msg_type_label(t: net.dhcp.V6MessageType) -> str {
         .RelayRepl => "RELAY-REPL",
         .LeaseQuery => "LEASEQUERY",
         .LeaseQueryReply => "LEASEQUERY-REPLY",
+        .LeaseQueryData => "LEASEQUERY-DATA",
+        .LeaseQueryDone => "LEASEQUERY-DONE",
         .Other(v) => "DHCPv6-Type-${v}",
     }
 }
 
-/// Human-readable DHCPv6 status code label (RFC 8415 §21.13).
+/// Human-readable DHCPv6 status code label (RFC 8415 §21.13 / RFC 5007 / RFC 5460).
 pub fn v6_status_label(code: u16) -> str {
     match code {
         0u16 => "Success",
@@ -354,8 +434,62 @@ pub fn v6_status_label(code: u16) -> str {
         4u16 => "NotOnLink",
         5u16 => "UseMulticast",
         6u16 => "NoPrefixAvail",
+        7u16 => "UnknownQueryType",
+        8u16 => "MalformedQuery",
+        9u16 => "NotConfigured",
+        10u16 => "NotAllowed",
+        11u16 => "QueryTerminated",
         other => "Status-${other}",
     }
+}
+
+priv fn format_option43_tlvs(raw: [u8]) -> str {
+    if (try net.dhcp.decode_option43_tlvs(raw)).ok() is .Some(tlvs) && tlvs.len() > 0 {
+        let parts: Vec<str> = Vec.with_capacity(tlvs.len())
+        for i in 0..tlvs.len() {
+            parts.push("tlv${tlvs[i].code}=${format_bytes_smart(tlvs[i].data.view_of())}")
+        }
+        return std.text.join(parts, "; ")
+    }
+    format_bytes_smart(raw)
+}
+
+priv fn format_vi_vendor_opt(raw: [u8], decode_sub_tlvs: bool) -> str {
+    if (try net.dhcp.decode_vi_vendor(raw)).ok() is .Some(entries) && entries.len() > 0 {
+        let parts: Vec<str> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            let e: net.dhcp.ViVendorEntry = entries[i]
+            if decode_sub_tlvs {
+                if (try net.dhcp.decode_option43_tlvs(e.data.view_of())).ok() is .Some(sub_tlvs) && sub_tlvs.len() > 0 {
+                    let subs: Vec<str> = Vec.with_capacity(sub_tlvs.len())
+                    for j in 0..sub_tlvs.len() {
+                        subs.push("tlv${sub_tlvs[j].code}=${format_bytes_smart(sub_tlvs[j].data.view_of())}")
+                    }
+                    parts.push("pen=${e.enterprise_id} [${std.text.join(subs, "; ")}]")
+                    continue
+                }
+            }
+            parts.push("pen=${e.enterprise_id}=${format_bytes_smart(e.data.view_of())}")
+        }
+        return std.text.join(parts, "; ")
+    }
+    format_bytes_smart(raw)
+}
+
+priv fn format_auth_body(raw: [u8]) -> str {
+    if (try net.dhcp.decode_auth(raw)).ok() is .Some(auth) {
+        let base: str = "proto=${auth.protocol} alg=${auth.algorithm} rdm=${auth.rdm} replay=${auth.replay_detection}"
+        if auth.auth_info.len() == 0 {
+            return "${base} (auth-request)"
+        }
+        if auth.protocol == net.dhcp.AUTH_PROTO_DELAYED && auth.auth_info.len() == 20 {
+            let sid: u32 = std.bytes.load_u32_be(auth.auth_info.view_of(), 0)
+            let mac_hex: str = hex_encode(auth.auth_info.view_of()[4..20])
+            return "${base} secret_id=${sid} mac=0x${mac_hex}"
+        }
+        return "${base} info=0x${hex_encode(auth.auth_info.view_of())}"
+    }
+    format_bytes_smart(raw)
 }
 
 /// Formats one DHCPv4 option for display and JSON output.
@@ -369,7 +503,7 @@ pub fn format_v4_option(opt: net.dhcp.V4Option) -> FormattedOption {
         .InterfaceMtu(m) => FormattedOption { code: 26, name: "Interface-MTU", value: "${m}" },
         .BroadcastAddr(ip) => FormattedOption { code: 28, name: "Broadcast-Address", value: ip.text() },
         .NtpServers(ips) => FormattedOption { code: 42, name: "NTP-Servers", value: join_ipv4s(ips) },
-        .VendorSpecific(b) => FormattedOption { code: 43, name: "Vendor-Specific", value: format_bytes_smart(b.view_of()) },
+        .VendorSpecific(b) => FormattedOption { code: 43, name: "Vendor-Specific", value: format_option43_tlvs(b.view_of()) },
         .RequestedIp(ip) => FormattedOption { code: 50, name: "Requested-IP", value: ip.text() },
         .LeaseTime(s) => FormattedOption { code: 51, name: "IP-Address-Lease-Time", value: "${s}s" },
         .MessageType(mt) => FormattedOption { code: 53, name: "DHCP-Message-Type", value: v4_msg_type_label(mt) },
@@ -403,11 +537,40 @@ pub fn format_v4_option(opt: net.dhcp.V4Option) -> FormattedOption {
             }
             FormattedOption { code: 121, name: "Classless-Static-Routes", value: std.text.join(parts, ", ") }
         },
-        .Raw { code, data } => FormattedOption { code: code.to_u16(), name: "Option-${code}", value: format_bytes_smart(data.view_of()) },
+        .Raw { code, data } => if code == net.dhcp.OPT4_AUTH {
+            FormattedOption { code: 90, name: "Authentication", value: format_auth_body(data.view_of()) }
+        } else if code == net.dhcp.OPT4_VI_VENDOR_CLASS {
+            FormattedOption { code: 124, name: "VI-Vendor-Class", value: format_vi_vendor_opt(data.view_of(), false) }
+        } else if code == net.dhcp.OPT4_VI_VENDOR_OPTS {
+            FormattedOption { code: 125, name: "VI-Vendor-Specific", value: format_vi_vendor_opt(data.view_of(), true) }
+        } else {
+            FormattedOption { code: code.to_u16(), name: "Option-${code}", value: format_bytes_smart(data.view_of()) }
+        },
     }
 }
 
-priv fn format_v6_subopts(opts: Vec<net.dhcp.V6Option>) -> str {
+priv fn decode_v6_nested_options(raw: [u8]) -> Option<Vec<net.dhcp.V6Option>> {
+    let wrapped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + raw.len())
+    wrapped.push_bytes([7u8, 0u8, 0u8, 0u8])
+    wrapped.push_bytes(raw)
+    if (try net.dhcp.decode_v6(wrapped.view_of())).ok() is .Some(.ClientServer { options, .. }) {
+        return .Some(options)
+    }
+    .None
+}
+
+priv fn v6_lq_query_type_label(qtype: u8) -> str {
+    match qtype {
+        1u8 => "by-address",
+        2u8 => "by-clientid",
+        3u8 => "by-relay-id",
+        4u8 => "by-link-address",
+        5u8 => "by-remote-id",
+        other => "type-${other}",
+    }
+}
+
+priv fn format_v6_subopts(opts: Vec<net.dhcp.V6Option>, depth: u64) -> str {
     let parts: Vec<str> = []
     for i in 0..opts.len() {
         match opts[i] {
@@ -419,7 +582,7 @@ priv fn format_v6_subopts(opts: Vec<net.dhcp.V6Option>) -> str {
                 parts.push("status=${code} (${v6_status_label(code)})")
             },
             other => {
-                let fo: FormattedOption = format_v6_option(other)
+                let fo: FormattedOption = format_v6_option_depth(other, depth + 1)
                 parts.push("${fo.name}=${fo.value}")
             },
         }
@@ -427,13 +590,12 @@ priv fn format_v6_subopts(opts: Vec<net.dhcp.V6Option>) -> str {
     std.text.join(parts, "; ")
 }
 
-/// Formats one DHCPv6 option for display and JSON output.
-pub fn format_v6_option(opt: net.dhcp.V6Option) -> FormattedOption {
+priv fn format_v6_option_depth(opt: net.dhcp.V6Option, depth: u64) -> FormattedOption {
     match opt {
         .ClientId(d) => FormattedOption { code: 1, name: "Client-ID", value: format_duid(d) },
         .ServerId(d) => FormattedOption { code: 2, name: "Server-ID", value: format_duid(d) },
         .IaNa { iaid, t1, t2, options } => {
-            let inner: str = format_v6_subopts(options)
+            let inner: str = format_v6_subopts(options, depth)
             let suffix: str = if inner.len() > 0 { " [${inner}]" } else { "" }
             FormattedOption { code: 3, name: "IA_NA", value: "iaid=${iaid} t1=${t1}s t2=${t2}s${suffix}" }
         },
@@ -457,7 +619,7 @@ pub fn format_v6_option(opt: net.dhcp.V6Option) -> FormattedOption {
         .DnsServers(ips) => FormattedOption { code: 23, name: "DNS-Recursive-Name-Servers", value: join_ipv6s(ips) },
         .DomainSearch(list) => FormattedOption { code: 24, name: "Domain-Search-List", value: std.text.join(list, ", ") },
         .IaPd { iaid, t1, t2, options } => {
-            let inner: str = format_v6_subopts(options)
+            let inner: str = format_v6_subopts(options, depth)
             let suffix: str = if inner.len() > 0 { " [${inner}]" } else { "" }
             FormattedOption { code: 25, name: "IA_PD", value: "iaid=${iaid} t1=${t1}s t2=${t2}s${suffix}" }
         },
@@ -471,8 +633,49 @@ pub fn format_v6_option(opt: net.dhcp.V6Option) -> FormattedOption {
         } else {
             FormattedOption { code: 79, name: "Client-Link-Layer-Addr", value: "type=${link_type} 0x${hex_encode(addr.view_of())}" }
         },
-        .Raw { code, data } => FormattedOption { code, name: "Option-${code}", value: format_bytes_smart(data.view_of()) },
+        .Raw { code, data } => {
+            let raw: [u8] = data.view_of()
+            if code == net.dhcp.OPT6_AUTH {
+                FormattedOption { code: 11, name: "Authentication", value: format_auth_body(raw) }
+            } else if code == net.dhcp.OPT6_LQ_QUERY && raw.len() >= 17 {
+                let qlabel: str = v6_lq_query_type_label(raw[0])
+                let lo: [u8; 16] = [0u8; 16]
+                for k in 0..16u64 { lo[k] = raw[1 + k] }
+                let link_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(lo)
+                let tail: str = ""
+                if depth < 3 && raw.len() > 17 {
+                    if decode_v6_nested_options(raw[17..raw.len()]) is .Some(nested) && nested.len() > 0 {
+                        tail = " [${format_v6_subopts(nested, depth + 1)}]"
+                    }
+                }
+                FormattedOption { code: 44, name: "LQ-Query", value: "type=${qlabel} link=${link_ip.text()}${tail}" }
+            } else if code == net.dhcp.OPT6_CLIENT_DATA {
+                if depth < 3 {
+                    if decode_v6_nested_options(raw) is .Some(nested) && nested.len() > 0 {
+                        return FormattedOption { code: 45, name: "Client-Data", value: format_v6_subopts(nested, depth + 1) }
+                    }
+                }
+                FormattedOption { code: 45, name: "Client-Data", value: format_bytes_smart(raw) }
+            } else if code == net.dhcp.OPT6_CLT_TIME && raw.len() == 4 {
+                let secs: u32 = std.bytes.load_u32_be(raw, 0)
+                FormattedOption { code: 46, name: "CLT-Time", value: "${secs}s ago" }
+            } else if code == net.dhcp.OPT6_LQ_RELAY_DATA && raw.len() >= 16 {
+                let po: [u8; 16] = [0u8; 16]
+                for k in 0..16u64 { po[k] = raw[k] }
+                let peer_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(po)
+                FormattedOption { code: 47, name: "LQ-Relay-Data", value: "peer=${peer_ip.text()} (${raw.len() - 16}B relay-msg)" }
+            } else if code == 53u16 {
+                FormattedOption { code: 53, name: "Relay-ID", value: format_bytes_smart(raw) }
+            } else {
+                FormattedOption { code, name: "Option-${code}", value: format_bytes_smart(raw) }
+            }
+        },
     }
+}
+
+/// Formats one DHCPv6 option for display and JSON output.
+pub fn format_v6_option(opt: net.dhcp.V6Option) -> FormattedOption {
+    format_v6_option_depth(opt, 0)
 }
 
 /// Formats a `u32` as fixed-width `0x00000000` hex.
@@ -598,10 +801,13 @@ pub fn render_options_catalog(filter: str) -> str {
         "  66\tTFTP-Server-Name (string)",
         "  67\tBootfile-Name (string)",
         "  82\tRelay-Agent-Information (RFC 3046 sub-options)",
+        "  90\tAuthentication (RFC 3118 Delayed Auth HMAC-MD5)",
         "  91\tClient-Last-Transaction-Time (u32, RFC 4388 Leasequery)",
         "  92\tAssociated-IP (ipv4 list, RFC 4388 Leasequery)",
         "  119\tDomain-Search (RFC 3397 DNS-encoded)",
         "  121\tClassless-Static-Routes (RFC 3442)",
+        "  124\tV-I Vendor Class (RFC 3925 enterprise blocks)",
+        "  125\tV-I Vendor-Specific Information (RFC 3925 enterprise TLVs)",
     ]
     let opt82_rows: Vec<str> = [
         "  82.1\tAgent-Circuit-ID (--circuit-id, OLT/DSLAM/VLAN)",
@@ -610,6 +816,7 @@ pub fn render_options_catalog(filter: str) -> str {
         "  82.6\tSubscriber-ID (--subscriber-id, RFC 3993)",
         "  82.9\tVendor-Specific-Relay (RFC 4243)",
         "  82.11\tServer-Identifier-Override (--server-id-override, RFC 5107)",
+        "  82.12\tRelay-ID (--relay-id, RFC 6925 / RFC 6926 Bulk Leasequery)",
         "  82.151\tVirtual-Subnet-Selection (--vrf, RFC 6607 VRF/VPN-ID)",
     ]
     let v6_rows: Vec<str> = [
@@ -621,7 +828,8 @@ pub fn render_options_catalog(filter: str) -> str {
         "  7\tPreference (u8)",
         "  8\tElapsed-Time (1/100s)",
         "  9\tRelay-Message (inner DHCPv6 inside Relay-Forw/Repl)",
-        "  13\tStatus-Code (RFC 8415 §21.13)",
+        "  11\tAuthentication (RFC 8415 / RFC 3118)",
+        "  13\tStatus-Code (RFC 8415 §21.13 / RFC 5007 / RFC 5460)",
         "  14\tRapid-Commit (--rapid-commit)",
         "  16\tVendor-Class (enterprise-id)",
         "  17\tVendor-Specific-Info (enterprise-id sub-options)",
@@ -631,7 +839,12 @@ pub fn render_options_catalog(filter: str) -> str {
         "  25\tIA_PD (Prefix Delegation, RFC 8415)",
         "  26\tIA_PREFIX (delegated prefix + lifetimes)",
         "  31\tSNTP-Servers (ipv6 list)",
-        "  37\tRemote-ID (--v6-remote-id, RFC 4649)",
+        "  32\tInformation-Refresh-Time (u32, stateless DHCPv6)",
+        "  37\tRemote-ID (--v6-remote-id / --remote-id, RFC 4649)",
+        "  44\tLQ-Query (RFC 5007 / RFC 5460 DHCPv6 Leasequery)",
+        "  45\tClient-Data (RFC 5007 / RFC 5460 Leasequery reply record)",
+        "  46\tCLT-Time (RFC 5007 Client Last Transaction Time)",
+        "  47\tLQ-Relay-Data (RFC 5007 Relay context in Leasequery)",
         "  79\tClient-Link-Layer-Address (--client-link-mac, RFC 6939)",
     ]
 

@@ -32,19 +32,27 @@ jobs:
           done
       - run: |
           /tmp/blood-net-tools-bin/radcli    coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
+          RADIUS_SECRET=test /tmp/blood-net-tools-bin/radcli auth 198.51.100.1 -u alice -p pass --mschap2 --tcp --dry-run --hex
           /tmp/blood-net-tools-bin/dhcpcli   dora 192.0.2.50 --mac aabb.ccdd.eeff --giaddr 100.64.0.1 --circuit-id "olt01:1/1/01:100" --vrf INTERNET --dry-run
+          /tmp/blood-net-tools-bin/dhcpcli   bulk-lq 192.0.2.50 --remote-id "bng01" --dry-run --hex
           /tmp/blood-net-tools-bin/taccli    author 192.0.2.49 -u ops --cmd "show bgp summary" --dry-run --hex
+          TACACS_SECRET=test /tmp/blood-net-tools-bin/taccli enable 192.0.2.49 -u ops -p pass --dry-run --hex
           /tmp/blood-net-tools-bin/snmpcli   get 198.51.100.1 sysDescr.0 sysUpTime.0 --dry-run --hex
+          /tmp/blood-net-tools-bin/snmpcli   get 198.51.100.1 sysDescr.0 -v 3 -u ops -l noauth --dry-run --hex
           /tmp/blood-net-tools-bin/sshcli    run 198.51.100.1 --platform asr9k -u ops --no-password --dry-run "show subscriber session all summary"
-          /tmp/blood-net-tools-bin/nccli     edit-config 198.51.100.1 -u ops --target candidate --xml '<interfaces/>' --lock --validate --commit --dry-run --hex
-          /tmp/blood-net-tools-bin/rccli     merge https://198.51.100.1 ietf-interfaces:interfaces --data '{"ietf-interfaces:interfaces":{}}' --dry-run
+          /tmp/blood-net-tools-bin/nccli     get-data 198.51.100.1 -u ops --datastore operational --with-origin --dry-run --hex
+          /tmp/blood-net-tools-bin/nccli     subscribe 198.51.100.1 -u ops --stream NETCONF --dry-run --hex
+          /tmp/blood-net-tools-bin/rccli     get https://198.51.100.1 ietf-interfaces:interfaces --datastore operational --dry-run
+          /tmp/blood-net-tools-bin/rccli     subscribe https://198.51.100.1 /streams/NETCONF --last-event-id 42 --dry-run
           /tmp/blood-net-tools-bin/gnmicli   get 198.51.100.1:57400 '/interfaces/interface[name=Eth0]/state' --dry-run --hex
-          /tmp/blood-net-tools-bin/dnscli    @1.1.1.1 example.com AAAA --dnssec --dry-run --hex
+          /tmp/blood-net-tools-bin/dnscli    @1.1.1.1 example.com HTTPS --dnssec --dry-run --hex
+          /tmp/blood-net-tools-bin/dnscli    axfr @198.51.100.53 example.com --dry-run --hex
           /tmp/blood-net-tools-bin/bgpcli    decode --bgp ffffffffffffffffffffffffffffffff001304
-          /tmp/blood-net-tools-bin/bfdcli    probe 198.51.100.1 --multihop --min-tx-ms 100 --min-rx-ms 100 --dry-run --hex
-          /tmp/blood-net-tools-bin/flowcli   fields bgp
-          /tmp/blood-net-tools-bin/sflowcli  decode 0000000500000001c00002010000000000000001000003e800000000
-          /tmp/blood-net-tools-bin/syslogcli send 192.0.2.10:514 "BGP session reset" --facility local7 --severity warning --sd origin@32473:router=bng01 --dry-run --hex
+          /tmp/blood-net-tools-bin/bgpcli    rpki 198.51.100.10:3323 --dry-run --hex
+          /tmp/blood-net-tools-bin/bfdcli    sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1 --secret test --dry-run --hex
+          /tmp/blood-net-tools-bin/flowcli   fields nat
+          /tmp/blood-net-tools-bin/sflowcli  decode 0000000500000001c00002010000000000000001000003e800000000 --show-mac
+          /tmp/blood-net-tools-bin/syslogcli send 192.0.2.10:514 "BGP session reset" --tcp --framing octet --strict --sd-origin 198.51.100.1 --dry-run --hex
           /tmp/blood-net-tools-bin/nlcli     --help
           if [ "$(uname -s)" = "Linux" ]; then
             /tmp/blood-net-tools-bin/nlcli summary

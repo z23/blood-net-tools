@@ -1,0 +1,327 @@
+/// CLI argument parser and YANG Patch edit parser for `rccli`.
+namespace rccli
+
+pub fn ascii_lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = parse_u64_flag(raw, flag)?
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
+    n.to_u32()
+}
+
+priv fn parse_datastore(raw: str) -> net.restconf.NmdaDatastore fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "running" | "ietf-datastores:running" => .Running,
+        "candidate" | "ietf-datastores:candidate" => .Candidate,
+        "startup" | "ietf-datastores:startup" => .Startup,
+        "intended" | "ietf-datastores:intended" => .Intended,
+        "operational" | "ietf-datastores:operational" => .Operational,
+        _ => fail .Usage("--datastore/--ds must be running, candidate, startup, intended, or operational"),
+    }
+}
+
+priv fn parse_insert_mode(raw: str) -> net.restconf.InsertMode fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "first" => .First,
+        "last" => .Last,
+        "before" => .Before,
+        "after" => .After,
+        _ => fail .Usage("--insert must be first, last, before, or after"),
+    }
+}
+
+priv fn validate_config(config: CliConfig) fails { Error } {
+    if config.base_url.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires a base URL (e.g. https://pe1.isp.net)")
+    }
+    if config.command is .Subscribe && config.resource_path.len() == 0 {
+        fail .Usage("command 'subscribe' requires a stream path (e.g. /streams/NETCONF)")
+    }
+    if (config.command is .Get | .Head | .Options | .Create | .Replace | .Merge | .YangPatch | .Delete | .Rpc) && config.resource_path.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires a YANG resource/RPC path")
+    }
+    if config.datastore is .Some(_) {
+        if !(config.command is .Get | .Create | .Replace | .Merge | .Delete) {
+            fail .Usage("--datastore/--ds is only supported for get, create, replace, merge, and delete")
+        }
+        if config.command is .Get && config.if_none_match is .Some(_) {
+            fail .Usage("--if-none-match is not supported together with --datastore/--ds")
+        }
+    }
+    if config.insert_mode is .Some(_) || config.insert_point is .Some(_) {
+        if !(config.command is .Create | .Replace) {
+            fail .Usage("--insert and --point are only supported on create and replace")
+        }
+        let needs_point: bool = config.insert_mode is .Some(.Before) | .Some(.After)
+        if config.insert_point is .Some(_) && !needs_point {
+            fail .Usage("--point requires --insert before or --insert after")
+        }
+        if needs_point && config.insert_point is .None {
+            fail .Usage("--insert before/after requires --point <path>")
+        }
+    }
+    let has_stream_opts: bool = config.stream_filter is .Some(_)
+        || config.stream_start_time is .Some(_)
+        || config.stream_stop_time is .Some(_)
+        || config.last_event_id is .Some(_)
+        || config.event_count > 0
+    if has_stream_opts && !(config.command is .Subscribe) {
+        fail .Usage("--filter, --start-time, --stop-time, --last-event-id, and --count are only valid for subscribe")
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let command: Command = match ascii_lower(args[0]) {
+        "discover" | "host-meta" => .Discover,
+        "yang-lib" | "yang-library" => .YangLib,
+        "get" => .Get,
+        "head" => .Head,
+        "options" | "opt" => .Options,
+        "create" | "post" => .Create,
+        "replace" | "put" => .Replace,
+        "merge" | "patch" => .Merge,
+        "yang-patch" | "ypatch" => .YangPatch,
+        "delete" | "del" => .Delete,
+        "rpc" | "op" => .Rpc,
+        "subscribe" | "sub" => .Subscribe,
+        "encode-key" | "key" => .EncodeKey,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected discover, yang-lib, get, head, options, create, replace, merge, yang-patch, delete, rpc, subscribe, encode-key, help)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    if command is .EncodeKey {
+        if args.len() < 2 { fail .Usage("encode-key requires a value to percent-encode") }
+        config.resource_path = args[1].clone()
+        return config
+    }
+
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "--root" {
+            config.root = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--xml" {
+            config.encoding = .Xml
+            i += 1
+        } else if tok == "--datastore" || tok == "--ds" {
+            config.datastore = .Some(parse_datastore(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "-u" || tok == "--user" {
+            config.username = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-p" || tok == "--password" {
+            config.password_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--password-env" {
+            config.password_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--token" {
+            config.use_bearer = true
+            config.token_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--token-env" {
+            config.use_bearer = true
+            config.token_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--content" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.content_query = match v {
+                "all" => .Some(.All),
+                "config" => .Some(.Config),
+                "nonconfig" | "state" => .Some(.NonConfig),
+                _ => fail .Usage("--content must be all, config, or nonconfig"),
+            }
+            i += 2
+        } else if tok == "--depth" {
+            config.depth = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--fields" {
+            config.fields = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--with-defaults" {
+            let v: str = ascii_lower(take_val(args, i, tok)?)
+            config.with_defaults = match v {
+                "report-all" => .Some(.ReportAll),
+                "trim" => .Some(.Trim),
+                "explicit" => .Some(.Explicit),
+                "report-all-tagged" => .Some(.ReportAllTagged),
+                _ => fail .Usage("--with-defaults must be report-all, trim, explicit, or report-all-tagged"),
+            }
+            i += 2
+        } else if tok == "--insert" {
+            config.insert_mode = .Some(parse_insert_mode(take_val(args, i, tok)?)?)
+            i += 2
+        } else if tok == "--point" {
+            config.insert_point = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--if-match" {
+            config.if_match = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--if-none-match" {
+            config.if_none_match = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-d" || tok == "--data" {
+            config.body_input = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-f" || tok == "--file" {
+            config.body_input = .File(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--stdin" {
+            config.body_input = .Stdin
+            i += 1
+        } else if tok == "--patch-id" {
+            config.patch_id = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--comment" {
+            config.patch_comment = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--edit" {
+            config.patch_edits.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--filter" {
+            config.stream_filter = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--start-time" {
+            config.stream_start_time = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--stop-time" {
+            config.stream_stop_time = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--last-event-id" {
+            config.last_event_id = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--count" {
+            config.event_count = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--pretty" {
+            config.pretty_body = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'rccli help' for usage)")
+        } else if config.base_url.len() == 0 {
+            config.base_url = tok.clone()
+            i += 1
+        } else if config.resource_path.len() == 0 {
+            config.resource_path = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if config.base_url.len() > 0 && !(config.base_url.starts_with("http://") || config.base_url.starts_with("https://")) {
+        config.base_url = "https://${config.base_url}"
+    }
+    validate_config(config)?
+    config
+}
+
+priv fn find_value_separator(rest: str, encoding: net.restconf.Encoding) -> Option<u64> {
+    let len: u64 = rest.len()
+    for i in 0..len {
+        if rest.byte(i) == ':' {
+            let j: u64 = i + 1
+            while j < len && (rest.byte(j) == ' ' || rest.byte(j) == '\t') {
+                j += 1
+            }
+            if j < len {
+                let next_b: u8 = rest.byte(j)
+                let is_payload_start: bool = match encoding {
+                    .Xml => next_b == '<',
+                    .Json => next_b == '{' || next_b == '[' || next_b == '"',
+                }
+                if is_payload_start {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    (try rest.find(":")).ok()
+}
+
+priv fn parse_patch_edit(
+    idx: u64,
+    spec: str,
+    encoding: net.restconf.Encoding,
+) -> net.restconf.PatchEdit fails { Error } {
+    let c1: u64 = spec.find(":") catch {
+        NotFound {} => fail .Usage("--edit must be '<op>:<target>[:<value>]'")
+    }
+    let op_str: str = ascii_lower(spec[0..c1].trim())
+    let op: net.restconf.PatchOp = match op_str {
+        "create" => .Create,
+        "delete" => .Delete,
+        "insert" => .Insert,
+        "merge" => .Merge,
+        "move" => .Move,
+        "replace" => .Replace,
+        "remove" => .Remove,
+        _ => fail .Usage("unknown YANG Patch operation '${op_str}'"),
+    }
+    let rest: str = spec[c1 + 1..spec.len()].clone()
+    let (target, raw_val): (str, Option<str>) = if op is .Delete | .Remove | .Move {
+        (rest, .None)
+    } else {
+        match find_value_separator(rest, encoding) {
+            .Some(c2) => (rest[0..c2].clone(), .Some(rest[c2 + 1..rest.len()].clone())),
+            .None => (rest, .None),
+        }
+    }
+    let (value_json, value_xml): (Option<str>, Option<str>) = match encoding {
+        .Json => (raw_val, .None),
+        .Xml => (.None, raw_val),
+    }
+    net.restconf.PatchEdit {
+        edit_id: "e${idx + 1}",
+        operation: op,
+        target,
+        value_json,
+        value_xml,
+    }
+}
+
+pub fn build_yang_patch(config: CliConfig) -> net.restconf.YangPatch fails { Error } {
+    if config.patch_edits.len() == 0 {
+        fail .Usage("yang-patch requires at least one --edit '<op>:<target>[:<value>]'")
+    }
+    let edits: Vec<net.restconf.PatchEdit> = Vec.with_capacity(config.patch_edits.len())
+    for i in 0..config.patch_edits.len() {
+        edits.push(parse_patch_edit(i, config.patch_edits[i], config.encoding)?)
+    }
+    net.restconf.YangPatch {
+        patch_id: config.patch_id.clone(),
+        comment: config.patch_comment.clone(),
+        edits,
+    }
+}

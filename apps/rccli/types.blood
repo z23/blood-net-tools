@@ -1,0 +1,154 @@
+/// Types and exit codes for `rccli` (RFC 8040 RESTCONF, RFC 8072 YANG Patch, RFC 8527 NMDA, SSE).
+namespace rccli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_PROTOCOL: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Discover,
+    YangLib,
+    Get,
+    Head,
+    Options,
+    Create,
+    Replace,
+    Merge,
+    YangPatch,
+    Delete,
+    Rpc,
+    Subscribe,
+    EncodeKey,
+    Help,
+}
+
+pub fn Command.label(command: Command) -> str {
+    match command {
+        .Discover => "discover",
+        .YangLib => "yang-lib",
+        .Get => "get",
+        .Head => "head",
+        .Options => "options",
+        .Create => "create",
+        .Replace => "replace",
+        .Merge => "merge",
+        .YangPatch => "yang-patch",
+        .Delete => "delete",
+        .Rpc => "rpc",
+        .Subscribe => "subscribe",
+        .EncodeKey => "encode-key",
+        .Help => "help",
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode { Live, DryRun }
+
+@derive(std.Eq, std.Show)
+pub enum SecretSource { DefaultEnv, EnvVar(str), Inline(str) }
+
+@derive(std.Eq, std.Show)
+pub enum BodyInput { None, Inline(str), File(str), Stdin }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Restconf(net.restconf.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command,
+    pub base_url: str = "",
+    pub resource_path: str = "",
+    pub root: str = "/restconf",
+    pub encoding: net.restconf.Encoding = .Json,
+    pub datastore: Option<net.restconf.NmdaDatastore> = .None,
+    pub username: Option<str> = .None,
+    pub password_source: SecretSource = .DefaultEnv,
+    pub token_source: SecretSource = .DefaultEnv,
+    pub use_bearer: bool = false,
+    pub content_query: Option<net.restconf.ContentQuery> = .None,
+    pub depth: Option<u32> = .None,
+    pub fields: Option<str> = .None,
+    pub with_defaults: Option<net.restconf.WithDefaults> = .None,
+    pub insert_mode: Option<net.restconf.InsertMode> = .None,
+    pub insert_point: Option<str> = .None,
+    pub if_match: Option<str> = .None,
+    pub if_none_match: Option<str> = .None,
+    pub body_input: BodyInput = .None,
+    pub patch_id: str = "patch-1",
+    pub patch_comment: Option<str> = .None,
+    pub patch_edits: Vec<str> = [],
+    pub stream_filter: Option<str> = .None,
+    pub stream_start_time: Option<str> = .None,
+    pub stream_stop_time: Option<str> = .None,
+    pub last_event_id: Option<str> = .None,
+    pub event_count: u64 = 0,
+    pub timeout_ms: u32 = 15_000,
+    pub pretty_body: bool = false,
+    pub run_mode: RunMode = .Live,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RestconfErrorRow {
+    pub error_type: str,
+    pub error_tag: str,
+    @std.Json(omit_empty)
+    pub error_app_tag: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub error_path: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub error_message: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ExchangeReport {
+    pub command: str,
+    pub method: str,
+    pub url: str,
+    pub media_type: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub datastore: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub last_event_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub status: Option<u16> = .None,
+    @std.Json(omit_empty)
+    pub etag: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub last_modified: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub content_type: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub allow: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub location: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub rtt_us: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub request_body: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub body: Option<str> = .None,
+    pub errors: Vec<RestconfErrorRow> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SseEventRow {
+    @std.Json(omit_empty)
+    pub id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub event: Option<str> = .None,
+    pub data: str,
+    @std.Json(omit_empty)
+    pub retry_ms: Option<u64> = .None,
+}

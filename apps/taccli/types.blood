@@ -11,17 +11,22 @@ pub const EXIT_NETWORK: u8 = 3
 @derive(std.Eq, std.Show, Copy)
 pub enum Command {
     Authen,
+    Enable,
+    Chpass,
     Author,
     Acct,
     Check,
     Help,
 }
 
-/// TACACS+ authentication flow (`ASCII` interactive vs single-round `PAP`).
+/// TACACS+ authentication flow (`ASCII` interactive or single-round `PAP`/`CHAP`/`MS-CHAP`/`MS-CHAPv2`).
 @derive(std.Eq, std.Show, Copy)
 pub enum AuthProtocol {
     Ascii,
     Pap,
+    Chap,
+    MsChap,
+    MsChapV2,
 }
 
 /// Output format for `taccli`.
@@ -73,8 +78,11 @@ pub struct CliConfig {
     pub timeout_ms: u32 = 5000,
     pub secret_source: SecretSource = .DefaultEnv,
     pub allow_unencrypted: bool = false,
+    pub single_connect: bool = false,
+    pub check_acct: bool = false,
     pub username: str = "",
     pub password_source: PasswordSource = .None,
+    pub new_password_source: PasswordSource = .None,
     pub auth_protocol: AuthProtocol = .Ascii,
     pub priv_lvl: Option<u8> = .None,
     pub tty: str = "tty0",
@@ -92,6 +100,14 @@ pub struct CliConfig {
     pub output_format: OutputFormat = .Text,
     pub show_hex: bool = false,
     pub show_request: bool = false,
+}
+
+/// Structured RFC 8907 §8 AV-pair (`key=value` mandatory or `key*value` optional) for JSON/text output.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AvPairEntry {
+    pub key: str,
+    pub value: str,
+    pub mandatory: bool,
 }
 
 /// Wire preview of one TACACS+ request packet.
@@ -114,7 +130,7 @@ pub struct RequestPreview {
     pub wire_hex: Option<str> = .None,
 }
 
-/// Result of one TACACS+ step (authen, author, or acct).
+/// Result of one TACACS+ step (authen, enable, chpass, author, or acct).
 @derive(std.Eq, std.Show, std.Json)
 pub struct StepResult {
     pub phase: str,
@@ -126,6 +142,15 @@ pub struct StepResult {
     @std.Json(omit_empty)
     pub data: Option<str> = .None,
     pub args: Vec<str> = [],
+    pub effective_args: Vec<AvPairEntry> = [],
+}
+
+/// Outcome returned by [[TacacsSession]] for one complete exchange.
+@derive(std.Eq, std.Show)
+pub struct ExchangeOutcome {
+    pub steps: Vec<StepResult> = [],
+    pub ok: bool,
+    pub single_connect: bool = false,
 }
 
 /// Complete report for one `taccli` invocation.
@@ -135,6 +160,7 @@ pub struct ExchangeReport {
     pub target: str,
     pub dry_run: bool,
     pub ok: bool,
+    pub single_connect: bool = false,
     pub request: RequestPreview,
     pub steps: Vec<StepResult> = [],
 }
@@ -143,6 +169,8 @@ pub struct ExchangeReport {
 pub fn Command.label(command: Command) -> str {
     match command {
         .Authen => "authen",
+        .Enable => "enable",
+        .Chpass => "chpass",
         .Author => "author",
         .Acct => "acct",
         .Check => "check",

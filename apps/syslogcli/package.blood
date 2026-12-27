@@ -8,7 +8,7 @@ Package {
     deps: [
         Dep {
             name: "net.syslog"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.5.0", path: "pkg/syslog" }
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.6.0", path: "pkg/syslog" }
             caps: [.Net]
         },
     ]

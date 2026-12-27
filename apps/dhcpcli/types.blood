@@ -13,13 +13,33 @@ pub enum Command {
     Discover,
     Dora,
     Request,
+    Renew,
+    Rebind,
     Release,
+    Decline,
     Inform,
     LeaseQuery,
+    BulkLeaseQuery,
     Solicit,
     Sarr,
+    V6Renew,
+    V6Rebind,
+    V6Release,
+    V6Confirm,
+    V6Decline,
+    V6Info,
+    V6LeaseQuery,
+    V6BulkLeaseQuery,
     Options,
     Help,
+}
+
+/// Source for the RFC 3118 DHCPv4 Delayed Authentication shared secret.
+@derive(std.Eq, std.Show)
+pub enum SecretSource {
+    DefaultEnv,
+    Inline(str),
+    EnvVar(str),
 }
 
 /// Output format for `dhcpcli`.
@@ -67,9 +87,24 @@ pub struct CliConfig {
     pub client_id: Option<Vec<u8>> = .None,
     pub prl: Vec<u8> = [],
     pub relay_suboptions: Vec<net.dhcp.RelaySubOption> = [],
+    pub opt43_tlvs: Vec<net.dhcp.VendorTlv> = [],
     pub extra_v4_options: Vec<net.dhcp.V4Option> = [],
+    // RFC 3118 Delayed Authentication (DHCPv4)
+    pub auth_key_id: Option<u32> = .None,
+    pub auth_secret_source: SecretSource = .DefaultEnv,
+    pub auth_replay: Option<u64> = .None,
+    // Bulk Leasequery controls (RFC 6926 / RFC 5460)
+    pub max_leases: Option<u64> = .None,
+    pub max_buffer: u64 = net.dhcp.DEFAULT_BULK_MAX_BUF,
     // DHCPv6 options
     pub duid: Option<net.dhcp.Duid> = .None,
+    pub server_duid: Option<net.dhcp.Duid> = .None,
+    pub requestor_duid: Option<net.dhcp.Duid> = .None,
+    pub query_ipv6: Option<std.sys.Ipv6Addr> = .None,
+    pub lq_link: Option<std.sys.Ipv6Addr> = .None,
+    pub v6_ia_addrs: Vec<std.sys.Ipv6Addr> = [],
+    pub v6_ia_prefixes: Vec<net.dhcp.IaPrefix> = [],
+    pub v6_relay_id: Option<Vec<u8>> = .None,
     pub use_ia_na: bool = true,
     pub ia_na_id: u32 = 1u32,
     pub use_ia_pd: bool = true,
@@ -182,14 +217,20 @@ pub struct ExchangeReport {
     pub request: PacketSummary,
     @std.Json(omit_empty)
     pub response: Option<PacketSummary> = .None,
+    @std.Json(omit_empty)
+    pub responses: Option<Vec<PacketSummary>> = .None,
+    @std.Json(omit_empty)
+    pub auth_verified: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub auth_replay: Option<u64> = .None,
 }
 
 /// Returns `true` for DHCPv6 subcommands.
 pub fn Command.is_v6(command: Command) -> bool {
-    command is .Solicit | .Sarr
+    command is .Solicit | .Sarr | .V6Renew | .V6Rebind | .V6Release | .V6Confirm | .V6Decline | .V6Info | .V6LeaseQuery | .V6BulkLeaseQuery
 }
 
-/// Default UDP server port (`67` for DHCPv4, `547` for DHCPv6).
+/// Default server port (`67` for DHCPv4, `547` for DHCPv6).
 pub fn Command.default_port(command: Command) -> u16 {
     if command.is_v6() { net.dhcp.PORT_V6_SERVER } else { net.dhcp.PORT_V4_SERVER }
 }
@@ -200,11 +241,23 @@ pub fn Command.label(command: Command) -> str {
         .Discover => "discover",
         .Dora => "dora",
         .Request => "request",
+        .Renew => "renew",
+        .Rebind => "rebind",
         .Release => "release",
+        .Decline => "decline",
         .Inform => "inform",
         .LeaseQuery => "leasequery",
+        .BulkLeaseQuery => "bulk-lq",
         .Solicit => "solicit",
         .Sarr => "sarr",
+        .V6Renew => "v6-renew",
+        .V6Rebind => "v6-rebind",
+        .V6Release => "v6-release",
+        .V6Confirm => "v6-confirm",
+        .V6Decline => "v6-decline",
+        .V6Info => "v6-info",
+        .V6LeaseQuery => "v6-lq",
+        .V6BulkLeaseQuery => "v6-bulk-lq",
         .Options => "options",
         .Help => "help",
     }

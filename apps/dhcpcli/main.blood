@@ -10,7 +10,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
 /// Testable CLI driver accepting explicit `args` and returning the process exit code.
 pub fn run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Random, std.sys.Clock, net.dhcp.Dhcp } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, net.dhcp.Dhcp } {
     let config: CliConfig = parse_args(args) catch {
         e => {
             std.sys.Stdio.eprintln(format_error(e))

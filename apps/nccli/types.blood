@@ -12,6 +12,13 @@ pub enum Command {
     Get,
     GetConfig,
     EditConfig,
+    GetData,
+    EditData,
+    Subscribe,
+    CopyConfig,
+    DeleteConfig,
+    KillSession,
+    CancelCommit,
     Validate,
     Commit,
     Discard,
@@ -58,6 +65,13 @@ pub struct CliConfig {
     pub timeout_ms: u32 = 15_000,
     pub source_ds: net.netconf.Datastore = .Running,
     pub target_ds: net.netconf.Datastore = .Candidate,
+    pub target_ds_set: bool = false,
+    pub copy_source: Option<net.netconf.ConfigSource> = .None,
+    pub nmda_datastore: Option<net.netconf.NmdaDatastore> = .None,
+    pub config_filter: Option<bool> = .None,
+    pub max_depth: Option<u32> = .None,
+    pub with_origin: bool = false,
+    pub with_defaults: Option<net.netconf.WithDefaults> = .None,
     pub xpath_filter: Option<str> = .None,
     pub subtree_filter: Option<str> = .None,
     pub filter_file: Option<str> = .None,
@@ -65,6 +79,13 @@ pub struct CliConfig {
     pub default_op: Option<net.netconf.DefaultOperation> = .None,
     pub error_opt: Option<net.netconf.ErrorOption> = .None,
     pub confirmed_secs: Option<u32> = .None,
+    pub persist: Option<str> = .None,
+    pub persist_id: Option<str> = .None,
+    pub kill_session_id: Option<u64> = .None,
+    pub sub_stream: Option<str> = .None,
+    pub sub_start_time: Option<str> = .None,
+    pub sub_stop_time: Option<str> = .None,
+    pub sub_count: u64 = 0,
     pub auto_lock: bool = false,
     pub auto_validate: bool = false,
     pub auto_commit: bool = false,
@@ -81,6 +102,8 @@ pub struct RpcErrorItem {
     pub error_type: str,
     pub error_tag: str,
     pub error_severity: str,
+    @std.Json(omit_empty)
+    pub error_app_tag: Option<str> = .None,
     @std.Json(omit_empty)
     pub error_path: Option<str> = .None,
     @std.Json(omit_empty)
@@ -100,6 +123,24 @@ pub struct StepReply {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+pub struct CapsSummary {
+    pub nmda: bool = false,
+    pub notifications: bool = false,
+    pub interleave: bool = false,
+    @std.Json(omit_empty)
+    pub with_defaults_basic_mode: Option<str> = .None,
+    pub with_defaults_also_supported: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct NotificationItem {
+    pub event_time: str,
+    pub payload_xml: str,
+    @std.Json(omit_empty)
+    pub raw_xml: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct SessionReport {
     pub command: str,
     pub target: str,
@@ -113,10 +154,13 @@ pub struct SessionReport {
     pub rtt_us: Option<u64> = .None,
     pub ssh_command: Vec<str> = [],
     pub capabilities: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub caps_summary: Option<CapsSummary> = .None,
     pub request_rpcs: Vec<str> = [],
     @std.Json(omit_empty)
     pub framed_hex: Option<str> = .None,
     pub replies: Vec<StepReply> = [],
+    pub notifications: Vec<NotificationItem> = [],
 }
 
 pub fn Command.label(command: Command) -> str {
@@ -125,6 +169,13 @@ pub fn Command.label(command: Command) -> str {
         .Get => "get",
         .GetConfig => "get-config",
         .EditConfig => "edit-config",
+        .GetData => "get-data",
+        .EditData => "edit-data",
+        .Subscribe => "subscribe",
+        .CopyConfig => "copy-config",
+        .DeleteConfig => "delete-config",
+        .KillSession => "kill-session",
+        .CancelCommit => "cancel-commit",
         .Validate => "validate",
         .Commit => "commit",
         .Discard => "discard",

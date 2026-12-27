@@ -17,6 +17,20 @@ pub fn run_cli(
         write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
         return EXIT_OK
     }
+    if config.command is .Subscribe && config.run_mode is .Live {
+        let report: SessionReport = execute_subscribe(config, true) catch {
+            e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
+        }
+        if !report.ok {
+            let rendered: str = match config.output_format {
+                .Text => render_report_text(report),
+                .Json => render_report_json(report),
+            }
+            write_stdout(rendered) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
+            return EXIT_RPC_ERR
+        }
+        return EXIT_OK
+    }
     let report: SessionReport = execute(config) catch {
         e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
     }

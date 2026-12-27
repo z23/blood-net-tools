@@ -1,107 +1,5 @@
-/// BGP-4 passive speaker/inspector, live BMP v3 collector, and wire-hex decoder (`bgpcli`).
+/// BGP-4 passive FSM speaker/inspector, live BMP v3 collector, RPKI-RTR client, and wire-hex decoder (`bgpcli`).
 namespace bgpcli
-
-pub const EXIT_OK: u8 = 0
-pub const EXIT_USAGE: u8 = 1
-pub const EXIT_NETWORK: u8 = 3
-
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
-@derive(std.Eq, std.Show, Copy)
-pub enum Command { Bmp, Listen, Decode, Help }
-
-@derive(std.Eq, std.Show, Copy)
-pub enum OutputFormat { Text, Json }
-
-@derive(std.Eq, std.Show)
-pub enum Error {
-    Usage(str),
-    Bgp(net.bgp.Error),
-    Io(str),
-}
-
-@derive(std.Eq, std.Show)
-pub struct CliConfig {
-    pub command: Command,
-    pub bind_addr: str = "0.0.0.0",
-    pub port_override: Option<u16> = .None,
-    pub my_asn: u32 = 65000,
-    pub bgp_id: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]),
-    pub hold_time: u16 = 90,
-    pub four_byte_asn: bool = true,
-    pub max_messages: u64 = 100,
-    pub timeout_ms: u32 = 30_000,
-    pub decode_bmp: bool = false,
-    pub decode_hex: str = "",
-    pub output_format: OutputFormat = .Text,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct BgpEvent {
-    pub protocol: str,
-    pub kind: str,
-    @std.Json(omit_empty)
-    pub peer_addr: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub peer_asn: Option<u32> = .None,
-    @std.Json(omit_empty)
-    pub peer_bgp_id: Option<str> = .None,
-    pub nlri: Vec<str> = [],
-    pub withdrawn: Vec<str> = [],
-    @std.Json(omit_empty)
-    pub as_path: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub next_hop: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub local_pref: Option<u32> = .None,
-    @std.Json(omit_empty)
-    pub med: Option<u32> = .None,
-    pub communities: Vec<str> = [],
-    pub details: Vec<str> = [],
-}
-
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
-priv fn parse_hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { .Some(b - '0') }
-    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
-    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
-    else { .None }
-}
-
-pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
-    let clean: str = input.trim()
-    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") { clean[2..clean.len()].clone() } else { clean }
-    let nibs: Vec<u8> = []
-    for i in 0..body.len() {
-        let b: u8 = body.byte(i)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
-        let .Some(n) = parse_hex_nibble(b) else { fail .Usage("invalid hex") }
-        nibs.push(n)
-    }
-    if nibs.len() % 2 != 0 { fail .Usage("odd hex length") }
-    let out: Vec<u8> = Vec.with_capacity(nibs.len() / 2)
-    let i: u64 = 0
-    while i < nibs.len() { out.push((nibs[i] << 4u8) | nibs[i + 1]); i += 2 }
-    out
-}
 
 priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
     if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
@@ -114,198 +12,15 @@ priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
     }
 }
 
-priv fn community_label(c: net.bgp.Community) -> str {
-    if c == net.bgp.COMM_BLACKHOLE { return "${c} (BLACKHOLE)" }
-    if c == net.bgp.COMM_NO_EXPORT { return "${c} (NO_EXPORT)" }
-    if c == net.bgp.COMM_NO_ADVERTISE { return "${c} (NO_ADVERTISE)" }
-    if c == net.bgp.COMM_GRACEFUL_SHUTDOWN { return "${c} (GRACEFUL_SHUTDOWN)" }
-    "${c}"
-}
-
-priv fn format_as_path(segs: Vec<net.bgp.AsSegment>) -> str {
-    let parts: Vec<str> = []
-    for i in 0..segs.len() {
-        let nums: Vec<str> = Vec.with_capacity(segs[i].asns.len())
-        for j in 0..segs[i].asns.len() { nums.push("${segs[i].asns[j]}") }
-        let body: str = std.text.join(nums, " ")
-        if segs[i].kind is .AsSet { parts.push("{${body}}") } else { parts.push(body) }
-    }
-    std.text.join(parts, " ")
-}
-
-priv fn format_next_hop_bytes(raw: [u8]) -> str {
-    if raw.len() == 4 {
-        return std.sys.Ipv4Addr.from_octets([raw[0], raw[1], raw[2], raw[3]]).text()
-    }
-    if raw.len() >= 16 {
-        let octs: [u8; 16] = [0u8; 16]
-        for i in 0..16u64 { octs[i] = raw[i] }
-        return std.sys.Ipv6Addr.from_octets(octs).text()
-    }
-    "0x${hex_encode(raw)}"
-}
-
-/// Converts a decoded `net.bgp.Message` into a flat, readable [[BgpEvent]].
-pub fn bgp_message_to_event(msg: net.bgp.Message, protocol: str) -> BgpEvent {
-    match msg {
-        .Open { version, my_asn, hold_time, bgp_id, capabilities } => {
-            let det: Vec<str> = ["version=${version} asn=${my_asn} hold=${hold_time}s bgp_id=${bgp_id.text()} caps=${capabilities.len()}"]
-            for i in 0..capabilities.len() { det.push("cap: ${capabilities[i]}") }
-            BgpEvent { protocol: protocol.clone(), kind: "OPEN", peer_asn: .Some(my_asn.to_u32()), peer_bgp_id: .Some(bgp_id.text()), details: det }
-        },
-        .Keepalive => BgpEvent { protocol: protocol.clone(), kind: "KEEPALIVE" },
-        .Notification { code, subcode, data } => BgpEvent {
-            protocol: protocol.clone(), kind: "NOTIFICATION",
-            details: ["code=${code} subcode=${subcode} data=0x${hex_encode(data.view_of())}"],
-        },
-        .RouteRefresh { afi, safi, subtype } => BgpEvent {
-            protocol: protocol.clone(), kind: "ROUTE-REFRESH",
-            details: ["afi=${afi} safi=${safi} subtype=${subtype}"],
-        },
-        .Update { withdrawn, attrs, nlri } => {
-            let nlri_out: Vec<str> = []
-            for i in 0..nlri.len() { nlri_out.push("${nlri[i]}") }
-            let wd_out: Vec<str> = []
-            for i in 0..withdrawn.len() { wd_out.push("${withdrawn[i]}") }
-            let as_path: Option<str> = .None
-            let next_hop: Option<str> = .None
-            let local_pref: Option<u32> = .None
-            let med: Option<u32> = .None
-            let comms: Vec<str> = []
-            let det: Vec<str> = []
-            for i in 0..attrs.len() {
-                match attrs[i] {
-                    .Origin(o) => det.push("origin=${o}"),
-                    .AsPath(segs) => as_path = .Some(format_as_path(segs)),
-                    .NextHop(ip) => next_hop = .Some(ip.text()),
-                    .Med(m) => med = .Some(m),
-                    .LocalPref(lp) => local_pref = .Some(lp),
-                    .Communities(cs) => {
-                        for j in 0..cs.len() { comms.push(community_label(cs[j])) }
-                    },
-                    .LargeCommunities(lcs) => {
-                        for j in 0..lcs.len() { comms.push("${lcs[j]}") }
-                    },
-                    .MpReachNlri { next_hop: nh, nlri: mp_nlri, .. } => {
-                        if next_hop is .None && nh.len() > 0 { next_hop = .Some(format_next_hop_bytes(nh.view_of())) }
-                        for j in 0..mp_nlri.len() { nlri_out.push("${mp_nlri[j]}") }
-                    },
-                    .MpUnreachNlri { withdrawn: mp_wd, .. } => {
-                        for j in 0..mp_wd.len() { wd_out.push("${mp_wd[j]}") }
-                    },
-                    .AtomicAggregate => det.push("atomic-aggregate"),
-                    .Aggregator { asn, addr } => det.push("aggregator=AS${asn}:${addr.text()}"),
-                    .OriginatorId(ip) => det.push("originator=${ip.text()}"),
-                    .ClusterList(ips) => det.push("cluster_len=${ips.len()}"),
-                    .Unknown { code, .. } => det.push("attr-${code}"),
-                }
-            }
-            BgpEvent {
-                protocol: protocol.clone(), kind: "UPDATE", nlri: nlri_out, withdrawn: wd_out,
-                as_path, next_hop, local_pref, med, communities: comms, details: det,
-            }
-        },
-    }
-}
-
-priv fn format_bmp_tlvs(tlvs: Vec<net.bgp.BmpTlv>) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..tlvs.len() {
-        let t: net.bgp.BmpTlv = tlvs[i]
-        let val: str = match (try std.text.from_utf8_slice(t.value.view_of())).ok() {
-            .Some(s) => s,
-            .None => "0x${hex_encode(t.value.view_of())}",
-        }
-        out.push("tlv(${t.kind})=${val}")
-    }
-    out
-}
-
-/// Converts a decoded `net.bgp.BmpMessage` into a readable [[BgpEvent]] (decoding embedded BGP UPDATEs).
-pub fn bmp_message_to_event(msg: net.bgp.BmpMessage) -> BgpEvent {
-    match msg {
-        .Initiation(tlvs) => BgpEvent { protocol: "bmp", kind: "INITIATION", details: format_bmp_tlvs(tlvs) },
-        .Termination(tlvs) => BgpEvent { protocol: "bmp", kind: "TERMINATION", details: format_bmp_tlvs(tlvs) },
-        .PeerUp { peer, local_addr, local_port, remote_port, info, .. } => {
-            let det: Vec<str> = ["local=${local_addr.text()}:${local_port} remote_port=${remote_port} post_policy=${peer.is_post_policy}"]
-            for s in format_bmp_tlvs(info) { det.push(s.clone()) }
-            BgpEvent {
-                protocol: "bmp", kind: "PEER-UP",
-                peer_addr: .Some(peer.peer_addr.text()), peer_asn: .Some(peer.peer_asn),
-                peer_bgp_id: .Some(peer.peer_bgp_id.text()), details: det,
-            }
-        },
-        .PeerDown { peer, reason, .. } => BgpEvent {
-            protocol: "bmp", kind: "PEER-DOWN",
-            peer_addr: .Some(peer.peer_addr.text()), peer_asn: .Some(peer.peer_asn),
-            peer_bgp_id: .Some(peer.peer_bgp_id.text()),
-            details: ["reason=${reason}"],
-        },
-        .StatisticsReport { peer, stats } => BgpEvent {
-            protocol: "bmp", kind: "STATS-REPORT",
-            peer_addr: .Some(peer.peer_addr.text()), peer_asn: .Some(peer.peer_asn),
-            peer_bgp_id: .Some(peer.peer_bgp_id.text()),
-            details: ["counters=${stats.len()}"],
-        },
-        .RouteMonitoring { peer, bgp_pdu } => {
-            let four_byte: bool = !peer.is_as_path_2byte
-            let ev: BgpEvent = match (try net.bgp.decode_message(bgp_pdu.view_of(), four_byte)).ok() {
-                .Some((inner, _)) => bgp_message_to_event(inner, "bmp"),
-                .None => BgpEvent { protocol: "bmp", kind: "ROUTE-MONITORING", details: ["raw_bgp=${bgp_pdu.len()}B"] },
-            }
-            BgpEvent {
-                protocol: "bmp",
-                kind: "ROUTE-MON/${ev.kind}",
-                peer_addr: .Some(peer.peer_addr.text()),
-                peer_asn: .Some(peer.peer_asn),
-                peer_bgp_id: .Some(peer.peer_bgp_id.text()),
-                nlri: ev.nlri,
-                withdrawn: ev.withdrawn,
-                as_path: ev.as_path,
-                next_hop: ev.next_hop,
-                local_pref: ev.local_pref,
-                med: ev.med,
-                communities: ev.communities,
-                details: ev.details,
-            }
-        },
-        .RouteMirroring { peer, tlvs } => BgpEvent {
-            protocol: "bmp", kind: "ROUTE-MIRROR",
-            peer_addr: .Some(peer.peer_addr.text()), peer_asn: .Some(peer.peer_asn),
-            details: ["tlvs=${tlvs.len()}"],
-        },
-    }
-}
-
-pub fn render_event(ev: BgpEvent, fmt: OutputFormat) -> str {
-    if fmt is .Json {
-        return "${std.json.encode(ev)}\n"
-    }
-    let out: str = "[${ev.protocol}:${ev.kind}]"
-    if ev.peer_addr is .Some(pa) {
-        let asn: u32 = ev.peer_asn ?? 0u32
-        out.push(" peer=${pa}(AS${asn})")
-    }
-    if ev.nlri.len() > 0 { out.push(" +[${std.text.join(ev.nlri, ", ")}]") }
-    if ev.withdrawn.len() > 0 { out.push(" -[${std.text.join(ev.withdrawn, ", ")}]") }
-    if ev.as_path is .Some(ap) { out.push(" as_path=\"${ap}\"") }
-    if ev.next_hop is .Some(nh) { out.push(" nh=${nh}") }
-    if ev.local_pref is .Some(lp) { out.push(" lp=${lp}") }
-    if ev.med is .Some(m) { out.push(" med=${m}") }
-    if ev.communities.len() > 0 { out.push(" comm=[${std.text.join(ev.communities, " ")}]") }
-    if ev.details.len() > 0 { out.push(" (${std.text.join(ev.details, "; ")})") }
-    out.push("\n")
-    out
-}
-
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
     let command: Command = match ascii_lower(args[0]) {
         "bmp" => .Bmp,
         "listen" | "bgp" => .Listen,
         "decode" => .Decode,
+        "rpki" | "rtr" => .Rpki,
         "help" | "-h" | "--help" => return CliConfig { command: .Help },
-        _ => fail .Usage("unknown command '${args[0]}' (expected bmp, listen, decode, help)"),
+        _ => fail .Usage("unknown command '${args[0]}' (expected bmp, listen, rpki, decode, help)"),
     }
     let config: CliConfig = CliConfig { command }
     let i: u64 = 1
@@ -323,6 +38,11 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             if n > std.u32.MAX_U64 { fail .Usage("--asn exceeds u32") }
             config.my_asn = n.to_u32(); i += 2
         }
+        else if tok == "--peer-asn" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > std.u32.MAX_U64 { fail .Usage("--peer-asn exceeds u32") }
+            config.peer_asn = n.to_u32(); i += 2
+        }
         else if tok == "--bgp-id" {
             let s: str = take_val(args, i, tok)?
             config.bgp_id = std.sys.Ipv4Addr.parse(s) catch { std.Malformed { .. } => fail .Usage("invalid --bgp-id '${s}'") }
@@ -334,21 +54,51 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.hold_time = n.to_u16(); i += 2
         }
         else if tok == "--2byte-asn" { config.four_byte_asn = false; i += 1 }
+        else if tok == "--add-path" { config.add_path = true; i += 1 }
+        else if tok == "--rfc7606" { config.rfc7606 = true; i += 1 }
         else if tok == "--count" { config.max_messages = parse_u64_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--max-buffer" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0 { fail .Usage("--max-buffer must be > 0") }
+            config.max_buffer = n; i += 2
+        }
         else if tok == "--timeout-ms" {
             let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
             if n > std.u32.MAX_U64 { fail .Usage("--timeout-ms exceeds u32") }
             config.timeout_ms = n.to_u32(); i += 2
         }
-        else if tok == "--bmp" { config.decode_bmp = true; i += 1 }
-        else if tok == "--bgp" { config.decode_bmp = false; i += 1 }
+        else if tok == "--bmp" { config.decode_bmp = true; config.decode_mode = .Bmp; i += 1 }
+        else if tok == "--bgp" { config.decode_bmp = false; config.decode_mode = .Bgp; i += 1 }
+        else if tok == "--rtr" { config.decode_bmp = false; config.decode_mode = .Rtr; i += 1 }
+        else if tok == "--version" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > 1 { fail .Usage("--version must be 0 or 1") }
+            config.rtr_version = n.to_u8(); i += 2
+        }
+        else if tok == "--max-vrps" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            config.max_vrps = .Some(n); i += 2
+        }
+        else if tok == "--validate" {
+            if i + 2 >= args.len() { fail .Usage("--validate requires <prefix> <asn>") }
+            let pfx: net.bgp.Prefix = parse_prefix(args[i + 1])?
+            let asn: u32 = parse_asn(args[i + 2])?
+            config.validations.push(RovQuery { prefix: pfx, asn })
+            i += 3
+        }
+        else if tok == "--dry-run" { config.dry_run = true; i += 1 }
+        else if tok == "--hex" { config.show_hex = true; i += 1 }
         else if tok == "--json" { config.output_format = .Json; i += 1 }
         else if tok.starts_with("-") { fail .Usage("unknown flag '${tok}'") }
         else if command is .Decode { config.decode_hex = tok.clone(); i += 1 }
+        else if command is .Rpki { config.target = tok.clone(); i += 1 }
         else { config.bind_addr = tok.clone(); i += 1 }
     }
     if command is .Decode && config.decode_hex.len() == 0 {
-        fail .Usage("decode requires a hex BGP-4 or BMP v3 frame")
+        fail .Usage("decode requires a hex BGP-4, BMP v3, or RPKI-RTR frame")
+    }
+    if command is .Rpki && config.target.len() == 0 {
+        fail .Usage("rpki requires a cache server <host[:3323]>")
     }
     config
 }
@@ -388,7 +138,7 @@ pub fn run_bmp_collector(
     let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("accept: ${e}") }
     defer std.sys.Net.close_quiet(move conn)
 
-    let stream: net.bgp.BmpStream = net.bgp.BmpStream.new()
+    let stream: net.bgp.BmpStream = net.bgp.BmpStream.with_max_buffer(config.max_buffer)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
     let count: u64 = 0
 
@@ -397,7 +147,7 @@ pub fn run_bmp_collector(
         rx.clear()
         let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 8192) catch { e => fail .Io("recv: ${e}") }
         if n == 0 { break }
-        stream.push(rx.view_of())
+        stream.push_checked(rx.view_of()) catch { e => fail .Bgp(e) }
         while count < config.max_messages {
             let next: Option<net.bgp.BmpMessage> = stream.next_message() catch { e => fail .Bgp(e) }
             let .Some(msg) = next else { break }
@@ -408,71 +158,187 @@ pub fn run_bmp_collector(
     count
 }
 
+priv fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn execute_fsm_actions(
+    conn: std.os.Fd,
+    actions: Vec<net.bgp.FsmAction>,
+    four_byte: bool,
+    fmt: OutputFormat,
+) -> bool needs { std.sys.Net, std.sys.Stdio } fails { Error } {
+    let should_close: bool = false
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Send(out_msg) => {
+                let wire: Vec<u8> = net.bgp.encode_message(out_msg, four_byte) catch { e => fail .Bgp(e) }
+                std.sys.Net.send(conn, wire.view_of()) catch { e => fail .Io("send bgp: ${e}") }
+            },
+            .PeerEstablished(neg) => {
+                write_stdout(render_event(negotiated_session_to_event(neg), fmt))?
+            },
+            .CloseConnection => {
+                should_close = true
+            },
+            _ => (),
+        }
+    }
+    should_close
+}
+
 pub fn run_bgp_listener(
     listener: std.os.Fd,
     config: CliConfig,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { Error } {
     if !wait_fd(listener.borrow(), config.timeout_ms)? { return 0 }
     let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("accept: ${e}") }
     defer std.sys.Net.close_quiet(move conn)
 
-    let stream: net.bgp.Stream = net.bgp.Stream.new(config.four_byte_asn)
+    let add_path_caps: Vec<net.bgp.AddPathFamily> = if config.add_path {
+        [
+            net.bgp.AddPathFamily { afi: .Ipv4, safi: .Unicast, mode: .Receive },
+            net.bgp.AddPathFamily { afi: .Ipv6, safi: .Unicast, mode: .Receive },
+        ]
+    } else {
+        []
+    }
+    let fsm: net.bgp.Fsm = net.bgp.Fsm.new(net.bgp.SessionConfig {
+        local_asn: config.my_asn,
+        peer_asn: config.peer_asn,
+        local_bgp_id: config.bgp_id,
+        hold_time: config.hold_time,
+        families: [
+            net.bgp.AddressFamily { afi: .Ipv4, safi: .Unicast },
+            net.bgp.AddressFamily { afi: .Ipv6, safi: .Unicast },
+        ],
+        enable_four_byte_asn: config.four_byte_asn,
+        enable_route_refresh: true,
+        enable_enhanced_rr: true,
+        enable_extended_message: false,
+        add_path: add_path_caps,
+    })
+    let _ = fsm.start()
+    let init_acts: Vec<net.bgp.FsmAction> = fsm.tcp_connected(clock_now_ms())
+    let closed: bool = execute_fsm_actions(conn, init_acts, config.four_byte_asn, config.output_format)?
+
+    let stream: net.bgp.Stream = net.bgp.Stream.with_max_buffer(config.four_byte_asn, config.max_buffer)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
     let count: u64 = 0
-    let open_sent: bool = false
+    let last_activity_ms: u64 = clock_now_ms()
 
-    while count < config.max_messages {
-        if !wait_fd(conn.borrow(), config.timeout_ms)? { break }
+    while !closed && count < config.max_messages {
+        let now: u64 = clock_now_ms()
+        let elapsed: u64 = if now >= last_activity_ms { now - last_activity_ms } else { 0u64 }
+        if elapsed >= config.timeout_ms.to_u64() { break }
+        let rem_ms: u64 = config.timeout_ms.to_u64() - elapsed
+        let slice_ms: u32 = if rem_ms > 1000u64 { 1000u32 } else { rem_ms.to_u32() }
+
+        let readable: bool = wait_fd(conn.borrow(), slice_ms)?
+        let tick_now: u64 = clock_now_ms()
+        let active_4b: bool = match fsm.negotiated {
+            .Some(neg) => neg.four_byte_asn,
+            .None => config.four_byte_asn,
+        }
+        let tick_acts: Vec<net.bgp.FsmAction> = fsm.on_tick(tick_now)
+        if tick_acts.len() > 0 {
+            if execute_fsm_actions(conn, tick_acts, active_4b, config.output_format)? {
+                closed = true
+                break
+            }
+        }
+        if !readable { continue }
+
         rx.clear()
         let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 8192) catch { e => fail .Io("recv: ${e}") }
-        if n == 0 { break }
-        stream.push(rx.view_of())
-        while count < config.max_messages {
+        if n == 0 {
+            let _ = fsm.tcp_disconnected()
+            break
+        }
+        last_activity_ms = clock_now_ms()
+        stream.push_checked(rx.view_of()) catch { e => fail .Bgp(e) }
+        while !closed && count < config.max_messages {
             let next: Option<net.bgp.Message> = stream.next_message() catch { e => fail .Bgp(e) }
             let .Some(msg) = next else { break }
-            let is_open: bool = msg is .Open { .. }
-            let is_ka: bool = msg is .Keepalive
             write_stdout(render_event(bgp_message_to_event(msg, "bgp"), config.output_format))?
             count += 1
-            if is_open && !open_sent {
-                let open_asn: u16 = if config.my_asn > 65535u32 { net.bgp.AS_TRANS } else { config.my_asn.to_u16() }
-                let my_open: net.bgp.Message = .Open {
-                    version: 4u8, my_asn: open_asn, hold_time: config.hold_time, bgp_id: config.bgp_id,
-                    capabilities: [
-                        .MultiProtocol { afi: .Ipv4, safi: .Unicast },
-                        .MultiProtocol { afi: .Ipv6, safi: .Unicast },
-                        .FourOctetAsn(config.my_asn),
-                    ],
-                }
-                let ow: Vec<u8> = net.bgp.encode_message(my_open, config.four_byte_asn) catch { e => fail .Bgp(e) }
-                let kw: Vec<u8> = net.bgp.encode_message(.Keepalive, config.four_byte_asn) catch { e => fail .Bgp(e) }
-                std.sys.Net.send(conn, ow.view_of()) catch { e => fail .Io("send open: ${e}") }
-                std.sys.Net.send(conn, kw.view_of()) catch { e => fail .Io("send ka: ${e}") }
-                open_sent = true
-            } else if is_ka {
-                let kw: Vec<u8> = net.bgp.encode_message(.Keepalive, config.four_byte_asn) catch { e => fail .Bgp(e) }
-                std.sys.Net.send(conn, kw.view_of()) catch { e => fail .Io("send ka: ${e}") }
+            let msg_acts: Vec<net.bgp.FsmAction> = fsm.on_message(msg, clock_now_ms())
+            let tx_4b: bool = match fsm.negotiated {
+                .Some(neg) => neg.four_byte_asn,
+                .None => config.four_byte_asn,
+            }
+            if execute_fsm_actions(conn, msg_acts, tx_4b, config.output_format)? {
+                closed = true
+                break
             }
         }
     }
     count
 }
 
-pub fn render_help() -> str {
-    let out: str = ""
-    out.push("bgpcli — Live BMP v3 collector, passive BGP-4 session inspector & wire-hex decoder\n\n")
-    out.push("USAGE:\n")
-    out.push("  bgpcli bmp [--listen <ip:port>] [--count <n>] [--json]\n")
-    out.push("  bgpcli listen [--listen <ip:port>] [--asn <u32>] [--bgp-id <ipv4>] [--count <n>] [--json]\n")
-    out.push("  bgpcli decode [--bgp|--bmp] [--2byte-asn] <hex> [--json]\n\n")
-    out.push("DEFAULTS:\n")
-    out.push("  bmp:    0.0.0.0:11019    listen: 0.0.0.0:179    --timeout-ms 30000    --count 100\n")
-    out
+priv fn run_decode(config: CliConfig) -> u8 needs { std.sys.Stdio } {
+    let raw: Vec<u8> = hex_decode(config.decode_hex) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if raw.len() == 0 {
+        std.sys.Stdio.eprintln("error: empty hex frame")
+        return EXIT_USAGE
+    }
+    let mode: DecodeMode = if config.decode_bmp { .Bmp } else { config.decode_mode }
+    if mode is .Rtr {
+        let slice: [u8] = raw.view_of()
+        let at: u64 = 0
+        while at < slice.len() {
+            let (pdu, consumed): (net.bgp.RtrPdu, u64) = net.bgp.decode_rtr(slice[at..slice.len()]) catch {
+                e => { std.sys.Stdio.eprintln("RTR decode error: ${e}"); return EXIT_USAGE }
+            }
+            write_stdout(render_event(rtr_pdu_to_event(pdu), config.output_format)) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+            }
+            at += consumed
+        }
+        return EXIT_OK
+    }
+    let ev: BgpEvent = if mode is .Bmp {
+        let (bm, _) = net.bgp.decode_bmp(raw.view_of()) catch {
+            e => { std.sys.Stdio.eprintln("BMP decode error: ${e}"); return EXIT_USAGE }
+        }
+        bmp_message_to_event(bm)
+    } else if config.rfc7606 {
+        let opts: net.bgp.DecodeOptions = net.bgp.DecodeOptions {
+            four_byte_asn: config.four_byte_asn,
+            add_path_ipv4: config.add_path,
+            add_path_ipv6: config.add_path,
+        }
+        let (outcome, _) = net.bgp.decode_update_rfc7606(raw.view_of(), opts) catch {
+            e => { std.sys.Stdio.eprintln("BGP RFC 7606 decode error: ${e}"); return EXIT_USAGE }
+        }
+        rfc7606_outcome_to_event(outcome, "bgp")
+    } else if config.add_path {
+        let opts: net.bgp.DecodeOptions = net.bgp.DecodeOptions {
+            four_byte_asn: config.four_byte_asn,
+            add_path_ipv4: true,
+            add_path_ipv6: true,
+        }
+        let (upd, _) = net.bgp.decode_add_path_update(raw.view_of(), opts) catch {
+            e => { std.sys.Stdio.eprintln("BGP ADD-PATH decode error: ${e}"); return EXIT_USAGE }
+        }
+        add_path_update_to_event(upd, "bgp")
+    } else {
+        let (m, _) = net.bgp.decode_message(raw.view_of(), config.four_byte_asn) catch {
+            e => { std.sys.Stdio.eprintln("BGP decode error: ${e}"); return EXIT_USAGE }
+        }
+        bgp_message_to_event(m, "bgp")
+    }
+    write_stdout(render_event(ev, config.output_format)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    EXIT_OK
 }
 
 pub fn run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let config: CliConfig = parse_args(args) catch {
         e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
     }
@@ -481,24 +347,19 @@ pub fn run_cli(
         return EXIT_OK
     }
     if config.command is .Decode {
-        let raw: Vec<u8> = hex_decode(config.decode_hex) catch {
+        return run_decode(config)
+    }
+    if config.command is .Rpki {
+        let report: RpkiReport = run_rpki_client(config) catch {
+            Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+            Error.Resolve { host, detail } => { std.sys.Stdio.eprintln("resolve '${host}': ${detail}"); return EXIT_NETWORK },
+            Error.Bgp(be) => { std.sys.Stdio.eprintln("RTR protocol error: ${be}"); return EXIT_NETWORK },
+            Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_NETWORK },
+        }
+        write_stdout(render_rpki_report(report, config.output_format)) catch {
             e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
         }
-        let ev: BgpEvent = if config.decode_bmp {
-            let (bm, _) = net.bgp.decode_bmp(raw.view_of()) catch {
-                e => { std.sys.Stdio.eprintln("BMP decode error: ${e}"); return EXIT_USAGE }
-            }
-            bmp_message_to_event(bm)
-        } else {
-            let (m, _) = net.bgp.decode_message(raw.view_of(), config.four_byte_asn) catch {
-                e => { std.sys.Stdio.eprintln("BGP decode error: ${e}"); return EXIT_USAGE }
-            }
-            bgp_message_to_event(m, "bgp")
-        }
-        write_stdout(render_event(ev, config.output_format)) catch {
-            e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
-        }
-        return EXIT_OK
+        return rpki_exit_code(report)
     }
 
     let default_port: u16 = if config.command is .Bmp { net.bgp.PORT_BMP } else { net.bgp.PORT_BGP }

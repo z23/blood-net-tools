@@ -80,6 +80,8 @@ pub enum Command {
 pub enum AuthMode {
     Pap,
     Chap,
+    Mschap2,
+    EapMd5,
     None,
 }
 
@@ -152,21 +154,25 @@ pub struct CliConfig {
     pub password_source: PasswordSource = .None,
     pub auth_mode: AuthMode = .Pap,
     pub chap_challenge_hex: Option<str> = .None,
+    pub eap_identity: Option<str> = .None,
     pub packet_id: Option<u8> = .None,
     pub timeout_ms: u32 = 3000,
     pub attempts: u8 = 3,
     pub message_auth: MessageAuthMode = .Auto,
     pub add_event_timestamp: bool = false,
+    pub use_tcp: bool = false,
     pub run_mode: RunMode = .Send,
     pub output_format: OutputFormat = .Text,
     pub show_hex: bool = false,
     pub show_request: bool = false,
     pub allow_empty: bool = false,
     pub attr_input: AttrInput = .None,
+    pub dict_paths: Vec<str> = [],
     pub presets: Vec<str> = [],
     pub inline_attrs: Vec<net.radius.Attribute> = [],
     pub raw_attr_specs: Vec<str> = [],
     pub raw_vsa_specs: Vec<str> = [],
+    pub raw_ext_attr_specs: Vec<str> = [],
     pub dict_filter: str = "",
 }
 
@@ -182,7 +188,7 @@ pub struct FormattedAttr {
     @std.Json(omit_empty)
     pub vendor_name: Option<str> = .None,
     @std.Json(omit_empty)
-    pub vendor_type: Option<u8> = .None,
+    pub vendor_type: Option<u32> = .None,
     pub value: str,
     @std.Json(omit_empty)
     pub hex: Option<str> = .None,
@@ -206,8 +212,12 @@ pub struct PacketSummary {
 pub struct ExchangeReport {
     pub command: str,
     pub target: str,
+    @std.Json(omit_empty)
+    pub transport: Option<str> = .None,
     pub dry_run: bool,
     pub ok: bool,
+    @std.Json(omit_empty)
+    pub rounds: Option<u64> = .None,
     @std.Json(omit_empty)
     pub rtt_us: Option<u64> = .None,
     @std.Json(omit_empty)
@@ -224,6 +234,15 @@ pub fn Command.default_port(command: Command) -> u16 {
         .Acct => net.radius.PORT_ACCT,
         .Coa | .Disconnect => net.radius.PORT_COA,
         .Dict | .Help => net.radius.PORT_AUTH,
+    }
+}
+
+/// Default destination port for a RADIUS subcommand given transport (`use_tcp`).
+pub fn Command.default_port_for(command: Command, use_tcp: bool) -> u16 {
+    if use_tcp {
+        net.radius.PORT_RADSEC
+    } else {
+        command.default_port()
     }
 }
 

@@ -22,15 +22,26 @@ pub fn hex_encode(data: [u8]) -> str {
     out
 }
 
+priv fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
 priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
     if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
     args[idx + 1].clone()
 }
 
-priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
-    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
     }
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = parse_u64_flag(raw, flag)?
     if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
     n.to_u32()
 }
@@ -41,6 +52,14 @@ priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
     n.to_u16()
 }
 
+priv fn parse_bool_flag(raw: str, flag: str) -> bool fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => fail .Usage("${flag} must be true or false (got '${raw}')"),
+    }
+}
+
 priv fn parse_datastore(raw: str, flag: str) -> net.netconf.Datastore fails { Error } {
     match ascii_lower(raw.trim()) {
         "running" => .Running,
@@ -48,6 +67,46 @@ priv fn parse_datastore(raw: str, flag: str) -> net.netconf.Datastore fails { Er
         "startup" => .Startup,
         _ => fail .Usage("${flag} must be running, candidate, or startup (got '${raw}')"),
     }
+}
+
+priv fn parse_nmda_datastore(raw: str, flag: str) -> net.netconf.NmdaDatastore fails { Error } {
+    let norm: str = ascii_lower(raw.trim())
+    let name: str = if norm.starts_with("ds:") { norm[3..norm.len()].clone() } else { norm }
+    match name {
+        "operational" => .Operational,
+        "intended" => .Intended,
+        "running" => .Running,
+        "candidate" => .Candidate,
+        "startup" => .Startup,
+        _ => fail .Usage("${flag} must be operational, intended, running, candidate, or startup (got '${raw}')"),
+    }
+}
+
+priv fn parse_with_defaults(raw: str, flag: str) -> net.netconf.WithDefaults fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "report-all" => .ReportAll,
+        "trim" => .Trim,
+        "explicit" => .Explicit,
+        "report-all-tagged" => .ReportAllTagged,
+        _ => fail .Usage("${flag} must be report-all, trim, explicit, or report-all-tagged (got '${raw}')"),
+    }
+}
+
+priv fn parse_copy_source(raw: str, flag: str) -> net.netconf.ConfigSource fails { Error } {
+    let trimmed: str = raw.trim()
+    let lower: str = ascii_lower(trimmed)
+    if lower == "running" { return .Datastore(.Running) }
+    if lower == "candidate" { return .Datastore(.Candidate) }
+    if lower == "startup" { return .Datastore(.Startup) }
+    if lower.starts_with("url:") {
+        let u: str = trimmed[4..trimmed.len()].trim()
+        if u.len() == 0 { fail .Usage("${flag} url:... requires a non-empty URL") }
+        return .Url(u)
+    }
+    if trimmed.contains("://") {
+        return .Url(trimmed)
+    }
+    fail .Usage("${flag} must be running, candidate, startup, or url:<uri> (got '${raw}')")
 }
 
 pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fails { Error } {
@@ -89,6 +148,13 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         "get" => .Get,
         "get-config" | "getconfig" => .GetConfig,
         "edit-config" | "edit" => .EditConfig,
+        "get-data" | "getdata" => .GetData,
+        "edit-data" | "editdata" => .EditData,
+        "subscribe" | "sub" => .Subscribe,
+        "copy-config" | "copyconfig" => .CopyConfig,
+        "delete-config" | "deleteconfig" => .DeleteConfig,
+        "kill-session" | "killsession" => .KillSession,
+        "cancel-commit" | "cancelcommit" => .CancelCommit,
         "validate" => .Validate,
         "commit" => .Commit,
         "discard" | "discard-changes" => .Discard,
@@ -96,7 +162,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         "unlock" => .Unlock,
         "rpc" => .Rpc,
         "help" | "-h" | "--help" => return CliConfig { command: .Help },
-        _ => fail .Usage("unknown command '${args[0]}' (expected caps, get, get-config, edit-config, validate, commit, discard, lock, unlock, rpc, help)"),
+        _ => fail .Usage("unknown command '${args[0]}' (expected caps, get, get-config, edit-config, get-data, edit-data, subscribe, copy-config, delete-config, kill-session, cancel-commit, validate, commit, discard, lock, unlock, rpc, help)"),
     }
     let config: CliConfig = CliConfig { command }
     let i: u64 = 1
@@ -135,10 +201,33 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.exec_args.push(take_val(args, i, tok)?)
             i += 2
         } else if tok == "--source" {
-            config.source_ds = parse_datastore(take_val(args, i, tok)?, tok)?
+            let val: str = take_val(args, i, tok)?
+            if command is .CopyConfig {
+                config.copy_source = .Some(parse_copy_source(val, tok)?)
+            } else {
+                config.source_ds = parse_datastore(val, tok)?
+            }
             i += 2
         } else if tok == "--target" {
             config.target_ds = parse_datastore(take_val(args, i, tok)?, tok)?
+            config.target_ds_set = true
+            i += 2
+        } else if tok == "--datastore" {
+            config.nmda_datastore = .Some(parse_nmda_datastore(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--with-defaults" {
+            config.with_defaults = .Some(parse_with_defaults(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--with-origin" {
+            config.with_origin = true
+            i += 1
+        } else if tok == "--max-depth" {
+            let d: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if d == 0u32 { fail .Usage("--max-depth must be >= 1") }
+            config.max_depth = .Some(d)
+            i += 2
+        } else if tok == "--config-filter" {
+            config.config_filter = .Some(parse_bool_flag(take_val(args, i, tok)?, tok)?)
             i += 2
         } else if tok == "--xpath" {
             config.xpath_filter = .Some(take_val(args, i, tok)?)
@@ -178,6 +267,29 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             i += 2
         } else if tok == "--confirmed" {
             config.confirmed_secs = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--persist" {
+            config.persist = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--persist-id" {
+            config.persist_id = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--session-id" {
+            let sid: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if sid == 0u64 { fail .Usage("--session-id must be >= 1") }
+            config.kill_session_id = .Some(sid)
+            i += 2
+        } else if tok == "--stream" {
+            config.sub_stream = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--start-time" {
+            config.sub_start_time = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--stop-time" {
+            config.sub_stop_time = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--count" {
+            config.sub_count = parse_u64_flag(take_val(args, i, tok)?, tok)?
             i += 2
         } else if tok == "--lock" {
             config.auto_lock = true
@@ -223,6 +335,41 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if config.target.len() == 0 && config.exec_program is .None {
         fail .Usage("command '${config.command.label()}' requires a target host[:port] (or --exec-cmd)")
     }
+    if config.persist is .Some(_) && config.persist_id is .Some(_) {
+        fail .Usage("--persist and --persist-id cannot be combined")
+    }
+    match config.command {
+        .EditData => {
+            if config.nmda_datastore is .Some(.Operational) {
+                fail .Usage("edit-data cannot target read-only 'operational' datastore (use candidate, running, or intended)")
+            }
+        },
+        .CopyConfig => {
+            if !config.target_ds_set {
+                fail .Usage("copy-config requires --target <running|candidate|startup>")
+            }
+            if config.copy_source is .Some(_) && !(config.payload is .None) {
+                fail .Usage("copy-config cannot combine --source with --xml/-f/--stdin")
+            }
+            if config.copy_source is .None && config.payload is .None {
+                fail .Usage("copy-config requires --source <running|candidate|startup|url:...> or --xml/-f/--stdin")
+            }
+        },
+        .DeleteConfig => {
+            if !config.target_ds_set {
+                fail .Usage("delete-config requires --target <startup|candidate>")
+            }
+            if config.target_ds is .Running {
+                fail .Usage("delete-config cannot target 'running' datastore (use startup or candidate)")
+            }
+        },
+        .KillSession => {
+            if config.kill_session_id is .None {
+                fail .Usage("kill-session requires --session-id <u64>")
+            }
+        },
+        _ => (),
+    }
     config
 }
 
@@ -254,32 +401,170 @@ priv fn resolve_payload(input: PayloadInput, label: str) -> str needs { std.sys.
     }
 }
 
-priv fn build_rpc_sequence(config: CliConfig) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
-    let out: Vec<(str, str)> = []
+priv fn build_commit_options(config: CliConfig) -> net.netconf.CommitOptions {
+    let confirmed: bool = config.confirmed_secs is .Some(_) || config.persist is .Some(_)
+    net.netconf.CommitOptions {
+        confirmed,
+        confirm_timeout_secs: config.confirmed_secs,
+        persist: clone_opt_str(config.persist),
+        persist_id: clone_opt_str(config.persist_id),
+    }
+}
+
+priv enum PlannedRpc {
+    Get(net.netconf.Filter),
+    GetWithDefaults { filter: net.netconf.Filter, with_defaults: net.netconf.WithDefaults },
+    GetConfig { source: net.netconf.Datastore, filter: net.netconf.Filter },
+    GetConfigWithDefaults { source: net.netconf.Datastore, filter: net.netconf.Filter, with_defaults: net.netconf.WithDefaults },
+    EditConfig { target: net.netconf.Datastore, xml_body: str, default_op: Option<net.netconf.DefaultOperation>, error_opt: Option<net.netconf.ErrorOption> },
+    GetData(net.netconf.GetDataOptions),
+    EditData { datastore: net.netconf.NmdaDatastore, xml_body: str, default_op: Option<net.netconf.DefaultOperation> },
+    CopyConfig { target: net.netconf.Datastore, source: net.netconf.ConfigSource },
+    DeleteConfig(net.netconf.Datastore),
+    KillSession(u64),
+    CancelCommit(Option<str>),
+    Validate(net.netconf.Datastore),
+    Commit(net.netconf.CommitOptions),
+    Discard,
+    Lock(net.netconf.Datastore),
+    Unlock(net.netconf.Datastore),
+    RawRpc(str),
+}
+
+priv fn PlannedRpc.label(step: PlannedRpc) -> str {
+    match step {
+        .Get(_) | .GetWithDefaults { .. } => "get",
+        .GetConfig { .. } | .GetConfigWithDefaults { .. } => "get-config",
+        .EditConfig { .. } => "edit-config",
+        .GetData(_) => "get-data",
+        .EditData { .. } => "edit-data",
+        .CopyConfig { .. } => "copy-config",
+        .DeleteConfig(_) => "delete-config",
+        .KillSession(_) => "kill-session",
+        .CancelCommit(_) => "cancel-commit",
+        .Validate(_) => "validate",
+        .Commit(_) => "commit",
+        .Discard => "discard-changes",
+        .Lock(_) => "lock",
+        .Unlock(_) => "unlock",
+        .RawRpc(_) => "rpc",
+    }
+}
+
+priv fn PlannedRpc.body(step: PlannedRpc) -> str {
+    match step {
+        .Get(f) => net.netconf.body_get(f),
+        .GetWithDefaults { filter, with_defaults } => net.netconf.body_get_with_defaults(filter, with_defaults),
+        .GetConfig { source, filter } => net.netconf.body_get_config(source, filter),
+        .GetConfigWithDefaults { source, filter, with_defaults } => net.netconf.body_get_config_with_defaults(source, filter, with_defaults),
+        .EditConfig { target, xml_body, default_op, error_opt } => net.netconf.body_edit_config(target, xml_body, default_op, error_opt),
+        .GetData(opts) => net.netconf.body_get_data(opts),
+        .EditData { datastore, xml_body, default_op } => net.netconf.body_edit_data(datastore, xml_body, default_op),
+        .CopyConfig { target, source } => net.netconf.body_copy_config(target, source),
+        .DeleteConfig(target) => net.netconf.body_delete_config(target),
+        .KillSession(sid) => net.netconf.body_kill_session(sid),
+        .CancelCommit(pid) => net.netconf.body_cancel_commit(pid),
+        .Validate(ds) => net.netconf.body_validate(ds),
+        .Commit(opts) => net.netconf.body_commit_with(opts),
+        .Discard => net.netconf.body_discard_changes(),
+        .Lock(ds) => net.netconf.body_lock(ds),
+        .Unlock(ds) => net.netconf.body_unlock(ds),
+        .RawRpc(raw) => raw.clone(),
+    }
+}
+
+priv fn PlannedRpc.send_on(step: PlannedRpc, mut sess: net.netconf.Session) -> net.netconf.RpcReply fails { net.netconf.Error } {
+    match step {
+        .Get(f) => sess.get(f)?,
+        .GetWithDefaults { filter, with_defaults } => sess.rpc(net.netconf.body_get_with_defaults(filter, with_defaults))?,
+        .GetConfig { source, filter } => sess.get_config(source, filter)?,
+        .GetConfigWithDefaults { source, filter, with_defaults } => sess.rpc(net.netconf.body_get_config_with_defaults(source, filter, with_defaults))?,
+        .EditConfig { target, xml_body, default_op, error_opt } => sess.edit_config(target, xml_body, default_op, error_opt)?,
+        .GetData(opts) => sess.get_data(opts)?,
+        .EditData { datastore, xml_body, default_op } => sess.edit_data(datastore, xml_body, default_op)?,
+        .CopyConfig { target, source } => sess.copy_config(target, source)?,
+        .DeleteConfig(target) => sess.delete_config(target)?,
+        .KillSession(sid) => sess.kill_session(sid)?,
+        .CancelCommit(pid) => sess.cancel_commit(pid)?,
+        .Validate(ds) => sess.validate(ds)?,
+        .Commit(opts) => sess.commit_with(opts)?,
+        .Discard => sess.discard_changes()?,
+        .Lock(ds) => sess.lock(ds)?,
+        .Unlock(ds) => sess.unlock(ds)?,
+        .RawRpc(raw) => sess.rpc(raw)?,
+    }
+}
+
+priv fn plan_rpc_sequence(config: CliConfig) -> Vec<PlannedRpc> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let out: Vec<PlannedRpc> = []
     match config.command {
-        .Caps | .Help => (),
-        .Get => out.push(("get", net.netconf.body_get(resolve_filter(config)?))),
-        .GetConfig => out.push(("get-config", net.netconf.body_get_config(config.source_ds, resolve_filter(config)?))),
+        .Caps | .Help | .Subscribe => (),
+        .Get => {
+            let filter: net.netconf.Filter = resolve_filter(config)?
+            match config.with_defaults {
+                .Some(wd) => out.push(.GetWithDefaults { filter, with_defaults: wd }),
+                .None => out.push(.Get(filter)),
+            }
+        },
+        .GetConfig => {
+            let filter: net.netconf.Filter = resolve_filter(config)?
+            match config.with_defaults {
+                .Some(wd) => out.push(.GetConfigWithDefaults { source: config.source_ds, filter, with_defaults: wd }),
+                .None => out.push(.GetConfig { source: config.source_ds, filter }),
+            }
+        },
         .EditConfig => {
             let xml_body: str = resolve_payload(config.payload, "edit-config")?
-            if config.auto_lock { out.push(("lock", net.netconf.body_lock(config.target_ds))) }
-            out.push(("edit-config", net.netconf.body_edit_config(config.target_ds, xml_body, config.default_op, config.error_opt)))
-            if config.auto_validate { out.push(("validate", net.netconf.body_validate(config.target_ds))) }
-            if config.auto_commit || config.confirmed_secs is .Some(_) {
-                let secs: u32 = config.confirmed_secs ?? 0u32
-                out.push(("commit", net.netconf.body_commit(config.confirmed_secs is .Some(_), secs)))
+            if config.auto_lock { out.push(.Lock(config.target_ds)) }
+            out.push(.EditConfig { target: config.target_ds, xml_body, default_op: config.default_op, error_opt: config.error_opt })
+            if config.auto_validate { out.push(.Validate(config.target_ds)) }
+            if config.auto_commit || config.confirmed_secs is .Some(_) || config.persist is .Some(_) || config.persist_id is .Some(_) {
+                out.push(.Commit(build_commit_options(config)))
             }
-            if config.auto_lock { out.push(("unlock", net.netconf.body_unlock(config.target_ds))) }
+            if config.auto_lock { out.push(.Unlock(config.target_ds)) }
         },
-        .Validate => out.push(("validate", net.netconf.body_validate(config.source_ds))),
-        .Commit => {
-            let secs: u32 = config.confirmed_secs ?? 0u32
-            out.push(("commit", net.netconf.body_commit(config.confirmed_secs is .Some(_), secs)))
+        .GetData => {
+            let opts: net.netconf.GetDataOptions = net.netconf.GetDataOptions {
+                datastore: config.nmda_datastore ?? .Operational,
+                filter: resolve_filter(config)?,
+                config_filter: config.config_filter,
+                max_depth: config.max_depth,
+                with_origin: config.with_origin,
+                with_defaults: config.with_defaults,
+            }
+            out.push(.GetData(opts))
         },
-        .Discard => out.push(("discard-changes", net.netconf.body_discard_changes())),
-        .Lock => out.push(("lock", net.netconf.body_lock(config.target_ds))),
-        .Unlock => out.push(("unlock", net.netconf.body_unlock(config.target_ds))),
-        .Rpc => out.push(("rpc", resolve_payload(config.payload, "rpc")?)),
+        .EditData => {
+            let xml_body: str = resolve_payload(config.payload, "edit-data")?
+            let ds: net.netconf.NmdaDatastore = config.nmda_datastore ?? .Candidate
+            out.push(.EditData { datastore: ds, xml_body, default_op: config.default_op })
+        },
+        .CopyConfig => {
+            let source: net.netconf.ConfigSource = match config.copy_source {
+                .Some(src) => match src {
+                    .Datastore(ds) => .Datastore(ds),
+                    .Url(u) => .Url(u.clone()),
+                    .InlineXml(x) => .InlineXml(x.clone()),
+                },
+                .None => .InlineXml(resolve_payload(config.payload, "copy-config")?),
+            }
+            out.push(.CopyConfig { target: config.target_ds, source })
+        },
+        .DeleteConfig => out.push(.DeleteConfig(config.target_ds)),
+        .KillSession => {
+            let sid: u64 = match config.kill_session_id {
+                .Some(id) => id,
+                .None => fail .Usage("kill-session requires --session-id <u64>"),
+            }
+            out.push(.KillSession(sid))
+        },
+        .CancelCommit => out.push(.CancelCommit(clone_opt_str(config.persist_id))),
+        .Validate => out.push(.Validate(config.source_ds)),
+        .Commit => out.push(.Commit(build_commit_options(config))),
+        .Discard => out.push(.Discard),
+        .Lock => out.push(.Lock(config.target_ds)),
+        .Unlock => out.push(.Unlock(config.target_ds)),
+        .Rpc => out.push(.RawRpc(resolve_payload(config.payload, "rpc")?)),
     }
     out
 }
@@ -331,6 +616,7 @@ priv fn convert_reply(name: str, reply: net.netconf.RpcReply, include_raw: bool)
             error_type: e.error_type.clone(),
             error_tag: e.error_tag.clone(),
             error_severity: e.error_severity.clone(),
+            error_app_tag: if e.error_app_tag.len() > 0 { .Some(e.error_app_tag.clone()) } else { .None },
             error_path: if e.error_path.len() > 0 { .Some(e.error_path.clone()) } else { .None },
             error_message: if e.error_message.len() > 0 { .Some(e.error_message.clone()) } else { .None },
         })
@@ -345,18 +631,183 @@ priv fn convert_reply(name: str, reply: net.netconf.RpcReply, include_raw: bool)
     }
 }
 
+priv fn convert_notification(notif: net.netconf.Notification, include_raw: bool) -> NotificationItem {
+    NotificationItem {
+        event_time: notif.event_time.clone(),
+        payload_xml: notif.payload_xml.clone(),
+        raw_xml: if include_raw { .Some(notif.raw_xml.clone()) } else { .None },
+    }
+}
+
+priv fn build_caps_summary(hello: view net.netconf.Hello) -> CapsSummary {
+    let wd_basic: Option<str> = match hello.with_defaults_basic_mode() {
+        .Some(m) => .Some(m.text()),
+        .None => .None,
+    }
+    let also_modes: Vec<net.netconf.WithDefaults> = hello.with_defaults_also_supported()
+    let wd_also: Vec<str> = Vec.with_capacity(also_modes.len())
+    for i in 0..also_modes.len() {
+        wd_also.push(also_modes[i].text())
+    }
+    CapsSummary {
+        nmda: hello.supports_nmda(),
+        notifications: hello.supports(net.netconf.CAP_NOTIFICATION),
+        interleave: hello.supports(net.netconf.CAP_INTERLEAVE),
+        with_defaults_basic_mode: wd_basic,
+        with_defaults_also_supported: wd_also,
+    }
+}
+
+pub fn render_notification_text(item: NotificationItem) -> str {
+    let ts: str = if item.event_time.len() > 0 { item.event_time } else { "-" }
+    let body: str = match item.raw_xml { .Some(raw) => raw, .None => item.payload_xml }
+    "[${ts}] ${body}\n"
+}
+
+pub fn render_notification_ndjson(item: NotificationItem) -> str {
+    "${std.json.encode(item)}\n"
+}
+
+priv fn emit_notification(
+    notif: net.netconf.Notification,
+    config: CliConfig,
+    stream_to_stdout: bool,
+    mut collected: Vec<NotificationItem>,
+) needs { std.sys.Stdio } fails { Error } {
+    let item: NotificationItem = convert_notification(notif, config.raw_xml)
+    if stream_to_stdout {
+        let line: str = match config.output_format {
+            .Text => render_notification_text(item),
+            .Json => render_notification_ndjson(item),
+        }
+        std.sys.Stdio.write_out(line) catch {
+            std.sys.IoError { kind, .. } => fail .Io("stdout write failed: ${kind}")
+        }
+        if config.sub_count > 0u64 {
+            collected.push(move item)
+        }
+    } else {
+        collected.push(move item)
+    }
+}
+
+/// Executes an RFC 5277 `subscribe` command (dry-run preview or live notification stream).
+pub fn execute_subscribe(
+    config: CliConfig,
+    stream_to_stdout: bool,
+) -> SessionReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    let (cmd, argv) = build_transport_cmd(config)?
+    let target_label: str = if config.target.len() > 0 { config.target.clone() } else { argv[0].clone() }
+    let sub_opts: net.netconf.SubscriptionOptions = net.netconf.SubscriptionOptions {
+        stream: clone_opt_str(config.sub_stream),
+        filter: resolve_filter(config)?,
+        start_time: clone_opt_str(config.sub_start_time),
+        stop_time: clone_opt_str(config.sub_stop_time),
+    }
+    let body: str = net.netconf.body_create_subscription(sub_opts)
+    let full_xml: str = net.netconf.build_rpc("1", body)
+    let rendered_rpcs: Vec<str> = [full_xml.clone()]
+    let frame: Vec<u8> = net.netconf.encode_frame(full_xml, config.dry_framing)
+
+    if config.run_mode is .DryRun {
+        let fr_str: str = match config.dry_framing { .Eom => "1.0 (eom)", .Chunked => "1.1 (chunked)" }
+        return SessionReport {
+            command: config.command.label(),
+            target: target_label,
+            dry_run: true,
+            ok: true,
+            framing: .Some(fr_str),
+            ssh_command: argv,
+            request_rpcs: rendered_rpcs,
+            framed_hex: if config.show_hex { .Some(hex_encode(frame.view_of())) } else { .None },
+        }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let sess: net.netconf.Session = net.netconf.Session.connect_command(cmd, config.timeout_ms) catch {
+        e => fail .Netconf(e)
+    }
+
+    let hello_sid: Option<u64> = sess.server_hello().session_id
+    let fr_str: str = match sess.framing() { .Eom => "1.0 (eom)", .Chunked => "1.1 (chunked)" }
+
+    let replies: Vec<StepReply> = []
+    let notifications: Vec<NotificationItem> = []
+    let all_ok: bool = true
+    let exec_res: Result<(), Error> = try {
+        let sub_res = try sess.create_subscription(sub_opts)
+        match sub_res {
+            .Ok(rep) => {
+                if !rep.is_ok() { all_ok = false }
+                replies.push(convert_reply("create-subscription", rep, config.raw_xml))
+            },
+            .Err(net.netconf.Error.RpcFailed(errs)) => {
+                let fake: net.netconf.RpcReply = net.netconf.RpcReply { message_id: "1", errors: errs }
+                all_ok = false
+                replies.push(convert_reply("create-subscription", fake, config.raw_xml))
+            },
+            .Err(other) => fail .Netconf(other),
+        }
+        if all_ok {
+            let emitted: u64 = 0
+            let buffered: Vec<net.netconf.Notification> = sess.take_notifications()
+            for i in 0..buffered.len() {
+                if config.sub_count > 0u64 && emitted >= config.sub_count { break }
+                emit_notification(buffered[i], config, stream_to_stdout, mut notifications)?
+                emitted += 1
+            }
+            while config.sub_count == 0u64 || emitted < config.sub_count {
+                let next_res = try sess.read_notification()
+                match next_res {
+                    .Ok(notif) => {
+                        emit_notification(notif, config, stream_to_stdout, mut notifications)?
+                        emitted += 1
+                    },
+                    .Err(net.netconf.Error.SessionClosed) => {
+                        if config.sub_count == 0u64 { break }
+                        fail .Netconf(.SessionClosed)
+                    },
+                    .Err(other) => fail .Netconf(other),
+                }
+            }
+        }
+    }
+    let _close = try net.netconf.Session.close(move sess)
+    exec_res?
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+
+    SessionReport {
+        command: config.command.label(),
+        target: target_label,
+        dry_run: false,
+        ok: all_ok,
+        session_id: hello_sid,
+        framing: .Some(fr_str),
+        rtt_us: .Some(rtt_us),
+        ssh_command: argv,
+        request_rpcs: rendered_rpcs,
+        framed_hex: if config.show_hex { .Some(hex_encode(frame.view_of())) } else { .None },
+        replies,
+        notifications,
+    }
+}
+
 /// Executes a parsed [[CliConfig]] (dry-run XML/framing preview or live NETCONF SSH session).
 pub fn execute(
     config: CliConfig,
 ) -> SessionReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    if config.command is .Subscribe {
+        return execute_subscribe(config, false)?
+    }
+
     let (cmd, argv) = build_transport_cmd(config)?
     let target_label: str = if config.target.len() > 0 { config.target.clone() } else { argv[0].clone() }
-    let rpcs: Vec<(str, str)> = build_rpc_sequence(config)?
+    let rpcs: Vec<PlannedRpc> = plan_rpc_sequence(config)?
 
     let rendered_rpcs: Vec<str> = Vec.with_capacity(rpcs.len())
     let framed_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..rpcs.len() {
-        let (_, body) = rpcs[i]
+        let body: str = rpcs[i].body()
         let full_xml: str = net.netconf.build_rpc("${i + 1}", body)
         rendered_rpcs.push(full_xml.clone())
         let frame: Vec<u8> = net.netconf.encode_frame(full_xml, config.dry_framing)
@@ -390,13 +841,18 @@ pub fn execute(
         let c: str = sess.server_hello().capabilities[i].clone()
         if needle.len() == 0 || ascii_lower(c).contains(needle) { caps.push(c) }
     }
+    let summary: Option<CapsSummary> = if config.command is .Caps {
+        .Some(build_caps_summary(sess.server_hello()))
+    } else {
+        .None
+    }
 
     let replies: Vec<StepReply> = []
     let all_ok: bool = true
     let exec_res: Result<(), Error> = try {
         for i in 0..rpcs.len() {
-            let (name, body) = rpcs[i]
-            let rep: net.netconf.RpcReply = sess.rpc(body) catch {
+            let name: str = rpcs[i].label()
+            let rep: net.netconf.RpcReply = rpcs[i].send_on(mut sess) catch {
                 net.netconf.Error.RpcFailed(errs) => {
                     let fake: net.netconf.RpcReply = net.netconf.RpcReply { message_id: "${i + 1}", errors: errs }
                     all_ok = false
@@ -423,6 +879,7 @@ pub fn execute(
         rtt_us: .Some(rtt_us),
         ssh_command: argv,
         capabilities: if config.command is .Caps { caps } else { [] },
+        caps_summary: summary,
         request_rpcs: rendered_rpcs,
         framed_hex: if config.show_hex { .Some(hex_encode(framed_bytes.view_of())) } else { .None },
         replies,
@@ -434,6 +891,10 @@ priv fn format_rtt(rtt_us: u64) -> str {
     let frac: u64 = (rtt_us % 1000u64) / 10u64
     let pad: str = if frac < 10u64 { "0" } else { "" }
     "${whole}.${pad}${frac} ms"
+}
+
+priv fn yes_no(flag: bool) -> str {
+    if flag { "yes" } else { "no" }
 }
 
 pub fn render_report_text(report: SessionReport) -> str {
@@ -454,6 +915,25 @@ pub fn render_report_text(report: SessionReport) -> str {
     let tag: str = if report.ok { "OK" } else { "RPC-ERROR" }
     out.push("RESULT ${tag}  cmd=${report.command}  target=${report.target}  session=${sid_str}  framing=${fr}  rtt=${rtt_str}\n")
 
+    if report.caps_summary is .Some(cs) {
+        out.push("Extensions:\n")
+        out.push("  NMDA (RFC 8526): ${yes_no(cs.nmda)}\n")
+        out.push("  Notifications (RFC 5277): ${yes_no(cs.notifications)} (interleave: ${yes_no(cs.interleave)})\n")
+        if cs.with_defaults_basic_mode is .Some(bm) {
+            if cs.with_defaults_also_supported.len() > 0 {
+                let also_str: str = std.text.join(cs.with_defaults_also_supported, ", ")
+                out.push("  With-Defaults (RFC 6243): basic-mode=${bm}, also-supported=${also_str}\n")
+            } else {
+                out.push("  With-Defaults (RFC 6243): basic-mode=${bm}\n")
+            }
+        } else if cs.with_defaults_also_supported.len() > 0 {
+            let also_str: str = std.text.join(cs.with_defaults_also_supported, ", ")
+            out.push("  With-Defaults (RFC 6243): also-supported=${also_str}\n")
+        } else {
+            out.push("  With-Defaults (RFC 6243): not advertised\n")
+        }
+    }
+
     if report.capabilities.len() > 0 {
         out.push("Capabilities (${report.capabilities.len()}):\n")
         for i in 0..report.capabilities.len() { out.push("  ${report.capabilities[i]}\n") }
@@ -473,6 +953,9 @@ pub fn render_report_text(report: SessionReport) -> str {
         } else if r.ok {
             out.push("  <ok/>\n")
         }
+    }
+    for i in 0..report.notifications.len() {
+        out.push(render_notification_text(report.notifications[i]))
     }
     out
 }
@@ -502,31 +985,51 @@ pub fn error_exit_code(err: Error) -> u8 {
 
 pub fn render_help() -> str {
     let out: str = ""
-    out.push("nccli — RFC 6241 / 6242 NETCONF over SSH client (1.0 EOM & 1.1 Chunked framing)\n\n")
+    out.push("nccli — RFC 6241 / 6242 / 6243 / 5277 / 8526 NETCONF over SSH client (1.0 EOM & 1.1 Chunked)\n\n")
     out.push("USAGE:\n")
     out.push("  nccli <command> <host[:port]> [options...]\n\n")
     out.push("COMMANDS (default SSH port 830):\n")
-    out.push("  caps             Connect and print server capabilities, session-id & framing\n")
-    out.push("  get              Send <get> (--xpath, --subtree, or --filter-file)\n")
-    out.push("  get-config       Send <get-config> (--source running|candidate|startup)\n")
-    out.push("  edit-config      Send <edit-config> (--target candidate|running, --xml|-f|--stdin, --lock, --validate, --commit, --confirmed <s >)\n")
+    out.push("  caps             Connect and print server capabilities, NMDA/with-defaults extensions, session-id & framing\n")
+    out.push("  get              Send <get> (--xpath, --subtree, --filter-file, --with-defaults)\n")
+    out.push("  get-config       Send <get-config> (--source running|candidate|startup, --with-defaults)\n")
+    out.push("  edit-config      Send <edit-config> (--target candidate|running, --xml|-f|--stdin, --lock, --validate, --commit, --confirmed <s>, --persist <id>)\n")
+    out.push("  get-data         Send RFC 8526 NMDA <get-data> (--datastore operational|intended|running|candidate|startup, --with-origin, --with-defaults, --max-depth <n>, --config-filter <bool>)\n")
+    out.push("  edit-data        Send RFC 8526 NMDA <edit-data> (--datastore candidate|running|intended, --xml|-f|--stdin, --default-op merge|replace|none)\n")
+    out.push("  subscribe        Send RFC 5277 <create-subscription> and stream <notification> events (--stream, --start-time, --stop-time, --xpath|--subtree, --count <n>)\n")
+    out.push("  copy-config      Send <copy-config> (--source running|candidate|startup|url:... or --xml|-f|--stdin, --target running|candidate|startup)\n")
+    out.push("  delete-config    Send <delete-config> (--target startup|candidate)\n")
+    out.push("  kill-session     Send <kill-session> (--session-id <u64>)\n")
+    out.push("  cancel-commit    Send <cancel-commit> ([--persist-id <id>])\n")
     out.push("  validate         Validate a datastore (--source candidate)\n")
-    out.push("  commit           Commit candidate (--confirmed <secs>)\n")
+    out.push("  commit           Commit candidate ([--confirmed <secs>] [--persist <id> | --persist-id <id>])\n")
     out.push("  discard          Send <discard-changes>\n")
     out.push("  lock / unlock    Lock or unlock a datastore (--target candidate|running)\n")
     out.push("  rpc              Send an arbitrary raw XML RPC body (--xml|-f|--stdin)\n\n")
     out.push("OPTIONS:\n")
-    out.push("  -u, --user <name>        SSH username\n")
-    out.push("  -i, --identity <path>    SSH private key path\n")
-    out.push("  --port <u16>             NETCONF SSH port (default: 830)\n")
-    out.push("  --timeout-ms <u32>       RPC timeout in ms (default: 15000)\n")
-    out.push("  --insecure-host-key      Disable strict host-key checking\n")
-    out.push("  --legacy-ssh             Enable legacy DH-SHA1 KEX & ssh-rsa\n")
-    out.push("  --ssh-opt <Key=Val>      Repeatable OpenSSH -o option\n")
-    out.push("  --default-op <m|r|n>     edit-config default-operation (merge|replace|none)\n")
-    out.push("  --error-opt <s|c|r>      edit-config error-option (stop|continue|rollback)\n")
-    out.push("  --framing <1.0|1.1>      Framing mode for --dry-run preview (default: 1.1)\n")
-    out.push("  --exec-cmd <prog>        Use a local command transport instead of ssh\n")
+    out.push("  -u, --user <name>          SSH username\n")
+    out.push("  -i, --identity <path>      SSH private key path\n")
+    out.push("  --port <u16>               NETCONF SSH port (default: 830)\n")
+    out.push("  --timeout-ms <u32>         RPC timeout in ms (default: 15000)\n")
+    out.push("  --insecure-host-key        Disable strict host-key checking\n")
+    out.push("  --legacy-ssh               Enable legacy DH-SHA1 KEX & ssh-rsa\n")
+    out.push("  --ssh-opt <Key=Val>        Repeatable OpenSSH -o option\n")
+    out.push("  --datastore <ds>           NMDA datastore (operational|intended|running|candidate|startup)\n")
+    out.push("  --with-defaults <mode>     RFC 6243 mode (report-all|trim|explicit|report-all-tagged)\n")
+    out.push("  --with-origin              Include RFC 8526 origin annotations in get-data\n")
+    out.push("  --max-depth <n>            Limit RFC 8526 get-data tree depth (>= 1)\n")
+    out.push("  --config-filter <bool>     Filter RFC 8526 get-data to config true/false nodes\n")
+    out.push("  --default-op <m|r|n>       edit-config/edit-data default-operation (merge|replace|none)\n")
+    out.push("  --error-opt <s|c|r>        edit-config error-option (stop|continue|rollback)\n")
+    out.push("  --confirmed <secs>         Confirmed commit timeout in seconds (0 = server default)\n")
+    out.push("  --persist <id>             Make a confirmed commit persistent across sessions\n")
+    out.push("  --persist-id <id>          Confirm or cancel a persisted commit\n")
+    out.push("  --session-id <u64>         Target session-id for kill-session\n")
+    out.push("  --stream <name>            Notification stream name (e.g. NETCONF)\n")
+    out.push("  --start-time <rfc3339>     Notification replay start time\n")
+    out.push("  --stop-time <rfc3339>      Notification replay stop time\n")
+    out.push("  --count <n>                Stop subscribe after N notifications (0 = stream until EOF)\n")
+    out.push("  --framing <1.0|1.1>        Framing mode for --dry-run preview (default: 1.1)\n")
+    out.push("  --exec-cmd <prog>          Use a local command transport instead of ssh\n")
     out.push("  --dry-run / --hex / --raw / --json\n")
     out
 }

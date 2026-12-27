@@ -9,7 +9,7 @@ Package {
             name: "net.bgp"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.5.0"
+                tag: "v0.6.0"
                 path: "pkg/bgp"
             }
             caps: []

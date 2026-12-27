@@ -1,279 +1,5 @@
-/// RFC 8040 RESTCONF & RFC 8072 YANG Patch CLI client (`rccli`).
+/// RFC 8040 RESTCONF, RFC 8072 YANG Patch, RFC 8527 NMDA & SSE CLI client (`rccli`).
 namespace rccli
-
-pub const EXIT_OK: u8 = 0
-pub const EXIT_USAGE: u8 = 1
-pub const EXIT_PROTOCOL: u8 = 2
-pub const EXIT_NETWORK: u8 = 3
-
-@derive(std.Eq, std.Show, Copy)
-pub enum Command {
-    Discover,
-    YangLib,
-    Get,
-    Create,
-    Replace,
-    Merge,
-    YangPatch,
-    Delete,
-    Rpc,
-    EncodeKey,
-    Help,
-}
-
-@derive(std.Eq, std.Show, Copy)
-pub enum OutputFormat { Text, Json }
-
-@derive(std.Eq, std.Show, Copy)
-pub enum RunMode { Live, DryRun }
-
-@derive(std.Eq, std.Show)
-pub enum SecretSource { DefaultEnv, EnvVar(str), Inline(str) }
-
-@derive(std.Eq, std.Show)
-pub enum BodyInput { None, Inline(str), File(str), Stdin }
-
-@derive(std.Eq, std.Show)
-pub enum Error {
-    Usage(str),
-    Restconf(net.restconf.Error),
-    Io(str),
-}
-
-@derive(std.Eq, std.Show)
-pub struct CliConfig {
-    pub command: Command,
-    pub base_url: str = "",
-    pub resource_path: str = "",
-    pub root: str = "/restconf",
-    pub encoding: net.restconf.Encoding = .Json,
-    pub username: Option<str> = .None,
-    pub password_source: SecretSource = .DefaultEnv,
-    pub token_source: SecretSource = .DefaultEnv,
-    pub use_bearer: bool = false,
-    pub content_query: Option<net.restconf.ContentQuery> = .None,
-    pub depth: Option<u32> = .None,
-    pub fields: Option<str> = .None,
-    pub with_defaults: Option<net.restconf.WithDefaults> = .None,
-    pub if_match: Option<str> = .None,
-    pub if_none_match: Option<str> = .None,
-    pub body_input: BodyInput = .None,
-    pub patch_id: str = "patch-1",
-    pub patch_comment: Option<str> = .None,
-    pub patch_edits: Vec<str> = [],
-    pub timeout_ms: u32 = 15_000,
-    pub pretty_body: bool = false,
-    pub run_mode: RunMode = .Live,
-    pub output_format: OutputFormat = .Text,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct RestconfErrorRow {
-    pub error_type: str,
-    pub error_tag: str,
-    @std.Json(omit_empty)
-    pub error_path: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub error_message: Option<str> = .None,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct ExchangeReport {
-    pub command: str,
-    pub method: str,
-    pub url: str,
-    pub media_type: str,
-    pub dry_run: bool,
-    pub ok: bool,
-    @std.Json(omit_empty)
-    pub status: Option<u16> = .None,
-    @std.Json(omit_empty)
-    pub etag: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub location: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub rtt_us: Option<u64> = .None,
-    @std.Json(omit_empty)
-    pub request_body: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub body: Option<str> = .None,
-    pub errors: Vec<RestconfErrorRow> = [],
-}
-
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
-    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
-    args[idx + 1].clone()
-}
-
-priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
-    let n: u64 = std.num.parse_u64(raw.trim()) catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
-    }
-    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
-    n.to_u32()
-}
-
-pub fn Command.label(command: Command) -> str {
-    match command {
-        .Discover => "discover",
-        .YangLib => "yang-lib",
-        .Get => "get",
-        .Create => "create",
-        .Replace => "replace",
-        .Merge => "merge",
-        .YangPatch => "yang-patch",
-        .Delete => "delete",
-        .Rpc => "rpc",
-        .EncodeKey => "encode-key",
-        .Help => "help",
-    }
-}
-
-pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
-    if args.len() == 0 { return CliConfig { command: .Help } }
-    let command: Command = match ascii_lower(args[0]) {
-        "discover" | "host-meta" => .Discover,
-        "yang-lib" | "yang-library" => .YangLib,
-        "get" => .Get,
-        "create" | "post" => .Create,
-        "replace" | "put" => .Replace,
-        "merge" | "patch" => .Merge,
-        "yang-patch" | "ypatch" => .YangPatch,
-        "delete" | "del" => .Delete,
-        "rpc" | "op" => .Rpc,
-        "encode-key" | "key" => .EncodeKey,
-        "help" | "-h" | "--help" => return CliConfig { command: .Help },
-        _ => fail .Usage("unknown command '${args[0]}' (expected discover, yang-lib, get, create, replace, merge, yang-patch, delete, rpc, encode-key, help)"),
-    }
-    let config: CliConfig = CliConfig { command }
-    if command is .EncodeKey {
-        if args.len() < 2 { fail .Usage("encode-key requires a value to percent-encode") }
-        config.resource_path = args[1].clone()
-        return config
-    }
-
-    let i: u64 = 1
-    while i < args.len() {
-        let tok: str = args[i]
-        if tok == "-h" || tok == "--help" {
-            return CliConfig { command: .Help }
-        } else if tok == "--root" {
-            config.root = take_val(args, i, tok)?
-            i += 2
-        } else if tok == "--xml" {
-            config.encoding = .Xml
-            i += 1
-        } else if tok == "-u" || tok == "--user" {
-            config.username = .Some(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "-p" || tok == "--password" {
-            config.password_source = .Inline(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--password-env" {
-            config.password_source = .EnvVar(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--token" {
-            config.use_bearer = true
-            config.token_source = .Inline(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--token-env" {
-            config.use_bearer = true
-            config.token_source = .EnvVar(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--content" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
-            config.content_query = match v {
-                "all" => .Some(.All),
-                "config" => .Some(.Config),
-                "nonconfig" | "state" => .Some(.NonConfig),
-                _ => fail .Usage("--content must be all, config, or nonconfig"),
-            }
-            i += 2
-        } else if tok == "--depth" {
-            config.depth = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?)
-            i += 2
-        } else if tok == "--fields" {
-            config.fields = .Some(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--with-defaults" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
-            config.with_defaults = match v {
-                "report-all" => .Some(.ReportAll),
-                "trim" => .Some(.Trim),
-                "explicit" => .Some(.Explicit),
-                "report-all-tagged" => .Some(.ReportAllTagged),
-                _ => fail .Usage("--with-defaults must be report-all, trim, explicit, or report-all-tagged"),
-            }
-            i += 2
-        } else if tok == "--if-match" {
-            config.if_match = .Some(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--if-none-match" {
-            config.if_none_match = .Some(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "-d" || tok == "--data" {
-            config.body_input = .Inline(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "-f" || tok == "--file" {
-            config.body_input = .File(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--stdin" {
-            config.body_input = .Stdin
-            i += 1
-        } else if tok == "--patch-id" {
-            config.patch_id = take_val(args, i, tok)?
-            i += 2
-        } else if tok == "--comment" {
-            config.patch_comment = .Some(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--edit" {
-            config.patch_edits.push(take_val(args, i, tok)?)
-            i += 2
-        } else if tok == "--timeout-ms" {
-            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
-            i += 2
-        } else if tok == "--pretty" {
-            config.pretty_body = true
-            i += 1
-        } else if tok == "--dry-run" {
-            config.run_mode = .DryRun
-            i += 1
-        } else if tok == "--json" {
-            config.output_format = .Json
-            i += 1
-        } else if tok.starts_with("-") {
-            fail .Usage("unknown flag '${tok}' (run 'rccli help' for usage)")
-        } else if config.base_url.len() == 0 {
-            config.base_url = tok.clone()
-            i += 1
-        } else if config.resource_path.len() == 0 {
-            config.resource_path = tok.clone()
-            i += 1
-        } else {
-            fail .Usage("unexpected argument '${tok}'")
-        }
-    }
-
-    if config.base_url.len() == 0 {
-        fail .Usage("command '${config.command.label()}' requires a base URL (e.g. https://pe1.isp.net)")
-    }
-    if !(config.base_url.starts_with("http://") || config.base_url.starts_with("https://")) {
-        config.base_url = "https://${config.base_url}"
-    }
-    if (config.command is .Get | .Create | .Replace | .Merge | .YangPatch | .Delete | .Rpc) && config.resource_path.len() == 0 {
-        fail .Usage("command '${config.command.label()}' requires a YANG resource/RPC path")
-    }
-    config
-}
 
 priv fn resolve_auth(config: CliConfig) -> net.restconf.Auth needs { std.sys.Env } fails { Error } {
     if config.use_bearer {
@@ -298,7 +24,28 @@ priv fn resolve_auth(config: CliConfig) -> net.restconf.Auth needs { std.sys.Env
     .None
 }
 
-priv fn resolve_body(input: BodyInput, required: bool, label: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn build_target(config: CliConfig) -> net.restconf.Target needs { std.sys.Env } fails { Error } {
+    let auth: net.restconf.Auth = resolve_auth(config)?
+    let tmo: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: config.timeout_ms.to_u64(),
+        headers_ms: config.timeout_ms.to_u64(),
+        idle_ms: config.timeout_ms.to_u64(),
+        total_ms: config.timeout_ms.to_u64(),
+    }
+    net.restconf.Target {
+        base_url: config.base_url.clone(),
+        root: config.root.clone(),
+        encoding: config.encoding,
+        auth,
+        timeout: tmo,
+    }
+}
+
+priv fn resolve_body(
+    input: BodyInput,
+    required: bool,
+    label: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     match input {
         .None => if required { fail .Usage("${label} requires -d/--data, -f/--file, or --stdin") } else { .None },
         .Inline(s) => .Some(s.clone()),
@@ -319,61 +66,71 @@ priv fn resolve_body(input: BodyInput, required: bool, label: str) -> Option<str
     }
 }
 
-priv fn parse_patch_edit(idx: u64, spec: str) -> net.restconf.PatchEdit fails { Error } {
-    let c1: u64 = spec.find(":") catch { NotFound {} => fail .Usage("--edit must be '<op>:<target>[:<json>]'") }
-    let op_str: str = ascii_lower(spec[0..c1].trim())
-    let op: net.restconf.PatchOp = match op_str {
-        "create" => .Create,
-        "delete" => .Delete,
-        "insert" => .Insert,
-        "merge" => .Merge,
-        "move" => .Move,
-        "replace" => .Replace,
-        "remove" => .Remove,
-        _ => fail .Usage("unknown YANG Patch operation '${op_str}'"),
+priv fn error_items_to_rows(errors: Vec<net.restconf.ErrorItem>) -> Vec<RestconfErrorRow> {
+    let rows: Vec<RestconfErrorRow> = Vec.with_capacity(errors.len())
+    for i in 0..errors.len() {
+        let e: net.restconf.ErrorItem = errors[i]
+        rows.push(RestconfErrorRow {
+            error_type: e.error_type.clone(),
+            error_tag: e.error_tag.clone(),
+            error_app_tag: e.error_app_tag.clone(),
+            error_path: e.error_path.clone(),
+            error_message: e.error_message.clone(),
+        })
     }
-    let rest: str = spec[c1 + 1..spec.len()].clone()
-    let (target, val_json): (str, Option<str>) = match (try rest.find(":")).ok() {
-        .Some(c2) => (rest[0..c2].clone(), .Some(rest[c2 + 1..rest.len()].clone())),
-        .None => (rest, .None),
-    }
-    net.restconf.PatchEdit { edit_id: "e${idx + 1}", operation: op, target, value_json: val_json }
+    rows
 }
 
-priv fn build_yang_patch(config: CliConfig) -> net.restconf.YangPatch fails { Error } {
-    if config.patch_edits.len() == 0 { fail .Usage("yang-patch requires at least one --edit '<op>:<target>[:<json>]'") }
-    let edits: Vec<net.restconf.PatchEdit> = Vec.with_capacity(config.patch_edits.len())
-    for i in 0..config.patch_edits.len() {
-        edits.push(parse_patch_edit(i, config.patch_edits[i])?)
+/// Parses RFC 8040 §7.1 errors in either JSON or XML format via `net.restconf.parse_errors`.
+pub fn parse_restconf_errors(body: str, content_type: Option<str>) -> Vec<RestconfErrorRow> {
+    error_items_to_rows(net.restconf.parse_errors(body, content_type))
+}
+
+priv fn protocol_error_rows(
+    errors: Vec<net.restconf.ErrorItem>,
+    raw_body: str,
+    fallback_media_type: str,
+) -> Vec<RestconfErrorRow> {
+    if errors.len() > 0 {
+        return error_items_to_rows(errors)
     }
-    net.restconf.YangPatch { patch_id: config.patch_id.clone(), comment: config.patch_comment.clone(), edits }
+    if raw_body.len() > 0 {
+        return parse_restconf_errors(raw_body, .Some(fallback_media_type.clone()))
+    }
+    []
+}
+
+priv fn trim_slash_end(s: str) -> str {
+    if s.ends_with("/") && s.len() > 1 { return s[0..s.len() - 1].clone() }
+    s.clone()
 }
 
 pub fn execute(
     config: CliConfig,
 ) -> ExchangeReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Error } {
-    let auth: net.restconf.Auth = resolve_auth(config)?
-    let tmo: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: config.timeout_ms.to_u64(),
-        headers_ms: config.timeout_ms.to_u64(),
-        idle_ms: config.timeout_ms.to_u64(),
-        total_ms: config.timeout_ms.to_u64(),
-    }
-    let target: net.restconf.Target = net.restconf.Target {
-        base_url: config.base_url.clone(),
-        root: config.root.clone(),
-        encoding: config.encoding,
-        auth,
-        timeout: tmo,
-    }
+    let target: net.restconf.Target = build_target(config)?
     let q: net.restconf.QueryParams = net.restconf.QueryParams {
         content: config.content_query,
         depth: config.depth,
         fields: config.fields.clone(),
         with_defaults: config.with_defaults,
     }
+    let wp: net.restconf.WriteParams = net.restconf.WriteParams {
+        insert: config.insert_mode,
+        point: config.insert_point.clone(),
+    }
+    let sp: net.restconf.StreamParams = net.restconf.StreamParams {
+        filter: config.stream_filter.clone(),
+        start_time: config.stream_start_time.clone(),
+        stop_time: config.stream_stop_time.clone(),
+    }
+    let ds_label: Option<str> = match config.datastore {
+        .Some(ds) => .Some(ds.segment()),
+        .None => .None,
+    }
 
-    let base_clean: str = if target.base_url.ends_with("/") { target.base_url[0..target.base_url.len() - 1].clone() } else { target.base_url.clone() }
+    let base_clean: str = trim_slash_end(target.base_url)
+    let root_clean: str = trim_slash_end(target.root)
     let patch_obj: Option<net.restconf.YangPatch> = if config.command is .YangPatch {
         .Some(build_yang_patch(config)?)
     } else {
@@ -381,24 +138,72 @@ pub fn execute(
     }
     let (method, url, media_type, req_body): (str, str, str, Option<str>) = match config.command {
         .Discover => ("GET", "${base_clean}/.well-known/host-meta", net.restconf.MEDIA_XRD_XML, .None),
-        .YangLib => ("GET", "${base_clean}${target.root}/yang-library-version", target.encoding.media_type(), .None),
-        .Get => ("GET", net.restconf.data_url(target, config.resource_path, q), target.encoding.media_type(), .None),
-        .Create => ("POST", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), target.encoding.media_type(), resolve_body(config.body_input, true, "create")?),
-        .Replace => ("PUT", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), target.encoding.media_type(), resolve_body(config.body_input, true, "replace")?),
-        .Merge => ("PATCH", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), target.encoding.media_type(), resolve_body(config.body_input, true, "merge")?),
-        .YangPatch => {
-            let encoded: str = match patch_obj { .Some(p) => net.restconf.encode_yang_patch_json(p), .None => "" }
-            ("PATCH", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), net.restconf.MEDIA_YANG_PATCH_JSON, .Some(encoded))
+        .YangLib => ("GET", "${base_clean}${root_clean}/yang-library-version", target.encoding.media_type(), .None),
+        .Get => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_url(target, ds, config.resource_path, q),
+                .None => net.restconf.data_url(target, config.resource_path, q),
+            }
+            ("GET", u, target.encoding.media_type(), .None)
         },
-        .Delete => ("DELETE", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), target.encoding.media_type(), .None),
+        .Head => ("HEAD", net.restconf.data_url(target, config.resource_path, q), target.encoding.media_type(), .None),
+        .Options => ("OPTIONS", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), target.encoding.media_type(), .None),
+        .Create => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_write_url(target, ds, config.resource_path, wp),
+                .None => net.restconf.data_write_url(target, config.resource_path, wp),
+            }
+            ("POST", u, target.encoding.media_type(), resolve_body(config.body_input, true, "create")?)
+        },
+        .Replace => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_write_url(target, ds, config.resource_path, wp),
+                .None => net.restconf.data_write_url(target, config.resource_path, wp),
+            }
+            ("PUT", u, target.encoding.media_type(), resolve_body(config.body_input, true, "replace")?)
+        },
+        .Merge => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_url(target, ds, config.resource_path, net.restconf.QueryParams {}),
+                .None => net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}),
+            }
+            ("PATCH", u, target.encoding.media_type(), resolve_body(config.body_input, true, "merge")?)
+        },
+        .YangPatch => {
+            let (encoded, patch_mt): (str, str) = match config.encoding {
+                .Json => (
+                    match patch_obj { .Some(p) => net.restconf.encode_yang_patch_json(p), .None => "" },
+                    net.restconf.MEDIA_YANG_PATCH_JSON,
+                ),
+                .Xml => (
+                    match patch_obj { .Some(p) => net.restconf.encode_yang_patch_xml(p), .None => "" },
+                    net.restconf.MEDIA_YANG_PATCH_XML,
+                ),
+            }
+            ("PATCH", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), patch_mt, .Some(encoded))
+        },
+        .Delete => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_url(target, ds, config.resource_path, net.restconf.QueryParams {}),
+                .None => net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}),
+            }
+            ("DELETE", u, target.encoding.media_type(), .None)
+        },
         .Rpc => ("POST", net.restconf.operation_url(target, config.resource_path), target.encoding.media_type(), resolve_body(config.body_input, false, "rpc")?),
+        .Subscribe => ("GET", net.restconf.stream_url(target, config.resource_path, sp), net.restconf.MEDIA_EVENT_STREAM, .None),
         .EncodeKey | .Help => fail .Usage("internal"),
     }
 
     if config.run_mode is .DryRun {
         return ExchangeReport {
             command: config.command.label(),
-            method, url, media_type, dry_run: true, ok: true,
+            method,
+            url,
+            media_type,
+            dry_run: true,
+            ok: true,
+            datastore: ds_label,
+            last_event_id: config.last_event_id.clone(),
             request_body: req_body,
         }
     }
@@ -411,54 +216,84 @@ pub fn execute(
                 net.restconf.Response { status: 200u16, body: root }
             },
             .YangLib => net.restconf.yang_library_version(target)?,
-            .Get => match config.if_none_match {
-                .Some(etag) => match net.restconf.get_data_if_none_match(target, config.resource_path, etag, q)? {
-                    .Some(r) => r,
-                    .None => net.restconf.Response { status: 304u16, body: "" },
+            .Get => match config.datastore {
+                .Some(ds) => net.restconf.get_datastore(target, ds, config.resource_path, q)?,
+                .None => match config.if_none_match {
+                    .Some(etag) => match net.restconf.get_data_if_none_match(target, config.resource_path, etag, q)? {
+                        .Some(r) => r,
+                        .None => net.restconf.Response { status: 304u16, body: "" },
+                    },
+                    .None => net.restconf.get_data(target, config.resource_path, q)?,
                 },
-                .None => net.restconf.get_data(target, config.resource_path, q)?,
             },
-            .Create => net.restconf.create_data(target, config.resource_path, req_body ?? "")?,
-            .Replace => net.restconf.replace_data(target, config.resource_path, req_body ?? "", config.if_match)?,
-            .Merge => net.restconf.merge_data(target, config.resource_path, req_body ?? "", config.if_match)?,
+            .Head => net.restconf.head_data(target, config.resource_path, q)?,
+            .Options => net.restconf.options_data(target, config.resource_path)?,
+            .Create => match config.datastore {
+                .Some(ds) => net.restconf.create_datastore(target, ds, config.resource_path, req_body ?? "", wp)?,
+                .None => net.restconf.create_data_with(target, config.resource_path, req_body ?? "", wp)?,
+            },
+            .Replace => match config.datastore {
+                .Some(ds) => net.restconf.replace_datastore(target, ds, config.resource_path, req_body ?? "", config.if_match, wp)?,
+                .None => net.restconf.replace_data_with(target, config.resource_path, req_body ?? "", config.if_match, wp)?,
+            },
+            .Merge => match config.datastore {
+                .Some(ds) => net.restconf.merge_datastore(target, ds, config.resource_path, req_body ?? "", config.if_match)?,
+                .None => net.restconf.merge_data(target, config.resource_path, req_body ?? "", config.if_match)?,
+            },
             .YangPatch => match patch_obj {
                 .Some(p) => net.restconf.yang_patch(target, config.resource_path, p, config.if_match)?,
                 .None => net.restconf.Response { status: 400u16 },
             },
-            .Delete => net.restconf.delete_data(target, config.resource_path, config.if_match)?,
+            .Delete => match config.datastore {
+                .Some(ds) => net.restconf.delete_datastore(target, ds, config.resource_path, config.if_match)?,
+                .None => net.restconf.delete_data(target, config.resource_path, config.if_match)?,
+            },
             .Rpc => net.restconf.invoke_rpc(target, config.resource_path, req_body)?,
-            .EncodeKey | .Help => net.restconf.Response { status: 200u16 },
+            .Subscribe | .EncodeKey | .Help => net.restconf.Response { status: 200u16 },
         }
     }
     let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
 
     match res {
         .Ok(resp) => {
-            let final_body: str = if config.pretty_body && resp.body.len() > 0 {
+            let final_body: str = if config.pretty_body && resp.body.len() > 0 && !(config.encoding is .Xml) {
                 std.json.format_pretty(resp.body) catch { std.json.Bad { .. } => resp.body.clone() }
             } else {
                 resp.body.clone()
             }
             ExchangeReport {
-                command: config.command.label(), method, url, media_type, dry_run: false, ok: true,
-                status: .Some(resp.status), etag: resp.etag, location: resp.location,
-                rtt_us: .Some(rtt_us), request_body: req_body,
+                command: config.command.label(),
+                method,
+                url,
+                media_type,
+                dry_run: false,
+                ok: true,
+                datastore: ds_label,
+                status: .Some(resp.status),
+                etag: resp.etag,
+                last_modified: resp.last_modified,
+                content_type: resp.content_type,
+                allow: resp.allow,
+                location: resp.location,
+                rtt_us: .Some(rtt_us),
+                request_body: req_body,
                 body: if final_body.len() > 0 { .Some(final_body) } else { .None },
             }
         },
         .Err(.Protocol { status, errors, raw_body }) => {
-            let rows: Vec<RestconfErrorRow> = Vec.with_capacity(errors.len())
-            for i in 0..errors.len() {
-                let e: net.restconf.ErrorItem = errors[i]
-                rows.push(RestconfErrorRow {
-                    error_type: e.error_type.clone(), error_tag: e.error_tag.clone(),
-                    error_path: e.error_path.clone(), error_message: e.error_message.clone(),
-                })
-            }
+            let rows: Vec<RestconfErrorRow> = protocol_error_rows(errors, raw_body, target.encoding.media_type())
             ExchangeReport {
-                command: config.command.label(), method, url, media_type, dry_run: false, ok: false,
-                status: .Some(status), rtt_us: .Some(rtt_us), request_body: req_body,
-                body: if raw_body.len() > 0 { .Some(raw_body) } else { .None },
+                command: config.command.label(),
+                method,
+                url,
+                media_type,
+                dry_run: false,
+                ok: false,
+                datastore: ds_label,
+                status: .Some(status),
+                rtt_us: .Some(rtt_us),
+                request_body: req_body,
+                body: if raw_body.len() > 0 { .Some(raw_body.clone()) } else { .None },
                 errors: rows,
             }
         },
@@ -466,71 +301,73 @@ pub fn execute(
     }
 }
 
-priv fn format_rtt(rtt_us: u64) -> str {
-    let whole: u64 = rtt_us / 1000u64
-    let frac: u64 = (rtt_us % 1000u64) / 10u64
-    let pad: str = if frac < 10u64 { "0" } else { "" }
-    "${whole}.${pad}${frac} ms"
-}
-
-pub fn render_report_text(report: ExchangeReport) -> str {
-    let out: str = ""
-    if report.dry_run {
-        out.push("DRY-RUN ${report.method} ${report.url} (not transmitted)\n")
-        out.push("  Accept/Content-Type: ${report.media_type}\n")
-        if report.request_body is .Some(b) { out.push("  Body:\n${b}\n") }
-        return out
-    }
-    let st: u16 = report.status ?? 0u16
-    let rtt: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
-    let tag: str = if report.ok { "OK" } else { "ERROR" }
-    out.push("RESULT ${tag}  ${report.method} ${report.url}  status=${st}  rtt=${rtt}\n")
-    if report.etag is .Some(e) { out.push("  ETag: ${e}\n") }
-    if report.location is .Some(l) { out.push("  Location: ${l}\n") }
-    for i in 0..report.errors.len() {
-        let e: RestconfErrorRow = report.errors[i]
-        let msg: str = e.error_message ?? ""
-        out.push("  RESTCONF-ERROR [${e.error_type}/${e.error_tag}]: ${msg}\n")
-    }
-    if report.body is .Some(b) { out.push("${b}\n") }
-    out
-}
-
-pub fn render_report_json(report: ExchangeReport) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
-    std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
-    let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
-    "${text}\n"
-}
-
-pub fn render_help() -> str {
-    let out: str = ""
-    out.push("rccli — RFC 8040 RESTCONF & RFC 8072 YANG Patch client\n\n")
-    out.push("USAGE:\n")
-    out.push("  rccli <command> <base-url> [yang-path] [options...]\n")
-    out.push("  rccli encode-key <value>\n\n")
-    out.push("COMMANDS:\n")
-    out.push("  discover         Discover RESTCONF root via /.well-known/host-meta\n")
-    out.push("  yang-lib         GET {root}/yang-library-version\n")
-    out.push("  get              GET {root}/data/{path} (--content, --depth, --fields, --with-defaults, --if-none-match)\n")
-    out.push("  create (post)    POST {root}/data/{path} (-d|-f|--stdin)\n")
-    out.push("  replace (put)    PUT {root}/data/{path} (-d|-f|--stdin, --if-match)\n")
-    out.push("  merge (patch)    PATCH {root}/data/{path} (-d|-f|--stdin, --if-match)\n")
-    out.push("  yang-patch       RFC 8072 atomic YANG Patch (--edit '<op>:<target>[:<json>]')\n")
-    out.push("  delete           DELETE {root}/data/{path} (--if-match)\n")
-    out.push("  rpc              POST {root}/operations/{rpc-path} (optional -d|-f|--stdin)\n")
-    out.push("  encode-key       Percent-encode a YANG list key (e.g. GigabitEthernet0/0/1)\n\n")
-    out.push("OPTIONS:\n")
-    out.push("  -u, --user <name>        Basic auth username (password via -p, --password-env, or RESTCONF_PASSWORD)\n")
-    out.push("  --token / --token-env    Bearer token (or RESTCONF_TOKEN env var)\n")
-    out.push("  --root <path>            RESTCONF root path (default: /restconf)\n")
-    out.push("  --xml                    Use application/yang-data+xml instead of JSON\n")
-    out.push("  --pretty / --dry-run / --json / --timeout-ms <u32>\n")
-    out
-}
-
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
     std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+priv fn run_subscribe(
+    config: CliConfig,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    let target: net.restconf.Target = build_target(config)?
+    let sp: net.restconf.StreamParams = net.restconf.StreamParams {
+        filter: config.stream_filter.clone(),
+        start_time: config.stream_start_time.clone(),
+        stop_time: config.stream_stop_time.clone(),
+    }
+    let url: str = net.restconf.stream_url(target, config.resource_path, sp)
+    let t0: u64 = std.sys.Clock.now()
+    let opened: Result<net.restconf.EventStream, net.restconf.Error> = try net.restconf.subscribe_events(
+        target,
+        config.resource_path,
+        sp,
+        config.last_event_id,
+    )
+    let es: net.restconf.EventStream = match move opened {
+        .Ok(stream) => move stream,
+        .Err(.Protocol { status, errors, raw_body }) => {
+            let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+            let rows: Vec<RestconfErrorRow> = protocol_error_rows(errors, raw_body, target.encoding.media_type())
+            let report: ExchangeReport = ExchangeReport {
+                command: config.command.label(),
+                method: "GET",
+                url,
+                media_type: net.restconf.MEDIA_EVENT_STREAM,
+                dry_run: false,
+                ok: false,
+                last_event_id: config.last_event_id.clone(),
+                status: .Some(status),
+                rtt_us: .Some(rtt_us),
+                body: if raw_body.len() > 0 { .Some(raw_body.clone()) } else { .None },
+                errors: rows,
+            }
+            let out: str = match config.output_format {
+                .Text => render_report_text(report),
+                .Json => render_report_json(report),
+            }
+            write_stdout(out)?
+            return EXIT_PROTOCOL
+        },
+        .Err(other) => fail .Restconf(other),
+    }
+    defer net.restconf.EventStream.close(move es)
+
+    let received: u64 = 0
+    loop {
+        if config.event_count > 0 && received >= config.event_count {
+            break
+        }
+        let next_ev: Option<net.restconf.SseEvent> = es.next_event() catch {
+            re => fail .Restconf(re)
+        }
+        let .Some(ev) = next_ev else { break }
+        received += 1
+        let line: str = match config.output_format {
+            .Text => render_sse_event_text(received, ev, config.pretty_body),
+            .Json => render_sse_event_ndjson(ev),
+        }
+        write_stdout(line)?
+    }
+    EXIT_OK
 }
 
 pub fn run_cli(
@@ -548,6 +385,13 @@ pub fn run_cli(
             e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
         }
         return EXIT_OK
+    }
+    if config.command is .Subscribe && config.run_mode is .Live {
+        return run_subscribe(config) catch {
+            Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); EXIT_USAGE },
+            Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); EXIT_USAGE },
+            Error.Restconf(re) => { std.sys.Stdio.eprintln("RESTCONF error: ${re}"); EXIT_NETWORK },
+        }
     }
     let report: ExchangeReport = execute(config) catch {
         Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },

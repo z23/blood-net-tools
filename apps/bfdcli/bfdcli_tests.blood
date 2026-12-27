@@ -1,4 +1,4 @@
-/// Unit decode and live UDP loopback RFC 5880 BFD FSM negotiation tests for `bfdcli`.
+/// Unit decode, authentication, Echo, and live UDP loopback BFD / S-BFD tests for `bfdcli`.
 namespace bfdcli
 
 priv fn run_peer_bfd(fd: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Clock } fails { Error } {
@@ -20,6 +20,142 @@ priv fn run_peer_bfd(fd: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Clock } f
         if reply.state is .Up { break }
     }
     0u8
+}
+
+priv fn bind_and_announce(
+    port_ch: std.sync.Channel<u16>,
+) -> (net.bfd.UdpEndpoint, u16) needs { std.sys.Net } fails { Error } {
+    let ep: net.bfd.UdpEndpoint = net.bfd.UdpEndpoint.bind(std.sys.SocketAddr.localhost(0)) catch { e => fail .Bfd(e) }
+    let port_res = try ep.local_port()
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            net.bfd.UdpEndpoint.close(move ep)
+            fail .Bfd(e)
+        },
+    }
+    if port_ch.try_send(move port) is .Err(_) {
+        net.bfd.UdpEndpoint.close(move ep)
+        fail .Io("port channel closed")
+    }
+    (move ep, port)
+}
+
+priv fn run_auth_peer_bfd(
+    port_ch: std.sync.Channel<u16>,
+    rx_key: net.bfd.AuthKey,
+    tx_key: net.bfd.AuthKey,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (ep, _) = bind_and_announce(port_ch)?
+    defer net.bfd.UdpEndpoint.close(move ep)
+    let peer_sess: net.bfd.Session = net.bfd.Session.new(net.bfd.SessionConfig {
+        local_disc: 0x3333_4444u32,
+        desired_min_tx_us: 150_000u32,
+        required_min_rx_us: 150_000u32,
+        detect_mult: 3u8,
+    })
+    let tx_replay: net.bfd.AuthReplayState = net.bfd.AuthReplayState.new(500u32, true)
+    let sent_first: bool = false
+    for _ in 0..3u64 {
+        let rx_opt = ep.recv_control(3000u32) catch { e => fail .Bfd(e) }
+        let .Some((src, raw_wire, _)) = rx_opt else { break }
+        let now_us: u64 = std.sys.Clock.now() / 1000u64
+        let _evs = peer_sess.receive_authenticated(raw_wire.view_of(), rx_key, now_us) catch { e => fail .Bfd(e) }
+        let reply: net.bfd.ControlPacket = peer_sess.build_packet(.None)
+        let seq: u32 = if !sent_first {
+            sent_first = true
+            tx_replay.xmit_auth_seq
+        } else {
+            tx_replay.next_tx_seq(true)
+        }
+        ep.send_signed_control(src, reply, tx_key, seq) catch { e => fail .Bfd(e) }
+        if reply.state is .Up { break }
+    }
+    0u8
+}
+
+priv fn run_bad_key_peer_bfd(
+    port_ch: std.sync.Channel<u16>,
+    bad_key: net.bfd.AuthKey,
+) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (ep, _) = bind_and_announce(port_ch)?
+    defer net.bfd.UdpEndpoint.close(move ep)
+    let rx_opt = ep.recv_control(3000u32) catch { e => fail .Bfd(e) }
+    let .Some((src, _, pkt)) = rx_opt else { return 1u8 }
+    let reply: net.bfd.ControlPacket = net.bfd.ControlPacket {
+        state: .Init, my_discriminator: 0x5555_6666u32, your_discriminator: pkt.my_discriminator,
+    }
+    ep.send_signed_control(src, reply, bad_key, 900u32) catch { e => fail .Bfd(e) }
+    0u8
+}
+
+priv fn run_replay_peer_bfd(
+    port_ch: std.sync.Channel<u16>,
+    key: net.bfd.AuthKey,
+) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (ep, _) = bind_and_announce(port_ch)?
+    defer net.bfd.UdpEndpoint.close(move ep)
+    // First exchange: reply Down with seq=500 so client moves Down -> Init and records rcv_auth_seq=500.
+    let rx1 = ep.recv_control(3000u32) catch { e => fail .Bfd(e) }
+    let .Some((src1, _, pkt1)) = rx1 else { return 1u8 }
+    let reply1: net.bfd.ControlPacket = net.bfd.ControlPacket {
+        state: .Down,
+        my_discriminator: 0x4444_5555u32,
+        your_discriminator: pkt1.my_discriminator,
+        desired_min_tx_us: 200_000u32,
+        required_min_rx_us: 200_000u32,
+        detect_mult: 3u8,
+    }
+    ep.send_signed_control(src1, reply1, key, 500u32) catch { e => fail .Bfd(e) }
+
+    // Second exchange: intentionally replay seq=500 (must be rejected with ReplayDetected in meticulous mode!).
+    let rx2 = ep.recv_control(3000u32) catch { e => fail .Bfd(e) }
+    let .Some((src2, _, pkt2)) = rx2 else { return 1u8 }
+    let reply2: net.bfd.ControlPacket = net.bfd.ControlPacket {
+        state: .Init,
+        my_discriminator: 0x4444_5555u32,
+        your_discriminator: pkt2.my_discriminator,
+        desired_min_tx_us: 200_000u32,
+        required_min_rx_us: 200_000u32,
+        detect_mult: 3u8,
+    }
+    ep.send_signed_control(src2, reply2, key, 500u32) catch { e => fail .Bfd(e) }
+    0u8
+}
+
+priv fn run_reflector_ephemeral(
+    port_ch: std.sync.Channel<u16>,
+    config: CliConfig,
+    auth_key: Option<net.bfd.AuthKey>,
+) -> BfdReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let (ep, port) = bind_and_announce(port_ch)?
+    defer net.bfd.UdpEndpoint.close(move ep)
+    run_reflector_on(ep, "127.0.0.1:${port}", config, auth_key)?
+}
+
+priv fn run_echo_bouncer(fd: std.os.Fd, count: u64) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    for _ in 0..count {
+        buf.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buf, 1500) catch { e => fail .Io("${e}") }
+        let _ = std.sys.Net.send_to(fd, info.addr, buf.view_of()) catch { e => fail .Io("${e}") }
+    }
+    0u8
+}
+
+priv fn recv_port(ch: std.sync.Channel<u16>) -> u16 fails { Error } {
+    ch.recv() catch { _ => fail .Io("port channel closed") }
+}
+
+priv fn run_cli_capture(
+    args: Vec<str>,
+) -> (u8, str, str) needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    provide { std.sys.Stdio.Capture } {
+        let rc: u8 = run_cli(args)
+        let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail .Io("stdout utf8") }
+        let err: str = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => fail .Io("stderr utf8") }
+        (rc, out, err)
+    }
 }
 
 test "bfdcli negotiates RFC 5880 Down -> Init -> Up over live UDP loopback and decodes hex" {
@@ -52,6 +188,397 @@ test "bfdcli negotiates RFC 5880 Down -> Init -> Up over live UDP loopback and d
             let rc_dec: u8 = run_cli(["decode", hex_encode(sample_wire.view_of())])
             assert rc_dec == EXIT_OK
             assert std.sys.Stdio.Capture.stdout_text()?.contains("state=Up")
+        }
+    }
+}
+
+test "bfdcli sbfd initiator negotiates Down -> Up against live reflector over UDP loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Dry-run verifies default S-BFD port 7784 and Demand+Poll flags.
+        let (rc_dry, out_dry, _) = run_cli_capture([
+            "sbfd", "127.0.0.1", "--remote-disc", "9001", "--my-disc", "1001",
+            "--min-tx-ms", "50", "--mult", "3", "--dry-run", "--hex", "--json",
+        ])?
+        assert rc_dry == EXIT_OK
+        let rep_dry: BfdReport = std.json.decode<BfdReport>(out_dry)?
+        assert rep_dry.command == "sbfd" && rep_dry.dry_run && rep_dry.ok
+        assert rep_dry.target == "127.0.0.1:7784"
+        let .Some(pv_dry) = rep_dry.last_packet else { assert false; return }
+        assert pv_dry.flags == "P,D"
+        assert pv_dry.my_disc == "0x000003e9" && pv_dry.your_disc == "0x00002329"
+        assert pv_dry.hex is .Some(_)
+
+        // 2. Live UDP loopback: sbfd initiator talking to bfdcli reflector -> Down -> Up in 1 RTT.
+        let port_ch1: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move port_ch1)
+        let rcfg: CliConfig = parse_args([
+            "reflector", "--my-disc", "9001", "--min-rx-ms", "40", "--count", "1", "--timeout-ms", "3000",
+        ])?
+
+        scope {
+            let refl_task = fork { run_reflector_ephemeral(port_ch1, rcfg, .None)? }
+            let init_res = try {
+                let target: str = "127.0.0.1:${recv_port(port_ch1)?}"
+                run_cli_capture([
+                    "sbfd", target, "--remote-disc", "9001", "--my-disc", "1001",
+                    "--min-tx-ms", "100", "--mult", "3", "--timeout-ms", "3000", "--hex", "--json",
+                ])?
+            }
+            let refl_rep: BfdReport = refl_task.join()?
+            let (rc, out_json, _) = init_res?
+
+            assert rc == EXIT_OK
+            let rep: BfdReport = std.json.decode<BfdReport>(out_json)?
+            assert rep.command == "sbfd" && rep.ok && !rep.dry_run
+            assert rep.final_state == "Up"
+            assert rep.tx_interval_us == 100_000u64
+            assert rep.detect_time_us == 300_000u64
+            assert rep.rtt_us is .Some(_)
+            assert rep.packets_sent == 1u64 && rep.packets_received == 1u64
+            assert rep.transitions.len() == 1 && rep.transitions[0].contains("Down -> Up")
+            let .Some(pv) = rep.last_packet else { assert false; return }
+            assert pv.state == "Up" && pv.my_disc == "0x00002329" && pv.your_disc == "0x000003e9"
+            assert pv.flags.contains("F") && pv.flags.contains("C")
+            assert pv.hex is .Some(_)
+
+            assert refl_rep.command == "reflector" && refl_rep.ok
+            assert refl_rep.final_state == "Up"
+            assert refl_rep.packets_sent == 1u64 && refl_rep.packets_received == 1u64
+        }
+
+        // 3. AdminDown reflector keeps sbfd initiator Down with 1s RFC 7880 §7.3.3 backoff.
+        let port_ch2: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move port_ch2)
+        let ad_cfg: CliConfig = parse_args([
+            "reflector", "--my-disc", "9002", "--admin-down", "--count", "1", "--timeout-ms", "3000",
+        ])?
+
+        scope {
+            let ad_task = fork { run_reflector_ephemeral(port_ch2, ad_cfg, .None)? }
+            let ad_res = try {
+                let ad_target: str = "127.0.0.1:${recv_port(port_ch2)?}"
+                run_cli_capture([
+                    "sbfd", ad_target, "--remote-disc", "9002", "--my-disc", "1002",
+                    "--min-tx-ms", "50", "--mult", "3", "--timeout-ms", "3000", "--json",
+                ])?
+            }
+            let ad_rep: BfdReport = ad_task.join()?
+            let (rc_ad, out_ad, _) = ad_res?
+
+            assert rc_ad == EXIT_DOWN
+            let rep_ad: BfdReport = std.json.decode<BfdReport>(out_ad)?
+            assert !rep_ad.ok && rep_ad.final_state == "Down"
+            assert rep_ad.tx_interval_us == 1_000_000u64
+            assert ad_rep.final_state == "AdminDown" && ad_rep.packets_sent == 1u64
+        }
+    }
+}
+
+test "bfdcli authenticates BFD with meticulous-sha1 via BFD_AUTH_SECRET, enforces replay protection, and rejects bad keys" {
+    let good_key: net.bfd.AuthKey = net.bfd.AuthKey {
+        auth_type: .MeticulousKeyedSha1,
+        key_id: 1u8,
+        secret: std.bytes.of_str("lab-bfd-sha1-key!"),
+    }
+    let bad_key: net.bfd.AuthKey = net.bfd.AuthKey {
+        auth_type: .MeticulousKeyedSha1,
+        key_id: 1u8,
+        secret: std.bytes.of_str("wrong-bfd-secret!"),
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Live UDP loopback authenticated probe (good key -> Up + verified).
+        let ch_ok: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch_ok)
+
+        scope {
+            let peer = fork { run_auth_peer_bfd(ch_ok, good_key.clone(), good_key.clone())? }
+            let client_res = try {
+                let target_ok: str = "127.0.0.1:${recv_port(ch_ok)?}"
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("BFD_AUTH_SECRET", "lab-bfd-sha1-key!")
+                    run_cli_capture([
+                        "probe", target_ok, "--my-disc", "7001", "--min-tx-ms", "150", "--min-rx-ms", "150",
+                        "--auth", "meticulous-sha1", "--key-id", "1", "--secret-env", "BFD_AUTH_SECRET",
+                        "--auth-seq", "100", "--hex", "--json",
+                    ])?
+                }
+            }
+            let _ = peer.join()?
+            let (rc, out_json, _) = client_res?
+            assert rc == EXIT_OK
+            let rep: BfdReport = std.json.decode<BfdReport>(out_json)?
+            assert rep.ok && rep.final_state == "Up"
+            assert rep.auth_verified == .Some(true)
+            let .Some(pv) = rep.last_packet else { assert false; return }
+            assert pv.flags.contains("A")
+            assert pv.auth_type == .Some("meticulous-sha1")
+            assert pv.auth_key_id == .Some(1u8)
+            assert pv.auth_seq == .Some(500u32)
+            assert pv.auth_verified == .Some(true)
+        }
+
+        // 2. Live UDP loopback authenticated probe rejects a peer signing with a bad key!
+        let ch_bad: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch_bad)
+
+        scope {
+            let peer_bad = fork { run_bad_key_peer_bfd(ch_bad, bad_key.clone())? }
+            let bad_res = try {
+                let target_bad: str = "127.0.0.1:${recv_port(ch_bad)?}"
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("BFD_AUTH_SECRET", "lab-bfd-sha1-key!")
+                    run_cli_capture([
+                        "probe", target_bad, "--my-disc", "7002",
+                        "--auth", "meticulous-sha1", "--key-id", "1", "--secret-env", "BFD_AUTH_SECRET",
+                        "--timeout-ms", "2000",
+                    ])?
+                }
+            }
+            let _ = peer_bad.join()?
+            let (rc_bad, _, err_bad) = bad_res?
+            assert rc_bad == EXIT_NETWORK
+            assert err_bad.contains("BadAuth")
+        }
+
+        // 3. Live UDP loopback replay protection rejects duplicate meticulous sequence number!
+        let ch_rep: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch_rep)
+
+        scope {
+            let peer_rep = fork { run_replay_peer_bfd(ch_rep, good_key.clone())? }
+            let rep_res = try {
+                let target_rep: str = "127.0.0.1:${recv_port(ch_rep)?}"
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("BFD_AUTH_SECRET", "lab-bfd-sha1-key!")
+                    run_cli_capture([
+                        "probe", target_rep, "--my-disc", "7003",
+                        "--auth", "meticulous-sha1", "--key-id", "1", "--secret-env", "BFD_AUTH_SECRET",
+                        "--auth-seq", "200", "--timeout-ms", "2000",
+                    ])?
+                }
+            }
+            let _ = peer_rep.join()?
+            let (rc_rep, _, err_rep) = rep_res?
+            assert rc_rep == EXIT_NETWORK
+            assert err_rep.contains("ReplayDetected")
+        }
+
+        // 4. Live authenticated S-BFD reflector rejects bad-key + replayed packets and reflects valid signed probes!
+        let ch_sbfd: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch_sbfd)
+        let rcfg_auth: CliConfig = parse_args([
+            "reflector", "--my-disc", "9100", "--min-rx-ms", "30",
+            "--count", "2", "--timeout-ms", "3000",
+            "--auth", "meticulous-sha1", "--key-id", "1", "--secret-env", "BFD_AUTH_SECRET",
+            "--auth-seq", "800",
+        ])?
+
+        scope {
+            let refl = fork { run_reflector_ephemeral(ch_sbfd, rcfg_auth, .Some(good_key.clone()))? }
+            let sbfd_res = try {
+                let sbfd_port: u16 = recv_port(ch_sbfd)?
+                let sbfd_target: str = "127.0.0.1:${sbfd_port}"
+                let raw_sender: net.bfd.UdpEndpoint = net.bfd.UdpEndpoint.bind(std.sys.SocketAddr.localhost(0)) catch { e => fail Error.Bfd(e) }
+                defer net.bfd.UdpEndpoint.close(move raw_sender)
+                let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sbfd_port)
+
+                // (a) Bad-key probe -> rejected (BadAuth)
+                let probe_a: net.bfd.ControlPacket = net.bfd.ControlPacket {
+                    state: .Down, demand: true, poll: true, detect_mult: 3u8,
+                    my_discriminator: 8888u32, your_discriminator: 9100u32,
+                    desired_min_tx_us: 50_000u32, required_min_rx_us: 0u32,
+                }
+                raw_sender.send_signed_control(dst, probe_a, bad_key, 1u32) catch { e => fail Error.Bfd(e) }
+
+                // (b) Valid signed probe seq=10 -> reflected (#1), then replayed seq=10 -> rejected (ReplayDetected)
+                raw_sender.send_signed_control(dst, probe_a, good_key, 10u32) catch { e => fail Error.Bfd(e) }
+                let _ = raw_sender.recv_control(3000u32) catch { e => fail Error.Bfd(e) }
+                raw_sender.send_signed_control(dst, probe_a, good_key, 10u32) catch { e => fail Error.Bfd(e) }
+
+                // (c) Legitimate bfdcli sbfd initiator -> reflected (#2) and reaches Up!
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("BFD_AUTH_SECRET", "lab-bfd-sha1-key!")
+                    run_cli_capture([
+                        "sbfd", sbfd_target.clone(), "--remote-disc", "9100", "--my-disc", "1100",
+                        "--min-tx-ms", "50", "--timeout-ms", "3000",
+                        "--auth", "meticulous-sha1", "--key-id", "1", "--secret-env", "BFD_AUTH_SECRET",
+                        "--auth-seq", "42", "--json",
+                    ])?
+                }
+            }
+            let refl_rep: BfdReport = refl.join()?
+            let (rc_sb, out_sb, _) = sbfd_res?
+            assert rc_sb == EXIT_OK
+            let sb_rep: BfdReport = std.json.decode<BfdReport>(out_sb)?
+            assert sb_rep.ok && sb_rep.final_state == "Up" && sb_rep.auth_verified == .Some(true)
+            let .Some(sb_pv) = sb_rep.last_packet else { assert false; return }
+            assert sb_pv.auth_seq == .Some(801u32) && sb_pv.auth_verified == .Some(true)
+
+            assert refl_rep.ok && refl_rep.packets_sent == 2u64
+            assert refl_rep.auth_verified == .Some(true)
+            assert refl_rep.auth_errors == .Some(2u64)
+            let saw_bad: bool = false
+            let saw_rep: bool = false
+            for i in 0..refl_rep.transitions.len() {
+                if refl_rep.transitions[i].contains("BadAuth") { saw_bad = true }
+                if refl_rep.transitions[i].contains("ReplayDetected") { saw_rep = true }
+            }
+            assert saw_bad && saw_rep
+        }
+
+        // 5. Dry-run --hex + decode --auth round-trip across all 5 RFC 5880 auth modes (plus bad-key rejection).
+        let modes: Vec<str> = ["simple", "md5", "meticulous-md5", "sha1", "meticulous-sha1"]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BFD_AUTH_SECRET", "auth-secret-1234")
+            for i in 0..modes.len() {
+                let mode: str = modes[i]
+                let (rc_dry, out_dry, _) = run_cli_capture([
+                    "probe", "127.0.0.1", "--my-disc", "555",
+                    "--auth", mode.clone(), "--key-id", "7", "--auth-seq", "99",
+                    "--dry-run", "--hex", "--json",
+                ])?
+                assert rc_dry == EXIT_OK
+                let dry_rep: BfdReport = std.json.decode<BfdReport>(out_dry)?
+                let .Some(pv) = dry_rep.last_packet else { assert false; return }
+                assert pv.flags.contains("A")
+                assert pv.auth_type == .Some(mode.clone())
+                assert pv.auth_key_id == .Some(7u8)
+                let .Some(wire_hex) = pv.hex else { assert false; return }
+
+                // Verify with matching key via decode --auth (reading default BFD_AUTH_SECRET)
+                let (rc_ok, out_ok, _) = run_cli_capture([
+                    "decode", wire_hex.clone(), "--auth", mode.clone(), "--key-id", "7", "--json",
+                ])?
+                assert rc_ok == EXIT_OK
+                let dec_rep: BfdReport = std.json.decode<BfdReport>(out_ok)?
+                assert dec_rep.auth_verified == .Some(true)
+
+                // Reject with wrong secret via decode --auth
+                let (rc_bad, _, err_bad) = run_cli_capture([
+                    "decode", wire_hex.clone(), "--auth", mode.clone(), "--key-id", "7", "--secret", "wrong-secret!",
+                ])?
+                assert rc_bad == EXIT_NETWORK
+                assert err_bad.contains("BadAuth")
+            }
+        }
+    }
+}
+
+test "bfdcli echo dry-run hex, decode --echo round-trip, and live UDP loopback echo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Echo --dry-run --hex -> decode --echo round-trip
+        let (rc_dry, out_dry, _) = run_cli_capture([
+            "echo", "127.0.0.1", "--my-disc", "0x12345678", "--seq", "7",
+            "--payload", "ping", "--dry-run", "--hex", "--json",
+        ])?
+        assert rc_dry == EXIT_OK
+        let rep: BfdReport = std.json.decode<BfdReport>(out_dry)?
+        assert rep.command == "echo" && rep.dry_run && rep.ok
+        assert rep.target == "127.0.0.1:3785"
+        let .Some(ev) = rep.echo_packet else { assert false; return }
+        assert ev.discriminator == "0x12345678"
+        assert ev.seq == 7u32
+        assert ev.payload_len == 4u64
+        assert ev.payload_hex == .Some("70696e67")
+        let .Some(echo_hex) = ev.hex else { assert false; return }
+
+        // Decode --echo JSON round-trip
+        let (rc_dec, out_dec, _) = run_cli_capture(["decode", "--echo", echo_hex.clone(), "--hex", "--json"])?
+        assert rc_dec == EXIT_OK
+        let dec_rep: BfdReport = std.json.decode<BfdReport>(out_dec)?
+        assert dec_rep.command == "decode" && dec_rep.ok && dec_rep.final_state == "Echo"
+        let .Some(dev) = dec_rep.echo_packet else { assert false; return }
+        assert dev.discriminator == "0x12345678"
+        assert dev.seq == 7u32
+        assert dev.timestamp_us == ev.timestamp_us
+        assert dev.payload_len == 4u64
+        assert dev.payload_hex == .Some("70696e67")
+        assert dev.hex == .Some(echo_hex.clone())
+
+        // Decode --echo text rendering
+        let (rc_txt, txt, _) = run_cli_capture(["decode", "--echo", echo_hex.clone()])?
+        assert rc_txt == EXIT_OK
+        assert txt.contains("Echo: disc=0x12345678 seq=7")
+
+        // Decode --echo rejects non-echo packet
+        let (rc_bad_echo, _, err_bad_echo) = run_cli_capture(["decode", "--echo", "0000000000000000000000000000000000000000"])?
+        assert rc_bad_echo == EXIT_NETWORK
+        assert err_bad_echo.contains("BadEcho")
+
+        // 2. Live UDP loopback echo exchange
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let echo_target: str = "127.0.0.1:${std.sys.Net.local_port(fd)?}"
+
+        scope {
+            let bouncer = fork { run_echo_bouncer(fd, 2u64)? }
+            let echo_res = try run_cli_capture([
+                "echo", echo_target.clone(), "--my-disc", "9999", "--count", "2",
+                "--timeout-ms", "2000", "--json",
+            ])
+            let _ = bouncer.join()?
+            let (rc_live, out_live, _) = echo_res?
+            assert rc_live == EXIT_OK
+            let live_rep: BfdReport = std.json.decode<BfdReport>(out_live)?
+            assert live_rep.ok && live_rep.final_state == "Up"
+            assert live_rep.packets_sent == 2u64 && live_rep.packets_received == 2u64
+            assert live_rep.rtt_us is .Some(_)
+            let .Some(lev) = live_rep.echo_packet else { assert false; return }
+            assert lev.discriminator == "0x0000270f" && lev.seq == 2u32
+        }
+    }
+}
+
+test "bfdcli validates CLI flags, defaults, and usage exit codes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let (rc_help, help_txt, _) = run_cli_capture(["help"])?
+            assert rc_help == EXIT_OK
+            assert help_txt.contains("sbfd") && help_txt.contains("reflector") && help_txt.contains("echo")
+            assert help_txt.contains("meticulous-sha1") && help_txt.contains("BFD_AUTH_SECRET")
+
+            // Missing required flags
+            assert run_cli_capture(["sbfd", "127.0.0.1"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["reflector"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["echo"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["decode"])?.0 == EXIT_USAGE
+
+            // Invalid discriminator / auth / echo combinations
+            assert run_cli_capture(["sbfd", "127.0.0.1", "--remote-disc", "0"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["reflector", "--my-disc", "0"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["probe", "127.0.0.1", "--auth", "bogus"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["probe", "127.0.0.1", "--secret", "orphan"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["probe", "127.0.0.1", "--auth", "simple"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["echo", "127.0.0.1", "--my-disc", "1", "--auth", "simple", "--secret", "x"])?.0 == EXIT_USAGE
+            assert run_cli_capture(["decode", "--echo", "42464445", "--auth", "simple", "--secret", "x"])?.0 == EXIT_USAGE
+
+            // Preserved --multihop default port (4784) & reflector --listen/--dry-run checks
+            let (rc_mh, out_mh, _) = run_cli_capture(["probe", "127.0.0.1", "--multihop", "--my-disc", "12", "--dry-run", "--json"])?
+            assert rc_mh == EXIT_OK
+            let rep_mh: BfdReport = std.json.decode<BfdReport>(out_mh)?
+            assert rep_mh.target == "127.0.0.1:4784" && rep_mh.dry_run
+
+            let (rc_rfl, out_rfl, _) = run_cli_capture(["reflector", "--listen", "127.0.0.1", "--port", "7784", "--my-disc", "9001", "--dry-run", "--json"])?
+            assert rc_rfl == EXIT_OK
+            let rep_rfl: BfdReport = std.json.decode<BfdReport>(out_rfl)?
+            assert rep_rfl.command == "reflector" && rep_rfl.target == "127.0.0.1:7784" && rep_rfl.dry_run
+
+            // Text rendering of authenticated decode shows [verified]
+            std.sys.Env.Test.set("BFD_AUTH_SECRET", "text-verify-key!")
+            let (rc_pd, out_pd, _) = run_cli_capture([
+                "probe", "127.0.0.1", "--my-disc", "42",
+                "--auth", "meticulous-sha1", "--key-id", "3", "--auth-seq", "77",
+                "--dry-run", "--hex", "--json",
+            ])?
+            assert rc_pd == EXIT_OK
+            let rep_pd: BfdReport = std.json.decode<BfdReport>(out_pd)?
+            let .Some(PacketView { hex: .Some(hex_pd), .. }) = rep_pd.last_packet else { assert false; return }
+            let (rc_dt, out_dt, _) = run_cli_capture([
+                "decode", hex_pd, "--auth", "meticulous-sha1", "--key-id", "3",
+            ])?
+            assert rc_dt == EXIT_OK
+            assert out_dt.contains("auth=meticulous-sha1(kid=3,seq=77) [verified]")
         }
     }
 }
