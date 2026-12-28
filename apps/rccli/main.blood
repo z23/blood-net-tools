@@ -406,12 +406,21 @@ pub fn run_cli(
     if report.ok { EXIT_OK } else { EXIT_PROTOCOL }
 }
 
-pub fn main() -> u8 {
+/// Live entrypoint wiring `http.DnsLookup` & `http.ClientFetch` around [[run_cli]] (used by `main` and `bnet`).
+pub fn run_live(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
     let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
         allow_http: true,
         allow_private_ips: true,
     }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
-        run_cli(std.os.args())
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        run_cli(args)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_live(std.os.args())
     }
 }

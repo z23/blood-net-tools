@@ -27,27 +27,27 @@
             <a href="#conventions">Conventions</a>
             <a href="https://net.bloodpkgs.org/">blood-net</a>
             <a href="https://github.com/z23/blood-net-tools">GitHub</a>
-            <span class="version-pill">v0.4.0 &middot; blood-net v0.6.0 &middot; blood 0.0.24</span>
+            <span class="version-pill">v0.5.0 &middot; blood-net v0.6.0 &middot; blood 0.0.24</span>
           </nav>
         </div>
 
         <h1>ISP &amp; network ops CLIs in <span>Blood</span>.</h1>
         <p class="lead">
-          15 standalone native CLI binaries built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net</code></a> —
+          One unified <code>bnet</code> CLI <em>plus</em> 15 standalone native <code>*cli</code> binaries built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net</code></a> —
           crisp one-liners for day-to-day triage alongside deep protocol visibility
           (<code>--dry-run</code>, <code>--hex</code>, <code>--json</code>, env-var secrets, built-in reference catalogs, and scriptable exit codes).
         </p>
 
         <div class="hero-stats">
-          <div class="stat"><b>15</b> native CLIs</div>
-          <div class="stat"><b>82</b> passing tests</div>
+          <div class="stat"><b>bnet</b> + <b>15</b> standalone CLIs</div>
+          <div class="stat"><b>84</b> passing tests</div>
           <div class="stat"><b>0</b> <code>std.Unsafe</code></div>
           <div class="stat"><b>0</b> lint findings</div>
           <div class="stat">CI: <b>Linux &amp; macOS</b></div>
         </div>
 
         <div class="hero-cmd">
-          <code id="hero-build-cmd">git clone https://github.com/z23/blood-net-tools &amp;&amp; cd blood-net-tools &amp;&amp; blood test</code>
+          <code id="hero-build-cmd">git clone https://github.com/z23/blood-net-tools &amp;&amp; cd blood-net-tools &amp;&amp; blood build bnet.main -o target/bnet</code>
           <button class="copy-btn" type="button" data-copy-target="hero-build-cmd">Copy</button>
         </div>
       </div>
@@ -57,7 +57,7 @@
       <section id="tools">
         <h2>CLI Suite</h2>
         <p class="section-sub">
-          Every binary compiles directly from this Blood workspace (<code>blood build &lt;app&gt;.main -o target/&lt;app&gt;</code>) into a self-contained native executable (420&nbsp;KB&ndash;2.4&nbsp;MB).
+          Use all 15 tools through a single <code>bnet &lt;subcommand&gt;</code> binary (e.g. <code>bnet rad</code>, <code>bnet snmp</code>, <code>bnet rpki</code>, <code>bnet nl</code>) or build any standalone <code>*cli</code> executable directly (<code>blood build &lt;app&gt;.main -o target/&lt;app&gt;</code>).
         </p>
 
         <div class="toolbar">
@@ -81,16 +81,17 @@
         </p>
 
         <div class="tabs" role="tablist" aria-label="CLI examples">
-          <button class="tab-btn active" type="button" data-example="aaa">radcli · dhcpcli · taccli</button>
+          <button class="tab-btn active" type="button" data-example="bnet">bnet (unified)</button>
+          <button class="tab-btn" type="button" data-example="aaa">radcli · dhcpcli · taccli</button>
           <button class="tab-btn" type="button" data-example="mgmt">snmpcli · nccli · rccli · gnmicli · sshcli</button>
           <button class="tab-btn" type="button" data-example="routing">bgpcli · dnscli · bfdcli</button>
           <button class="tab-btn" type="button" data-example="telemetry">flowcli · sflowcli · syslogcli · nlcli</button>
-          <button class="tab-btn" type="button" data-example="build">Build &amp; Install All 15</button>
+          <button class="tab-btn" type="button" data-example="build">Build &amp; Install All</button>
         </div>
 
         <div class="code-panel">
           <div class="code-header">
-            <span id="example-title">AAA, BNG CoA, DHCPv4/v6 Bulk Leasequery &amp; TACACS+ SINGLE_CONNECT</span>
+            <span id="example-title">Unified bnet CLI — one binary for all 15 protocols</span>
             <button class="copy-btn" type="button" data-copy-target="example-code">Copy</button>
           </div>
           <pre><code id="example-code"></code></pre>

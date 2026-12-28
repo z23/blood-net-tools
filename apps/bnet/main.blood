@@ -1,0 +1,349 @@
+/// `bnet` — unified ISP & network operations CLI dispatching directly to all 15 `blood-net-tools` tools.
+namespace bnet
+
+pub const VERSION: str = "0.5.0"
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolInfo {
+    pub command: str,
+    pub aliases: Vec<str>,
+    pub binary: str,
+    pub category: str,
+    pub library: str,
+    pub summary: str,
+}
+
+/// Canonical catalog of all 15 integrated network operations subcommands.
+pub fn tool_catalog() -> Vec<ToolInfo> {
+    [
+        ToolInfo {
+            command: "rad",
+            aliases: ["radius", "radcli"],
+            binary: "radcli",
+            category: "aaa",
+            library: "net.radius",
+            summary: "RADIUS AAA (PAP/CHAP/MS-CHAPv2/EAP-MD5), BNG CoA/Disconnect, FreeRADIUS dicts & RadSec TCP",
+        },
+        ToolInfo {
+            command: "dhcp",
+            aliases: ["dhcpcli"],
+            binary: "dhcpcli",
+            category: "aaa",
+            library: "net.dhcp",
+            summary: "DHCPv4/v6 DORA, SARR, Option 82/43/125, RFC 3118 Auth, UDP/TCP Bulk Leasequery",
+        },
+        ToolInfo {
+            command: "tac",
+            aliases: ["tacacs", "taccli"],
+            binary: "taccli",
+            category: "aaa",
+            library: "net.tacacs",
+            summary: "TACACS+ authen (ASCII/PAP/CHAP/MS-CHAPv2), author, acct, enable, chpass & SINGLE_CONNECT",
+        },
+        ToolInfo {
+            command: "ssh",
+            aliases: ["cli", "sshcli"],
+            binary: "sshcli",
+            category: "mgmt",
+            library: "net.cli",
+            summary: "Multi-vendor NOS SSH/PTY runner (IOS/IOS-XR/6WIND/EOS/Junos/SR OS/RouterOS/VyOS/Linux)",
+        },
+        ToolInfo {
+            command: "nc",
+            aliases: ["netconf", "nccli"],
+            binary: "nccli",
+            category: "mgmt",
+            library: "net.netconf",
+            summary: "NETCONF over SSH (1.0/1.1 framing, NMDA get-data/edit-data, RFC 5277 subscribe, commit)",
+        },
+        ToolInfo {
+            command: "rc",
+            aliases: ["restconf", "rccli"],
+            binary: "rccli",
+            category: "mgmt",
+            library: "net.restconf",
+            summary: "RESTCONF & YANG Patch (JSON/XML), NMDA datastores, HEAD/OPTIONS & live SSE subscribe",
+        },
+        ToolInfo {
+            command: "gnmi",
+            aliases: ["gnmicli"],
+            binary: "gnmicli",
+            category: "mgmt",
+            library: "net.gnmi",
+            summary: "OpenConfig gNMI over HTTP/2 gRPC (Capabilities, Get, Set, Subscribe stream/once/poll)",
+        },
+        ToolInfo {
+            command: "snmp",
+            aliases: ["snmpcli"],
+            binary: "snmpcli",
+            category: "mgmt",
+            library: "net.snmp",
+            summary: "SNMPv1/v2c/v3 USM poller (authPriv SHA/AES), set, trap, inform, table pivot, sysinfo & ifaces",
+        },
+        ToolInfo {
+            command: "dns",
+            aliases: ["dnscli"],
+            binary: "dnscli",
+            category: "routing",
+            library: "net.dns",
+            summary: "dig-style DNS client (/etc/resolv.conf, PTR, TCP AXFR/IXFR, TSIG, DNSSEC/SVCB/HTTPS/EDNS0)",
+        },
+        ToolInfo {
+            command: "bgp",
+            aliases: ["bmp", "rpki", "bgpcli"],
+            binary: "bgpcli",
+            category: "routing",
+            library: "net.bgp",
+            summary: "BMP v3 collector, BGP-4 FSM passive speaker, RPKI-RTR + ROV validator & VPN/EVPN/FlowSpec decode",
+        },
+        ToolInfo {
+            command: "bfd",
+            aliases: ["sbfd", "bfdcli"],
+            binary: "bfdcli",
+            category: "routing",
+            library: "net.bfd",
+            summary: "BFD control FSM probe, RFC 7880 Seamless BFD initiator & reflector, MD5/SHA-1 auth & echo",
+        },
+        ToolInfo {
+            command: "flow",
+            aliases: ["ipfix", "netflow", "flowcli"],
+            binary: "flowcli",
+            category: "telemetry",
+            library: "net.ipfix",
+            summary: "IPFIX (v10) & NetFlow v9/v5 UDP/TCP collector with exporter-scoped TemplateCache & IANA IEs",
+        },
+        ToolInfo {
+            command: "sflow",
+            aliases: ["sflowcli"],
+            binary: "sflowcli",
+            category: "telemetry",
+            library: "net.sflow",
+            summary: "sFlow v5 collector & decoder (QinQ/MPLS/VXLAN/GRE headers, MPLS/NAT/BGP/TCP-Info & host counters)",
+        },
+        ToolInfo {
+            command: "syslog",
+            aliases: ["log", "syslogcli"],
+            binary: "syslogcli",
+            category: "telemetry",
+            library: "net.syslog",
+            summary: "RFC 5424 & RFC 3164 Syslog UDP/TCP (RFC 6587) sender, filtered live tailer & line decoder",
+        },
+        ToolInfo {
+            command: "nl",
+            aliases: ["netlink", "nlcli"],
+            binary: "nlcli",
+            category: "telemetry",
+            library: "net.netlink",
+            summary: "Linux NETLINK_ROUTE inspector (summary, links --stats, addrs, routes, policy FIB lookup, neigh)",
+        },
+    ]
+}
+
+priv fn write_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: ${kind}")
+    }
+}
+
+priv fn slice_tail(args: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if start >= args.len() { return out }
+    for i in start..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+priv fn prepend_arg(first: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(rest.len() + 1)
+    out.push(first.clone())
+    for i in 0..rest.len() {
+        out.push(rest[i].clone())
+    }
+    out
+}
+
+/// Renders the grouped top-level help overview for `bnet`.
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("bnet ${VERSION} — unified ISP & network operations CLI (blood-net-tools · 15 tools)\n\n")
+    out.push("USAGE:\n")
+    out.push("  bnet <subcommand> [args...]\n")
+    out.push("  bnet help [subcommand]\n")
+    out.push("  bnet list [--json]\n")
+    out.push("  bnet version\n\n")
+    out.push("AAA & ACCESS:\n")
+    out.push("  rad     (radius, radcli)     RADIUS AAA, BNG CoA/Disconnect, FreeRADIUS dicts & RadSec TCP\n")
+    out.push("  dhcp    (dhcpcli)            DHCPv4/v6 DORA, SARR, Option 82/43/125, Auth & Bulk Leasequery\n")
+    out.push("  tac     (tacacs, taccli)     TACACS+ authen/author/acct/enable/chpass & SINGLE_CONNECT\n\n")
+    out.push("DEVICE MANAGEMENT:\n")
+    out.push("  ssh     (cli, sshcli)        Multi-vendor NOS SSH/PTY runner (9 vendor profiles)\n")
+    out.push("  nc      (netconf, nccli)     NETCONF over SSH (NMDA get-data/edit-data, RFC 5277 subscribe)\n")
+    out.push("  rc      (restconf, rccli)    RESTCONF & YANG Patch (JSON/XML, NMDA, SSE subscribe)\n")
+    out.push("  gnmi    (gnmicli)            OpenConfig gNMI over HTTP/2 gRPC\n")
+    out.push("  snmp    (snmpcli)            SNMPv1/v2c/v3 USM poller, set, trap, inform, table & ifaces\n\n")
+    out.push("ROUTING & CORE SERVICES:\n")
+    out.push("  dns     (dnscli)             dig-style DNS (/etc/resolv.conf, PTR, AXFR/IXFR, TSIG, DNSSEC)\n")
+    out.push("  bgp     (bgpcli)             BMP v3 collector, BGP-4 FSM, RPKI-RTR + ROV & VPN/EVPN decode\n")
+    out.push("    bmp                        Shortcut for: bnet bgp bmp ...\n")
+    out.push("    rpki                       Shortcut for: bnet bgp rpki ...\n")
+    out.push("  bfd     (bfdcli)             BFD control FSM probe, S-BFD initiator/reflector, auth & echo\n")
+    out.push("    sbfd                       Shortcut for: bnet bfd sbfd ...\n\n")
+    out.push("TELEMETRY, LOGGING & LINUX KERNEL:\n")
+    out.push("  flow    (ipfix, netflow)     IPFIX / NetFlow v9 & v5 UDP/TCP collector & IANA IE catalog\n")
+    out.push("  sflow   (sflowcli)           sFlow v5 tunnel-aware collector (QinQ/MPLS/VXLAN/GRE & counters)\n")
+    out.push("  syslog  (log, syslogcli)     RFC 5424/3164 Syslog UDP/TCP sender, tailer & parser\n")
+    out.push("  nl      (netlink, nlcli)     Linux NETLINK_ROUTE summary, links, routes, policy FIB & neigh\n\n")
+    out.push("EXAMPLES:\n")
+    out.push("  bnet rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run\n")
+    out.push("  bnet snmp sysinfo bng-syd01.isp.net -v 3 -u netops -l authPriv -a sha256 -x aes128\n")
+    out.push("  bnet rpki rpki.isp.net:3323 --validate 203.0.113.0/24 65001\n")
+    out.push("  bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434\n\n")
+    out.push("All 15 standalone binaries (*cli) remain available alongside `bnet`.\n")
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn render_list(as_json: bool) -> str {
+    let tools: Vec<ToolInfo> = tool_catalog()
+    if as_json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+        std.json.encode_pretty_into(tools, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let txt: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(tools) }
+        return "${txt}\n"
+    }
+    let out: str = "COMMAND   BINARY      LIBRARY       SUMMARY\n"
+    for i in 0..tools.len() {
+        let t: ToolInfo = tools[i]
+        out.push("${pad_right(t.command, 10)}${pad_right(t.binary, 12)}${pad_right(t.library, 14)}${t.summary}\n")
+    }
+    out
+}
+
+priv fn dispatch_tool(
+    cmd: str,
+    sub_args: Vec<str>,
+) -> Option<u8> needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.TlsRoots,
+    pty.PtySys,
+    std.os.Libc,
+    taccli.TacacsSession,
+    net.netlink.Netlink,
+} {
+    match cmd.lower() {
+        "rad" | "radius" | "radcli" => .Some(radcli.run_live(sub_args)),
+        "dhcp" | "dhcpcli" => .Some(dhcpcli.run_live(sub_args)),
+        "tac" | "tacacs" | "taccli" => .Some(taccli.run_cli(sub_args)),
+        "ssh" | "cli" | "sshcli" => .Some(sshcli.run_cli(sub_args)),
+        "nc" | "netconf" | "nccli" => .Some(nccli.run_cli(sub_args)),
+        "rc" | "restconf" | "rccli" => .Some(rccli.run_live(sub_args)),
+        "gnmi" | "gnmicli" => .Some(gnmicli.run_live(sub_args)),
+        "snmp" | "snmpcli" => .Some(snmpcli.run_live(sub_args)),
+        "dns" | "dnscli" => .Some(dnscli.run_live(sub_args)),
+        "bgp" | "bgpcli" => .Some(bgpcli.run_cli(sub_args)),
+        "bmp" => .Some(bgpcli.run_cli(prepend_arg("bmp", sub_args))),
+        "rpki" => .Some(bgpcli.run_cli(prepend_arg("rpki", sub_args))),
+        "bfd" | "bfdcli" => .Some(bfdcli.run_cli(sub_args)),
+        "sbfd" => .Some(bfdcli.run_cli(prepend_arg("sbfd", sub_args))),
+        "flow" | "ipfix" | "netflow" | "flowcli" => .Some(flowcli.run_cli(sub_args)),
+        "sflow" | "sflowcli" => .Some(sflowcli.run_cli(sub_args)),
+        "syslog" | "log" | "syslogcli" => .Some(syslogcli.run_live(sub_args)),
+        "nl" | "netlink" | "nlcli" => .Some(nlcli.run_cli(sub_args)),
+        _ => .None,
+    }
+}
+
+/// Testable unified CLI driver accepting explicit `args` and returning the process exit code.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.TlsRoots,
+    pty.PtySys,
+    std.os.Libc,
+    taccli.TacacsSession,
+    net.netlink.Netlink,
+} {
+    if args.len() == 0 {
+        write_out(render_help())
+        return EXIT_OK
+    }
+
+    let first: str = args[0].lower()
+    if first == "-h" || first == "--help" {
+        write_out(render_help())
+        return EXIT_OK
+    }
+    if first == "-v" || first == "-V" || first == "--version" || first == "version" {
+        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.6.0 · 15 tools)\n")
+        return EXIT_OK
+    }
+    if first == "list" || first == "tools" {
+        let as_json: bool = false
+        for i in 1..args.len() {
+            let tok: str = args[i]
+            if tok == "--json" { as_json = true }
+            else if tok == "-h" || tok == "--help" {
+                write_out("USAGE: bnet list [--json]\n")
+                return EXIT_OK
+            } else {
+                std.sys.Stdio.eprintln("error: unknown flag '${tok}' for 'bnet list'")
+                return EXIT_USAGE
+            }
+        }
+        write_out(render_list(as_json))
+        return EXIT_OK
+    }
+    if first == "help" {
+        if args.len() == 1 {
+            write_out(render_help())
+            return EXIT_OK
+        }
+        let target: str = args[1]
+        if dispatch_tool(target, ["--help"]) is .Some(rc) {
+            return rc
+        }
+        std.sys.Stdio.eprintln("error: unknown subcommand '${target}' (run 'bnet list' to see all 15 tools)")
+        return EXIT_USAGE
+    }
+
+    let rest: Vec<str> = slice_tail(args, 1)
+    match dispatch_tool(args[0], rest) {
+        .Some(rc) => rc,
+        .None => {
+            std.sys.Stdio.eprintln("error: unknown subcommand '${args[0]}' (run 'bnet help' or 'bnet list')")
+            EXIT_USAGE
+        },
+    }
+}
+
+/// Process entrypoint for the `bnet` unified binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+        run_cli(std.os.args())
+    }
+}

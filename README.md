@@ -4,7 +4,20 @@ ISP & network operations CLI suite built in [Blood](https://github.com/anomalyco
 
 Designed for network engineers who want crisp one-liners for day-to-day triage alongside deep wire-level visibility (`--dry-run`, `--hex`, `--json`, raw protocol overrides, env-var secrets, built-in reference catalogs, and script-friendly exit codes).
 
-## Tools (15 Native CLIs)
+## Unified CLI (`bnet`) + 15 Standalone Binaries (`*cli`)
+
+Use **`bnet`** (`apps/bnet`) as a single multi-protocol command (`bnet rad ...`, `bnet dhcp ...`, `bnet snmp ...`, `bnet rpki ...`, `bnet nl ...`) **or** install any of the 15 standalone `*cli` executables individually — both share the exact same implementation with zero duplication.
+
+```sh
+bnet list
+bnet rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
+bnet snmp sysinfo bng-syd01.example.net -v 3 -u netops -l authPriv -a sha256 -x aes128
+bnet rpki rpki.example.net:3323 --validate 203.0.113.0/24 65001
+bnet sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1
+bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434
+```
+
+### Tools (15 Protocol Subcommands / Standalone CLIs)
 
 ### AAA, Subscriber & Access
 | Binary | Path | Built on | What it does |
@@ -43,24 +56,27 @@ Designed for network engineers who want crisp one-liners for day-to-day triage a
 - **Safe previewing:** Active/mutating tools support `--dry-run` (build/encode/sign and inspect the exact frame or command without touching live gear).
 - **Wire-level inspection:** `--hex` prints raw wire bytes and `--json` emits clean JSON / NDJSON for `jq` pipelines.
 - **Built-in reference catalogs:** `radcli dict [--dict <file>]`, `dhcpcli options`, `snmpcli mibs`, `sshcli profiles`, `flowcli fields` (all accept an optional substring filter).
-- **Zero `std.Unsafe` & strict lint:** Every app passes `blood check`, `blood lint` (`0 findings`), and `blood test` (82/82 tests) across Linux and macOS.
+- **Zero `std.Unsafe` & strict lint:** Every app passes `blood check`, `blood lint` (`0 findings`), and `blood test` (84/84 tests) across Linux and macOS.
 
 ## Building & Installing
 
 ```sh
-# Check, lint, and test all 15 tools (unit + live loopback UDP/TCP/HTTP2/PTY/Netlink tests)
+# Check, lint, and test all 16 apps (bnet + 15 standalone CLIs)
 blood check
 blood lint
 blood test
 
-# Build all 15 standalone native binaries
+# Build the unified `bnet` binary (all 15 protocols in one executable)
 mkdir -p target
+blood build bnet.main -o target/bnet
+
+# Build all 15 standalone native binaries as well
 for app in radcli dhcpcli taccli snmpcli sshcli nccli rccli gnmicli dnscli bgpcli bfdcli flowcli sflowcli syslogcli nlcli; do
   blood build "${app}.main" -o "target/${app}"
 done
 
 # Optional: install onto $PATH
-install -m 0755 target/{radcli,dhcpcli,taccli,snmpcli,sshcli,nccli,rccli,gnmicli,dnscli,bgpcli,bfdcli,flowcli,sflowcli,syslogcli,nlcli} ~/.local/bin/
+install -m 0755 target/{bnet,radcli,dhcpcli,taccli,snmpcli,sshcli,nccli,rccli,gnmicli,dnscli,bgpcli,bfdcli,flowcli,sflowcli,syslogcli,nlcli} ~/.local/bin/
 ```
 
 ## Quick Examples

@@ -184,6 +184,21 @@ const TOOLS = [
 ];
 
 const EXAMPLES = {
+  bnet: {
+    title: "Unified bnet CLI — one binary for all 15 protocols",
+    code: `# List all 15 integrated tools or get subcommand help
+bnet list
+bnet help snmp
+
+# Run any tool via short protocol name, alias, or shortcut (rpki / bmp / sbfd)
+bnet rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
+bnet dhcp bulk-lq 192.0.2.50 --remote-id "bng-syd01" --json
+bnet snmp sysinfo bng-syd01.isp.net -v 3 -u netops -l authPriv -a sha256 -x aes128
+bnet rpki rpki.isp.net:3323 --validate 203.0.113.0/24 65001
+bnet sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1
+bnet nc get-data pe1.isp.net -u ops --datastore operational --with-origin
+bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434 --json`,
+  },
   aaa: {
     title: "AAA, BNG CoA, DHCPv4/v6 Bulk Leasequery & TACACS+ SINGLE_CONNECT",
     code: `# RADIUS MS-CHAPv2 with runtime FreeRADIUS vendor dictionary & BNG CoA
@@ -245,21 +260,21 @@ nlcli summary
 nlcli route 1.1.1.1 --dscp 46 --proto udp --dport 33434 --json`,
   },
   build: {
-    title: "Check, Lint, Test & Install All 15 Native Binaries",
+    title: "Check, Lint, Test & Install bnet + All 15 Standalone Binaries",
     code: `git clone https://github.com/z23/blood-net-tools.git
 cd blood-net-tools
 
-# Verify everything (82 tests across unit + live UDP/TCP/HTTP2/PTY/Netlink loopbacks)
+# Verify everything (84 tests across unit + live UDP/TCP/HTTP2/PTY/Netlink loopbacks)
 blood check
 blood lint
 blood test
 
-# Build & install all 15 native executables into ~/.local/bin
+# Build unified bnet + all 15 standalone executables & install into ~/.local/bin
 mkdir -p target
-for app in radcli dhcpcli taccli snmpcli sshcli nccli rccli gnmicli dnscli bgpcli bfdcli flowcli sflowcli syslogcli nlcli; do
+for app in bnet radcli dhcpcli taccli snmpcli sshcli nccli rccli gnmicli dnscli bgpcli bfdcli flowcli sflowcli syslogcli nlcli; do
   blood build "\${app}.main" -o "target/\${app}"
 done
-install -m 0755 target/{radcli,dhcpcli,taccli,snmpcli,sshcli,nccli,rccli,gnmicli,dnscli,bgpcli,bfdcli,flowcli,sflowcli,syslogcli,nlcli} ~/.local/bin/`,
+install -m 0755 target/{bnet,radcli,dhcpcli,taccli,snmpcli,sshcli,nccli,rccli,gnmicli,dnscli,bgpcli,bfdcli,flowcli,sflowcli,syslogcli,nlcli} ~/.local/bin/`,
   },
 };
 
@@ -359,4 +374,4 @@ document.getElementById("tool-search").addEventListener("input", (ev) => {
 });
 
 renderTools();
-renderExample("aaa");
+renderExample("bnet");
