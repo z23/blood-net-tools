@@ -288,58 +288,10 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     config
 }
 
-/// Splits `host`, `host:port`, `[ipv6]:port`, or bare `ipv6` into `(host, port)`.
-pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let trimmed: str = target.trim()
-    if trimmed.len() == 0 { fail .Usage("empty target address") }
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch {
-            NotFound {} => fail .Usage("unclosed '[' in '${target}'")
-        }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() {
-            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
-            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "target port")?)
-        }
-    } else {
-        let colons: u64 = 0
-        let first_colon: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first_colon = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first_colon].clone()
-            parsed_port = .Some(parse_u16_flag(trimmed[first_colon + 1..trimmed.len()].clone(), "target port")?)
-        } else {
-            host = trimmed
-        }
-    }
-    if host.len() == 0 { fail .Usage("missing host in '${target}'") }
-    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? default_port }
-    (host, port)
-}
-
-/// Resolves `target` to a concrete `std.sys.SocketAddr`.
-pub fn resolve_target(
-    target: str,
-    port_override: Option<u16>,
-) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let (host, port) = split_host_port(target, net.tacacs.PORT_DEFAULT, port_override)?
-    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
-        e => fail .Resolve { host: host.clone(), detail: "${e}" }
-    }
-    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses returned" } }
-    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
-        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "invalid address '${addrs[0]}'" }
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
     }
 }
 
@@ -827,7 +779,9 @@ pub layer TacacsSession.Live: TacacsSession needs { std.sys.Net, std.sys.Poll, s
 pub fn execute(
     config: CliConfig,
 ) -> ExchangeReport needs { std.sys.Env, std.sys.Dns, std.sys.Random, TacacsSession } fails { Error } {
-    let server: std.sys.SocketAddr = resolve_target(config.target, config.port_override)?
+    let server: std.sys.SocketAddr = cliutil.resolve_target(config.target, net.tacacs.PORT_DEFAULT, config.port_override) catch {
+        e => fail map_target_err(e)
+    }
     let secret: str = resolve_secret(config)?
     let maybe_pw: Option<str> = resolve_password(config.password_source)?
     if (config.command is .Authen | .Check | .Enable | .Chpass) && maybe_pw is .None && config.run_mode is .Send {

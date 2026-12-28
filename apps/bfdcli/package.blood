@@ -14,5 +14,6 @@ Package {
             }
             caps: [.Net]
         }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
     ]
 }

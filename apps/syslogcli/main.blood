@@ -262,20 +262,10 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     config
 }
 
-priv fn resolve_target(config: CliConfig) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    if (try std.sys.SocketAddr.parse(config.target)).ok() is .Some(sa) {
-        return match config.port_override { .Some(p) => sa.with_port(p), .None => sa }
-    }
-    let port: u16 = config.port_override ?? net.syslog.PORT_UDP
-    if (try std.sys.IpAddr.parse(config.target)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let addrs: Vec<str> = std.sys.Dns.resolve(config.target) catch {
-        e => fail .Resolve { host: config.target.clone(), detail: "${e}" }
-    }
-    if addrs.len() == 0 { fail .Resolve { host: config.target.clone(), detail: "no addresses" } }
-    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
-        std.Malformed { .. } => fail .Resolve { host: config.target.clone(), detail: "bad address" }
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
     }
 }
 
@@ -316,7 +306,9 @@ priv fn encode_send_wire(msg: net.syslog.Message, config: CliConfig) -> Vec<u8> 
 priv fn execute_send(
     config: CliConfig,
 ) -> SyslogEventOut needs { std.sys.Dns, std.sys.Net, net.syslog.Syslog } fails { Error } {
-    let dst: std.sys.SocketAddr = resolve_target(config)?
+    let dst: std.sys.SocketAddr = cliutil.resolve_target(config.target, net.syslog.PORT_UDP, config.port_override) catch {
+        e => fail map_target_err(e)
+    }
     let sds: Vec<net.syslog.SdElement> = build_structured_data(config)?
     let ver: u8 = if config.wire_format is .Rfc3164 { 0u8 } else { 1u8 }
     let msg: net.syslog.Message = net.syslog.Message {

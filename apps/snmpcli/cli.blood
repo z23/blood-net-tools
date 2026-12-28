@@ -434,65 +434,11 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     config
 }
 
-/// Splits `host`, `host:port`, `[ipv6]:port`, or bare `ipv6` into `(host, port)`.
-pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let trimmed: str = target.trim()
-    if trimmed.len() == 0 { fail .Usage("empty target address") }
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '[' in '${target}'") }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() {
-            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
-            let p: u16 = parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "target port")?
-            if p == 0u16 { fail .Usage("port must be 1..65535") }
-            parsed_port = .Some(p)
-        }
-    } else {
-        let colons: u64 = 0
-        let first_colon: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first_colon = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first_colon].clone()
-            let p: u16 = parse_u16_flag(trimmed[first_colon + 1..trimmed.len()].clone(), "target port")?
-            if p == 0u16 { fail .Usage("port must be 1..65535") }
-            parsed_port = .Some(p)
-        } else {
-            host = trimmed
-        }
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
     }
-    if host.len() == 0 { fail .Usage("missing host in '${target}'") }
-    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? default_port }
-    (host, port)
-}
-
-priv fn resolve_target_with_port(
-    target: str,
-    default_port: u16,
-    port_override: Option<u16>,
-) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let (host, port) = split_host_port(target, default_port, port_override)?
-    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
-        e => fail .Resolve { host: host.clone(), detail: "${e}" }
-    }
-    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses returned" } }
-    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
-        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "invalid address '${addrs[0]}'" }
-    }
-}
-
-/// Resolves `target` into a `std.sys.SocketAddr` defaulting to SNMP port 161.
-pub fn resolve_target(target: str, port_override: Option<u16>) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    resolve_target_with_port(target, net.snmp.PORT_DEFAULT, port_override)?
 }
 
 priv fn resolve_community(source: CommunitySource) -> str needs { std.sys.Env } fails { Error } {
@@ -1106,10 +1052,13 @@ pub fn execute(
     net.snmp.Snmp,
 } fails { Error } {
     let reg: net.snmp.MibRegistry = merged_mib_registry()
-    let agent: std.sys.SocketAddr = if config.command is .Trap | .Inform {
-        resolve_target_with_port(config.target, net.snmp.PORT_TRAP, config.port_override)?
+    let default_port: u16 = if config.command is .Trap | .Inform {
+        net.snmp.PORT_TRAP
     } else {
-        resolve_target(config.target, config.port_override)?
+        net.snmp.PORT_DEFAULT
+    }
+    let agent: std.sys.SocketAddr = cliutil.resolve_target(config.target, default_port, config.port_override) catch {
+        e => fail map_target_err(e)
     }
     let ver_label: str = match config.version {
         .V1 => "v1",

@@ -17,5 +17,6 @@ Package {
         Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
     ]
 }

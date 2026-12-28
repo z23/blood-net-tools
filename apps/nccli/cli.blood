@@ -109,38 +109,6 @@ priv fn parse_copy_source(raw: str, flag: str) -> net.netconf.ConfigSource fails
     fail .Usage("${flag} must be running, candidate, startup, or url:<uri> (got '${raw}')")
 }
 
-pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let trimmed: str = target.trim()
-    if trimmed.len() == 0 { fail .Usage("empty target host") }
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '[' in '${target}'") }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() {
-            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
-            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "port")?)
-        }
-    } else {
-        let colons: u64 = 0
-        let first: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first].clone()
-            parsed_port = .Some(parse_u16_flag(trimmed[first + 1..trimmed.len()].clone(), "port")?)
-        } else {
-            host = trimmed
-        }
-    }
-    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? net.netconf.PORT_SSH }
-    (host, port)
-}
-
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
     let command: Command = match ascii_lower(args[0]) {
@@ -581,7 +549,10 @@ priv fn build_transport_cmd(config: CliConfig) -> (std.sys.Command, Vec<str>) fa
             (cmd, argv)
         },
         .None => {
-            let (host, port) = split_host_port(config.target, config.port_override)?
+            let (host, port) = cliutil.split_host_port(config.target, net.netconf.PORT_SSH, config.port_override) catch {
+                cliutil.TargetError.Usage(msg) => fail .Usage(msg),
+                cliutil.TargetError.Resolve { host, detail } => fail .Usage("resolve ${host}: ${detail}"),
+            }
             let extra: Vec<str> = []
             if config.legacy_ssh {
                 extra.push("-o")

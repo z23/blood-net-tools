@@ -582,3 +582,23 @@ test "bfdcli validates CLI flags, defaults, and usage exit codes" {
         }
     }
 }
+
+test "bfdcli resolves hostname:port and bracketed IPv6 peers via cliutil" {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory, std.sys.Env.Test } {
+            std.sys.DnsTable.set("pe1.example.com", ["198.51.100.2"])
+            let (rc1, out1, _) = run_cli_capture(["sbfd", "pe1.example.com:7785", "--remote-disc", "1001", "--dry-run", "--json"])?
+            assert rc1 == EXIT_OK
+            let rep1: BfdReport = std.json.decode<BfdReport>(out1)?
+            assert rep1.target == "198.51.100.2:7785"
+
+            let (rc2, out2, _) = run_cli_capture(["sbfd", "[2001:db8::2]", "--remote-disc", "1001", "--dry-run", "--json"])?
+            assert rc2 == EXIT_OK
+            let rep2: BfdReport = std.json.decode<BfdReport>(out2)?
+            assert rep2.target == "[2001:db8::2]:7784"
+
+            let (rc3, _, _) = run_cli_capture(["sbfd", ":7784", "--remote-disc", "1001", "--dry-run"])?
+            assert rc3 == EXIT_USAGE
+        }
+    }
+}

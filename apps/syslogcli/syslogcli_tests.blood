@@ -448,3 +448,24 @@ test "live UDP rfc3164 + Filter (--app-filter/--host-filter/--sd-id), decode --s
         }
     }
 }
+
+test "syslogcli send resolves hostname:port and bracketed IPv6 targets via cliutil" {
+    provide { std.sys.Host, net.syslog.Syslog.Live } {
+        provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+            std.sys.DnsTable.set("syslog.example.com", ["198.51.100.44"])
+            let rc1: u8 = run_cli(["send", "syslog.example.com:6514", "hello", "--dry-run", "--json"])
+            assert rc1 == EXIT_OK
+            let out1: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out1.contains("198.51.100.44:6514")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc2: u8 = run_cli(["send", "[2001:db8::10]", "hello", "--dry-run", "--json"])
+            assert rc2 == EXIT_OK
+            let out2: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out2.contains("[2001:db8::10]:514")
+
+            let rc3: u8 = run_cli(["send", ":514", "hello", "--dry-run"])
+            assert rc3 == EXIT_USAGE
+        }
+    }
+}

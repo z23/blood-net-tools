@@ -148,3 +148,13 @@ test "gnmicli maps transport failures to EXIT_NETWORK and gRPC auth errors to EX
         }
     }
 }
+
+test "gnmicli rejects empty host and invalid port targets via cliutil" {
+    provide { std.sys.Host, http.DnsLookup } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            assert run_cli(["caps", ":6030", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["caps", "[]:6030", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["caps", "198.51.100.1:0", "--dry-run"]) == EXIT_USAGE
+        }
+    }
+}

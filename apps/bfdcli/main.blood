@@ -429,25 +429,18 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     config
 }
 
-priv fn resolve_peer(config: CliConfig) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let default_port: u16 = match config.command {
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
+    }
+}
+
+priv fn bfd_default_port(config: CliConfig) -> u16 {
+    match config.command {
         .Sbfd => net.bfd.PORT_SBFD,
         .Echo => net.bfd.PORT_ECHO,
         _ => if config.multihop { net.bfd.PORT_MULTIHOP } else { net.bfd.PORT_SINGLE_HOP },
-    }
-    if (try std.sys.SocketAddr.parse(config.target)).ok() is .Some(sa) {
-        return match config.port_override { .Some(p) => sa.with_port(p), .None => sa }
-    }
-    let port: u16 = config.port_override ?? default_port
-    if (try std.sys.IpAddr.parse(config.target)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let addrs: Vec<str> = std.sys.Dns.resolve(config.target) catch {
-        e => fail .Resolve { host: config.target.clone(), detail: "${e}" }
-    }
-    if addrs.len() == 0 { fail .Resolve { host: config.target.clone(), detail: "no addresses" } }
-    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
-        std.Malformed { .. } => fail .Resolve { host: config.target.clone(), detail: "bad address" }
     }
 }
 
@@ -634,7 +627,9 @@ priv fn execute_decode(config: CliConfig) -> BfdReport needs { std.sys.Env } fai
 priv fn execute_probe(
     config: CliConfig,
 ) -> BfdReport needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
-    let peer: std.sys.SocketAddr = resolve_peer(config)?
+    let peer: std.sys.SocketAddr = cliutil.resolve_target(config.target, bfd_default_port(config), config.port_override) catch {
+        e => fail map_target_err(e)
+    }
     let auth_key: Option<net.bfd.AuthKey> = resolve_auth_key(config)?
     let disc: u32 = match config.local_disc { .Some(d) => d, .None => random_disc()? }
     let scfg: net.bfd.SessionConfig = net.bfd.SessionConfig {
@@ -732,7 +727,9 @@ priv fn execute_probe(
 priv fn execute_sbfd(
     config: CliConfig,
 ) -> BfdReport needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
-    let peer: std.sys.SocketAddr = resolve_peer(config)?
+    let peer: std.sys.SocketAddr = cliutil.resolve_target(config.target, bfd_default_port(config), config.port_override) catch {
+        e => fail map_target_err(e)
+    }
     let auth_key: Option<net.bfd.AuthKey> = resolve_auth_key(config)?
     let disc: u32 = match config.local_disc { .Some(d) => d, .None => random_disc()? }
     let .Some(remote_disc) = config.remote_disc else { fail .Usage("sbfd requires --remote-disc <u32>") }
@@ -963,7 +960,9 @@ priv fn execute_reflector(
 priv fn execute_echo(
     config: CliConfig,
 ) -> BfdReport needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
-    let peer: std.sys.SocketAddr = resolve_peer(config)?
+    let peer: std.sys.SocketAddr = cliutil.resolve_target(config.target, bfd_default_port(config), config.port_override) catch {
+        e => fail map_target_err(e)
+    }
     let disc: u32 = match config.local_disc { .Some(d) => d, .None => random_disc()? }
     let payload: Vec<u8> = if config.echo_payload.len() > 0 { std.bytes.of_str(config.echo_payload) } else { [] }
 
