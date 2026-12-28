@@ -1,22 +1,8 @@
 /// Unit, dry-run, mock, and live TCP loopback integration tests for `taccli`.
 namespace taccli
 
-priv fn test_hex_nibble(b: u8) -> u8 {
-    if b >= '0' && b <= '9' { b - '0' }
-    else if b >= 'a' && b <= 'f' { 10u8 + (b - 'a') }
-    else { 10u8 + (b - 'A') }
-}
-
 priv fn test_hex_decode(s: str) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
-    let i: u64 = 0
-    while i + 1 < s.len() {
-        let hi: u8 = test_hex_nibble(s.byte(i))
-        let lo: u8 = test_hex_nibble(s.byte(i + 1))
-        out.push((hi << 4u8) | lo)
-        i += 2
-    }
-    out
+    std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => [] }
 }
 
 test "command line splits cleanly into RFC 8907 shell cmd/cmd-arg AV pairs" {

@@ -2,7 +2,6 @@
 /// OID parser, hex codec, and SMI value formatter for `snmpcli`.
 namespace snmpcli
 
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
 
 /// Symbolic MIB entry mapping a human name to a numeric OID prefix.
 @derive(std.Eq, std.Show)
@@ -14,33 +13,6 @@ pub struct MibEntry {
 }
 
 /// Lowercases ASCII letters in `text`.
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-/// Encodes `data` as lowercase hexadecimal.
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
-priv fn parse_hex_nibble(b: u8, raw: str) -> u8 fails { Error } {
-    if b >= '0' && b <= '9' { b - '0' }
-    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
-    else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 }
-    else { fail .Usage("invalid hex digit in '${raw}'") }
-}
-
 /// Decodes a hexadecimal string (optional `0x` prefix, optional `:` / whitespace separators) into bytes.
 pub fn hex_decode(raw: str) -> Vec<u8> fails { Error } {
     let trimmed: str = raw.trim()
@@ -61,8 +33,8 @@ pub fn hex_decode(raw: str) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = Vec.with_capacity(clean.len() / 2)
     let i: u64 = 0
     while i < clean.len() {
-        let hi: u8 = parse_hex_nibble(clean[i], raw)?
-        let lo: u8 = parse_hex_nibble(clean[i + 1], raw)?
+        let .Some(hi) = std.enc.hex_nibble(clean[i]) else { fail .Usage("invalid hex digit in '${raw}'") }
+        let .Some(lo) = std.enc.hex_nibble(clean[i + 1]) else { fail .Usage("invalid hex digit in '${raw}'") }
         out.push((hi << 4u8) | lo)
         i += 2
     }
@@ -73,9 +45,7 @@ priv fn hex_colon(data: [u8]) -> str {
     let out: str = std.text.with_capacity(data.len() * 3)
     for i in 0..data.len() {
         if i > 0 { out.push(":") }
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+        std.text.push_hex_u64(mut out, data[i].to_u64(), 2)
     }
     out
 }
@@ -251,7 +221,7 @@ pub fn resolve_oid(spec: str) -> net.snmp.Oid fails { Error } {
 
     // 2. Fallback: case-insensitive lookup over merged registry entries
     let (want_mod, rest): (Option<str>, str) = match (try trimmed.find("::")).ok() {
-        .Some(pos) => (.Some(ascii_lower(trimmed[0..pos].clone())), trimmed[pos + 2..trimmed.len()].clone()),
+        .Some(pos) => (.Some(trimmed[0..pos].clone().lower()), trimmed[pos + 2..trimmed.len()].clone()),
         .None => (.None, trimmed.clone()),
     }
     if (try net.snmp.Oid.parse(rest)).ok() is .Some(numeric) {
@@ -261,13 +231,13 @@ pub fn resolve_oid(spec: str) -> net.snmp.Oid fails { Error } {
         .Some(dot) => (rest[0..dot].clone(), rest[dot..rest.len()].clone()),
         .None => (rest.clone(), ""),
     }
-    let want: str = ascii_lower(sym)
+    let want: str = sym.lower()
     let i: u64 = reg.entries.len()
     while i > 0 {
         i -= 1
         let e: view net.snmp.MibEntry = reg.entries[i]
-        if ascii_lower(e.name) != want { continue }
-        if want_mod is .Some(m) && ascii_lower(e.module) != m { continue }
+        if e.name.lower() != want { continue }
+        if want_mod is .Some(m) && e.module.lower() != m { continue }
         let full: str = "${e.oid}${suffix}"
         return net.snmp.Oid.parse(full) catch {
             _ => fail .BadOid("invalid OID suffix in '${spec}'")
@@ -397,7 +367,7 @@ pub fn format_varbind(vb: net.snmp.VarBind, options: ValueFormatOptions) -> Form
         } else {
             ("Timeticks", format_timeticks(t), false)
         },
-        .Opaque(b) => ("Opaque", "0x${hex_encode(b.view_of())}", false),
+        .Opaque(b) => ("Opaque", "0x${std.enc.hex_str(b.view_of())}", false),
         .Counter64(n) => ("Counter64", "${n}", false),
         .NoSuchObject => ("Exception", "No Such Object available on this agent at this OID", true),
         .NoSuchInstance => ("Exception", "No Such Instance currently exists at this OID", true),
@@ -415,12 +385,12 @@ pub fn format_varbind(vb: net.snmp.VarBind, options: ValueFormatOptions) -> Form
 
 /// Renders the built-in symbolic MIB catalog for `snmpcli mibs [filter]`.
 pub fn render_mibs_catalog(filter: str) -> str {
-    let needle: str = ascii_lower(filter.trim())
+    let needle: str = filter.trim().lower()
     let out: str = ""
     let count: u64 = 0
     for e in mib_entries() {
         let row: str = "  ${e.mib}::${e.name}\t${e.oid}\t# ${e.summary}\n"
-        if needle.len() == 0 || ascii_lower(row).contains(needle) {
+        if needle.len() == 0 || row.lower().contains(needle) {
             if count == 0 { out.push("=== Built-In ISP SNMP MIB Symbols ===\n") }
             out.push(row)
             count += 1

@@ -14,7 +14,7 @@ test "bgpcli decodes hex BGP-4 UPDATE with communities and runs live TCP BMP v3 
         nlri: [.V4 { addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 0]), len: 24u8 }],
     }
     let upd_wire: Vec<u8> = net.bgp.encode_message(upd, true)?
-    let upd_hex: str = hex_encode(upd_wire.view_of())
+    let upd_hex: str = std.enc.hex_str(upd_wire.view_of())
 
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // 1. Offline hex decode
@@ -98,7 +98,7 @@ test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities
             ],
             nlri: [],
         }
-        let vpn_hex: str = hex_encode(net.bgp.encode_message(vpn_upd, true)?.view_of())
+        let vpn_hex: str = std.enc.hex_str(net.bgp.encode_message(vpn_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--bgp", vpn_hex])
             assert rc == EXIT_OK
@@ -135,7 +135,7 @@ test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities
             ],
             nlri: [],
         }
-        let lu_hex: str = hex_encode(net.bgp.encode_message(lu_upd, true)?.view_of())
+        let lu_hex: str = std.enc.hex_str(net.bgp.encode_message(lu_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", lu_hex])
             assert rc == EXIT_OK
@@ -175,7 +175,7 @@ test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities
             ],
             nlri: [],
         }
-        let evpn_hex: str = hex_encode(net.bgp.encode_message(evpn_upd, true)?.view_of())
+        let evpn_hex: str = std.enc.hex_str(net.bgp.encode_message(evpn_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", evpn_hex])
             assert rc == EXIT_OK
@@ -213,7 +213,7 @@ test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities
             ],
             nlri: [],
         }
-        let fs_hex: str = hex_encode(net.bgp.encode_message(fs_upd, true)?.view_of())
+        let fs_hex: str = std.enc.hex_str(net.bgp.encode_message(fs_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", fs_hex])
             assert rc == EXIT_OK
@@ -245,7 +245,7 @@ test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities
             ],
             nlri: [],
         }
-        let as4_hex: str = hex_encode(net.bgp.encode_message(as4_upd, false)?.view_of())
+        let as4_hex: str = std.enc.hex_str(net.bgp.encode_message(as4_upd, false)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--2byte-asn", as4_hex])
             assert rc == EXIT_OK
@@ -280,7 +280,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
                 net.bgp.AddPathPrefix { path_id: 43u32, prefix: net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8) },
             ],
         }
-        let ap_hex: str = hex_encode(net.bgp.encode_add_path_update(ap_upd, true)?.view_of())
+        let ap_hex: str = std.enc.hex_str(net.bgp.encode_add_path_update(ap_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--add-path", ap_hex])
             assert rc == EXIT_OK
@@ -301,7 +301,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
             ],
             nlri: [net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8)],
         }
-        let taw_hex: str = hex_encode(net.bgp.encode_message(bad_comm_upd, true)?.view_of())
+        let taw_hex: str = std.enc.hex_str(net.bgp.encode_message(bad_comm_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--rfc7606", taw_hex])
             assert rc == EXIT_OK
@@ -320,7 +320,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
             ],
             nlri: [net.bgp.Prefix.v4(198u8, 51u8, 100u8, 0u8, 24u8)],
         }
-        let disc_hex: str = hex_encode(net.bgp.encode_message(disc_upd, true)?.view_of())
+        let disc_hex: str = std.enc.hex_str(net.bgp.encode_message(disc_upd, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--rfc7606", disc_hex])
             assert rc == EXIT_OK
@@ -350,7 +350,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
         })?
         rtr_buf.push_bytes(pfx_wire.view_of())
         rtr_buf.push_bytes(eod_wire.view_of())
-        let rtr_hex: str = hex_encode(rtr_buf.view_of())
+        let rtr_hex: str = std.enc.hex_str(rtr_buf.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--rtr", rtr_hex])
             assert rc == EXIT_OK
@@ -379,7 +379,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
                 net.bgp.encode_bmp_stat(.AdjRibOutPostPolicyRoutes(45_000u64)),
             ],
         }
-        let stats_hex: str = hex_encode(net.bgp.encode_bmp(stats_msg)?.view_of())
+        let stats_hex: str = std.enc.hex_str(net.bgp.encode_bmp(stats_msg)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--bmp", stats_hex])
             assert rc == EXIT_OK
@@ -392,7 +392,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
 
         let notif_pdu: Vec<u8> = net.bgp.encode_message(.Notification { code: 6u8, subcode: 2u8, data: [] }, true)?
         let pdown_msg: net.bgp.BmpMessage = .PeerDown { peer, reason: 3u8, data: notif_pdu }
-        let pdown_hex: str = hex_encode(net.bgp.encode_bmp(pdown_msg)?.view_of())
+        let pdown_hex: str = std.enc.hex_str(net.bgp.encode_bmp(pdown_msg)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--bmp", pdown_hex])
             assert rc == EXIT_OK
@@ -404,7 +404,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
             net.bgp.BmpTlv { kind: 0u16, value: std.bytes.of_str("planned maintenance") },
             net.bgp.BmpTlv { kind: 1u16, value: [0x00u8, 0x04u8] },
         ])
-        let term_hex: str = hex_encode(net.bgp.encode_bmp(term_msg)?.view_of())
+        let term_hex: str = std.enc.hex_str(net.bgp.encode_bmp(term_msg)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--bmp", term_hex])
             assert rc == EXIT_OK
@@ -640,7 +640,7 @@ test "bgpcli enforces --max-buffer overflow guard, --max-vrps cap, RTR ErrorRepo
             ],
             nlri: [net.bgp.AddPathPrefix { path_id: 42u32, prefix: net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8) }],
         }
-        let bad_ap_hex: str = hex_encode(net.bgp.encode_add_path_update(bad_ap, true)?.view_of())
+        let bad_ap_hex: str = std.enc.hex_str(net.bgp.encode_add_path_update(bad_ap, true)?.view_of())
         provide { std.sys.Stdio.Capture } {
             let rc: u8 = run_cli(["decode", "--add-path", "--rfc7606", bad_ap_hex])
             assert rc == EXIT_OK

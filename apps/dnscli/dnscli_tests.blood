@@ -257,7 +257,7 @@ test "decode formats v0.6.0 RR types, DNSKEY key_tag, SVCB/HTTPS params, EDNS0 O
     }
 
     let wire: Vec<u8> = net.dns.encode_message(msg)?
-    let wire_hex: str = hex_encode(wire.view_of())
+    let wire_hex: str = std.enc.hex_str(wire.view_of())
 
     provide { std.sys.Host, net.dns.Dns.Live } {
         provide { std.sys.Stdio.Capture } {
@@ -314,7 +314,7 @@ test "decode formats v0.6.0 RR types, DNSKEY key_tag, SVCB/HTTPS params, EDNS0 O
                 header: net.dns.Header { id: 0x9999, is_response: true, rcode: .BadCookie },
                 questions: [net.dns.Question { name: "cookie.example", qtype: .A }],
             })?
-            let bc_rc: u8 = run_cli(["decode", hex_encode(bc_wire.view_of()), "--json"])
+            let bc_rc: u8 = run_cli(["decode", std.enc.hex_str(bc_wire.view_of()), "--json"])
             assert bc_rc == EXIT_RCODE
             let bc_rep: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
             assert !bc_rep.ok && bc_rep.rcode == .Some("BADCOOKIE")

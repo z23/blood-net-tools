@@ -2,15 +2,6 @@
 namespace sshcli
 
 /// Lowercases ASCII letters in `text`.
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
 /// Tuned `net.cli.PlatformProfile` for 6WIND VSR / vBNG CLI.
 pub fn sixwind_vsr_profile() -> net.cli.PlatformProfile {
     net.cli.PlatformProfile {
@@ -39,7 +30,7 @@ pub fn sixwind_vsr_profile() -> net.cli.PlatformProfile {
 /// Resolves a platform name or ISP alias (e.g. `asr9k`, `iosxr`, `6wind`, `eos`, `junos`)
 /// into `(net.cli.Platform, net.cli.PlatformProfile)`.
 pub fn resolve_platform(name: str) -> (net.cli.Platform, net.cli.PlatformProfile) fails { Error } {
-    match ascii_lower(name.trim()) {
+    match name.trim().lower() {
         "cisco_ios" | "cisco-ios" | "ios" | "iosxe" | "ios-xe" => (.CiscoIos, net.cli.Platform.CiscoIos.profile()),
         "cisco_nxos" | "cisco-nxos" | "nxos" | "nx-os" => (.CiscoNxos, net.cli.Platform.CiscoNxos.profile()),
         "cisco_iosxr" | "cisco-iosxr" | "iosxr" | "ios-xr" | "asr9k" | "xr" => (.CiscoIosXr, net.cli.Platform.CiscoIosXr.profile()),
@@ -110,7 +101,7 @@ pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fa
 /// Parses command-line arguments into a [[CliConfig]].
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
-    let first: str = ascii_lower(args[0])
+    let first: str = args[0].lower()
     let command: Command = match first {
         "run" | "exec" | "show" => .Run,
         "config" | "cfg" | "configure" => .Config,
@@ -165,7 +156,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.platform_name = take_val(args, i, tok)?
             i += 2
         } else if tok == "--host-key" {
-            let pol: str = ascii_lower(take_val(args, i, tok)?)
+            let pol: str = take_val(args, i, tok)?.lower()
             config.host_key_policy = match pol {
                 "strict" => .Strict,
                 "accept-new" | "accept_new" => .AcceptNew,

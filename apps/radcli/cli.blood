@@ -58,7 +58,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 {
         return CliConfig { command: .Help }
     }
-    let first: str = ascii_lower(args[0])
+    let first: str = args[0].lower()
     let command: Command = match first {
         "auth" | "access" => .Auth,
         "coa" => .Coa,
@@ -643,7 +643,7 @@ priv fn build_request_bundle(
 
     for i in 0..config.raw_attr_specs.len() {
         let spec: str = config.raw_attr_specs[i]
-        if use_default_dict && !ascii_lower(spec.trim()).starts_with("ext:") {
+        if use_default_dict && !spec.trim().lower().starts_with("ext:") {
             attrs.push(parse_attr_assignment(spec)?)
         } else {
             let parsed: Vec<net.radius.Attribute> = parse_attr_to_vec_with_dict(spec, dict)?
@@ -757,7 +757,7 @@ priv fn summarize_packet(
         bytes: wire_bytes.len(),
         message_authenticator: has_ma,
         attributes: formatted,
-        hex: if options.include_hex { .Some(hex_encode(wire_bytes)) } else { .None },
+        hex: if options.include_hex { .Some(std.enc.hex_str(wire_bytes)) } else { .None },
     }
 }
 
