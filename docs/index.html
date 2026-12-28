@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>blood-net-tools — 15 ISP &amp; Network Operations CLIs in Blood</title>
+    <meta name="description" content="15 standalone native ISP & network operations CLIs built in Blood on top of blood-net: RADIUS, DHCPv4/v6, TACACS+, SNMPv3, SSH, NETCONF, RESTCONF, gNMI, DNS, BGP/BMP/RPKI, BFD/S-BFD, IPFIX/NetFlow, sFlow, Syslog, and Linux Netlink.">
+    <meta name="theme-color" content="#0a0a0d">
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="canonical" href="https://net-tools.bloodpkgs.org/">
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <header class="hero">
+      <div class="wrap">
+        <div class="topbar">
+          <a class="brand" href="/">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <path d="M16 3c4.8 6.8 8.8 11.3 8.8 16.2a8.8 8.8 0 1 1-17.6 0C7.2 14.3 11.2 9.8 16 3z" fill="#e53935"/>
+              <circle cx="16" cy="20" r="2.7" fill="#0a0a0d"/>
+            </svg>
+            <span>blood-net-tools</span>
+          </a>
+          <nav class="nav-links" aria-label="Primary">
+            <a href="#tools">Tools</a>
+            <a href="#examples">Examples</a>
+            <a href="#conventions">Conventions</a>
+            <a href="https://net.bloodpkgs.org/">blood-net</a>
+            <a href="https://github.com/z23/blood-net-tools">GitHub</a>
+            <span class="version-pill">v0.4.0 &middot; blood-net v0.6.0 &middot; blood 0.0.24</span>
+          </nav>
+        </div>
+
+        <h1>ISP &amp; network ops CLIs in <span>Blood</span>.</h1>
+        <p class="lead">
+          15 standalone native CLI binaries built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net</code></a> —
+          crisp one-liners for day-to-day triage alongside deep protocol visibility
+          (<code>--dry-run</code>, <code>--hex</code>, <code>--json</code>, env-var secrets, built-in reference catalogs, and scriptable exit codes).
+        </p>
+
+        <div class="hero-stats">
+          <div class="stat"><b>15</b> native CLIs</div>
+          <div class="stat"><b>82</b> passing tests</div>
+          <div class="stat"><b>0</b> <code>std.Unsafe</code></div>
+          <div class="stat"><b>0</b> lint findings</div>
+          <div class="stat">CI: <b>Linux &amp; macOS</b></div>
+        </div>
+
+        <div class="hero-cmd">
+          <code id="hero-build-cmd">git clone https://github.com/z23/blood-net-tools &amp;&amp; cd blood-net-tools &amp;&amp; blood test</code>
+          <button class="copy-btn" type="button" data-copy-target="hero-build-cmd">Copy</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <section id="tools">
+        <h2>CLI Suite</h2>
+        <p class="section-sub">
+          Every binary compiles directly from this Blood workspace (<code>blood build &lt;app&gt;.main -o target/&lt;app&gt;</code>) into a self-contained native executable (420&nbsp;KB&ndash;2.4&nbsp;MB).
+        </p>
+
+        <div class="toolbar">
+          <div class="filters" role="tablist" aria-label="Tool categories">
+            <button class="filter-btn active" type="button" data-cat="all">All (15)</button>
+            <button class="filter-btn" type="button" data-cat="aaa">AAA &amp; Access</button>
+            <button class="filter-btn" type="button" data-cat="mgmt">Device Mgmt</button>
+            <button class="filter-btn" type="button" data-cat="routing">Routing &amp; Core</button>
+            <button class="filter-btn" type="button" data-cat="telemetry">Telemetry &amp; Kernel</button>
+          </div>
+          <input id="tool-search" class="search-input" type="search" placeholder="Filter by binary, RFC, command, or flag..." aria-label="Filter tools">
+        </div>
+
+        <div id="tool-grid" class="pkg-grid"></div>
+      </section>
+
+      <section id="examples">
+        <h2>Operator One-Liners</h2>
+        <p class="section-sub">
+          Fast day-to-day commands that scale down to raw wire hex, custom dictionaries, and machine-readable JSON/NDJSON when debugging tricky boxes.
+        </p>
+
+        <div class="tabs" role="tablist" aria-label="CLI examples">
+          <button class="tab-btn active" type="button" data-example="aaa">radcli · dhcpcli · taccli</button>
+          <button class="tab-btn" type="button" data-example="mgmt">snmpcli · nccli · rccli · gnmicli · sshcli</button>
+          <button class="tab-btn" type="button" data-example="routing">bgpcli · dnscli · bfdcli</button>
+          <button class="tab-btn" type="button" data-example="telemetry">flowcli · sflowcli · syslogcli · nlcli</button>
+          <button class="tab-btn" type="button" data-example="build">Build &amp; Install All 15</button>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-header">
+            <span id="example-title">AAA, BNG CoA, DHCPv4/v6 Bulk Leasequery &amp; TACACS+ SINGLE_CONNECT</span>
+            <button class="copy-btn" type="button" data-copy-target="example-code">Copy</button>
+          </div>
+          <pre><code id="example-code"></code></pre>
+        </div>
+      </section>
+
+      <section id="conventions">
+        <h2>Conventions &amp; Safety Model</h2>
+        <p class="section-sub">
+          Consistent ergonomics across all 15 tools, backed by Blood's explicit capability system and zero <code>std.Unsafe</code>.
+        </p>
+
+        <div class="trust-grid">
+          <div class="trust-card">
+            <h3>Env-Var Secrets by Default</h3>
+            <p>
+              Shared secrets, passphrases, and API tokens read from environment variables
+              (<code>RADIUS_SECRET</code>, <code>TACACS_SECRET</code>, <code>SNMP_AUTH_PASS</code>, <code>SNMP_PRIV_PASS</code>,
+              <code>SSH_PASSWORD</code>, <code>DNS_TSIG_KEY</code>, <code>BFD_AUTH_SECRET</code>, <code>DHCP_AUTH_SECRET</code>)
+              or <code>--*-env &lt;VAR&gt;</code> so credentials stay out of shell history.
+            </p>
+          </div>
+          <div class="trust-card">
+            <h3>Safe <code>--dry-run</code> &amp; <code>--hex</code></h3>
+            <p>
+              Active and mutating commands encode, frame, and sign packets offline with <code>--dry-run --hex</code> —
+              letting you inspect exact ASN.1 BER, Protobuf, NETCONF 1.1 chunks, TACACS+ cleartext/obfuscated frames,
+              or BNG CoA VSAs before touching production routers.
+            </p>
+          </div>
+          <div class="trust-card">
+            <h3>Scriptable JSON &amp; Exit Codes</h3>
+            <p>
+              Every tool emits structured JSON or streaming NDJSON under <code>--json</code> for <code>jq</code> pipelines,
+              and uses consistent exit codes distinguishing success, protocol rejections/invalid ROV/NAKs, usage errors,
+              and network/timeout failures.
+            </p>
+          </div>
+          <div class="trust-card">
+            <h3>Auditable Capabilities</h3>
+            <p>
+              Built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net@v0.6.0</code></a> with zero <code>std.Unsafe</code>
+              and 0 <code>blood lint</code> findings. Only <code>sshcli</code> (<code>pkg/pty</code>) and <code>nlcli</code>
+              (Linux <code>NETLINK_ROUTE</code> C11 shim) request <code>allow_ffi</code>; the other 13 binaries are 100% pure Blood.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap footer-row">
+        <div>
+          MIT License &middot; Maintained by <a href="https://github.com/z23">z23</a> &middot;
+          <a href="https://github.com/z23/blood-net-tools">github.com/z23/blood-net-tools</a>
+        </div>
+        <div>
+          Powered by <a href="https://net.bloodpkgs.org/">blood-net</a> &middot;
+          Built for <a href="https://blood-lang.org/">Blood</a> &middot;
+          Subdomain via <a href="https://bloodpkgs.org/">bloodpkgs.org</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="app.js"></script>
+  </body>
+</html>
