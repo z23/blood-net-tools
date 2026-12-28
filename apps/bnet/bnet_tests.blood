@@ -104,3 +104,44 @@ test "bnet dispatches across all 15 protocol tools, aliases, and shortcut subcom
         }
     }
 }
+
+test "every tool_catalog command and alias appears in render_help and dispatches cleanly" {
+    let tools: Vec<ToolInfo> = tool_catalog()
+    let help_txt: str = render_help()
+    let seen_cmds: Vec<str> = []
+    let seen_bins: Vec<str> = []
+
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+        provide { std.sys.Stdio.Capture } {
+            for i in 0..tools.len() {
+                let t: ToolInfo = tools[i]
+                for k in 0..seen_cmds.len() { assert seen_cmds[k] != t.command }
+                for k in 0..seen_bins.len() { assert seen_bins[k] != t.binary }
+                seen_cmds.push(t.command.clone())
+                seen_bins.push(t.binary.clone())
+
+                assert help_txt.contains(t.command)
+                assert help_txt.contains(t.summary)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert run_cli([t.command.clone(), "--help"]) == EXIT_OK
+                assert std.sys.Stdio.Capture.stdout_text()?.len() > 0
+
+                std.sys.Stdio.Capture.clear_stdout()
+                assert run_cli(["help", t.command.clone()]) == EXIT_OK
+                assert std.sys.Stdio.Capture.stdout_text()?.len() > 0
+
+                for j in 0..t.aliases.len() {
+                    let alias: str = t.aliases[j]
+                    assert help_txt.contains(alias)
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert run_cli([alias.clone(), "--help"]) == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.len() > 0
+
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert run_cli(["help", alias.clone()]) == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()?.len() > 0
+                }
+            }
+        }
+    }
+}
