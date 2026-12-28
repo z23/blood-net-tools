@@ -1,0 +1,75 @@
+/// Unit tests for `cliutil.split_host_port` and `cliutil.resolve_target`.
+namespace cliutil
+
+test "split_host_port handles ipv4, hostname, bracketed and bare ipv6, and port overrides" {
+    let (h1, p1) = split_host_port("198.51.100.1", 53u16, .None)?
+    assert h1 == "198.51.100.1" && p1 == 53u16
+
+    let (h2, p2) = split_host_port("198.51.100.1:1700", 3799u16, .None)?
+    assert h2 == "198.51.100.1" && p2 == 1700u16
+
+    let (h3, p3) = split_host_port("syslog.example.com:6514", 514u16, .None)?
+    assert h3 == "syslog.example.com" && p3 == 6514u16
+
+    let (h4, p4) = split_host_port("[2001:db8::1]", 7784u16, .None)?
+    assert h4 == "2001:db8::1" && p4 == 7784u16
+
+    let (h5, p5) = split_host_port("[2001:db8::1]:1700", 3799u16, .None)?
+    assert h5 == "2001:db8::1" && p5 == 1700u16
+
+    let (h6, p6) = split_host_port("2001:db8::1", 3799u16, .Some(1812u16))?
+    assert h6 == "2001:db8::1" && p6 == 1812u16
+
+    let (h7, p7) = split_host_port("198.51.100.1:1700", 3799u16, .Some(1812u16))?
+    assert h7 == "198.51.100.1" && p7 == 1812u16
+}
+
+test "split_host_port rejects empty host, malformed brackets, trailing chars, and invalid ports" {
+    assert (try split_host_port("", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("   ", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port(":53", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[]", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[]:53", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[2001:db8::1", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[::1]garbage", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[::1]:", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("host:", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("host:0", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[::1]:0", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("host:65536", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("host:notaport", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("198.51.100.1", 53u16, .Some(0u16))) is .Err(.Usage(_))
+}
+
+test "resolve_target resolves IP literals directly and hostnames via DNS" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("syslog.example.com", ["198.51.100.10"])
+        std.sys.DnsTable.set("v6.example.com", ["2001:db8::99"])
+        std.sys.DnsTable.set("empty.example.com", [])
+        std.sys.DnsTable.set("bad.example.com", ["not-an-ip"])
+
+        let sa1: std.sys.SocketAddr = resolve_target("198.51.100.1:514", 1514u16, .None)?
+        assert sa1.text() == "198.51.100.1:514"
+
+        let sa2: std.sys.SocketAddr = resolve_target("[2001:db8::1]", 7784u16, .None)?
+        assert sa2.text() == "[2001:db8::1]:7784"
+
+        let sa3: std.sys.SocketAddr = resolve_target("[2001:db8::1]:853", 53u16, .Some(5353u16))?
+        assert sa3.text() == "[2001:db8::1]:5353"
+
+        let sa4: std.sys.SocketAddr = resolve_target("2001:db8::1", 3323u16, .None)?
+        assert sa4.text() == "[2001:db8::1]:3323"
+
+        let sa5: std.sys.SocketAddr = resolve_target("syslog.example.com:6514", 514u16, .None)?
+        assert sa5.text() == "198.51.100.10:6514"
+
+        let sa6: std.sys.SocketAddr = resolve_target("v6.example.com", 7784u16, .None)?
+        assert sa6.text() == "[2001:db8::99]:7784"
+
+        assert (try resolve_target("missing.example.com", 53u16, .None)) is .Err(.Resolve { .. })
+        assert (try resolve_target("empty.example.com", 53u16, .None)) is .Err(.Resolve { .. })
+        assert (try resolve_target("bad.example.com", 53u16, .None)) is .Err(.Resolve { .. })
+        assert (try resolve_target("[::1]garbage", 53u16, .None)) is .Err(.Usage(_))
+        assert (try resolve_target(":53", 53u16, .None)) is .Err(.Usage(_))
+    }
+}
