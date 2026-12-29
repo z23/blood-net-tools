@@ -165,43 +165,75 @@ priv fn prepend_arg(first: str, rest: Vec<str>) -> Vec<str> {
     out
 }
 
-/// Renders the grouped top-level help overview for `bnet`.
+priv fn category_heading(category: str) -> str {
+    match category {
+        "aaa" => "AAA & ACCESS",
+        "mgmt" => "DEVICE MANAGEMENT",
+        "routing" => "ROUTING & CORE SERVICES",
+        "telemetry" => "TELEMETRY, LOGGING & LINUX KERNEL",
+        _ => category.clone(),
+    }
+}
+
+priv fn shortcut_target(alias: str) -> Option<str> {
+    match alias {
+        "bmp" => .Some("bgp bmp"),
+        "rpki" => .Some("bgp rpki"),
+        "sbfd" => .Some("bfd sbfd"),
+        _ => .None,
+    }
+}
+
+/// Renders the grouped top-level help overview for `bnet`, derived directly from [[tool_catalog]].
 pub fn render_help() -> str {
+    let tools: Vec<ToolInfo> = tool_catalog()
+    let categories: [str; 4] = ["aaa", "mgmt", "routing", "telemetry"]
     let out: str = ""
-    out.push("bnet ${VERSION} — unified ISP & network operations CLI (blood-net-tools · 15 tools)\n\n")
+    out.push("bnet ${VERSION} — unified ISP & network operations CLI (blood-net-tools · ${tools.len()} tools)\n\n")
     out.push("USAGE:\n")
     out.push("  bnet <subcommand> [args...]\n")
     out.push("  bnet help [subcommand]\n")
     out.push("  bnet list [--json]\n")
     out.push("  bnet version\n\n")
-    out.push("AAA & ACCESS:\n")
-    out.push("  rad     (radius, radcli)     RADIUS AAA, BNG CoA/Disconnect, FreeRADIUS dicts & RadSec TCP\n")
-    out.push("  dhcp    (dhcpcli)            DHCPv4/v6 DORA, SARR, Option 82/43/125, Auth & Bulk Leasequery\n")
-    out.push("  tac     (tacacs, taccli)     TACACS+ authen/author/acct/enable/chpass & SINGLE_CONNECT\n\n")
-    out.push("DEVICE MANAGEMENT:\n")
-    out.push("  ssh     (cli, sshcli)        Multi-vendor NOS SSH/PTY runner (9 vendor profiles)\n")
-    out.push("  nc      (netconf, nccli)     NETCONF over SSH (NMDA get-data/edit-data, RFC 5277 subscribe)\n")
-    out.push("  rc      (restconf, rccli)    RESTCONF & YANG Patch (JSON/XML, NMDA, SSE subscribe)\n")
-    out.push("  gnmi    (gnmicli)            OpenConfig gNMI over HTTP/2 gRPC\n")
-    out.push("  snmp    (snmpcli)            SNMPv1/v2c/v3 USM poller, set, trap, inform, table & ifaces\n\n")
-    out.push("ROUTING & CORE SERVICES:\n")
-    out.push("  dns     (dnscli)             dig-style DNS (/etc/resolv.conf, PTR, AXFR/IXFR, TSIG, DNSSEC)\n")
-    out.push("  bgp     (bgpcli)             BMP v3 collector, BGP-4 FSM, RPKI-RTR + ROV & VPN/EVPN decode\n")
-    out.push("    bmp                        Shortcut for: bnet bgp bmp ...\n")
-    out.push("    rpki                       Shortcut for: bnet bgp rpki ...\n")
-    out.push("  bfd     (bfdcli)             BFD control FSM probe, S-BFD initiator/reflector, auth & echo\n")
-    out.push("    sbfd                       Shortcut for: bnet bfd sbfd ...\n\n")
-    out.push("TELEMETRY, LOGGING & LINUX KERNEL:\n")
-    out.push("  flow    (ipfix, netflow)     IPFIX / NetFlow v9 & v5 UDP/TCP collector & IANA IE catalog\n")
-    out.push("  sflow   (sflowcli)           sFlow v5 tunnel-aware collector (QinQ/MPLS/VXLAN/GRE & counters)\n")
-    out.push("  syslog  (log, syslogcli)     RFC 5424/3164 Syslog UDP/TCP sender, tailer & parser\n")
-    out.push("  nl      (netlink, nlcli)     Linux NETLINK_ROUTE summary, links, routes, policy FIB & neigh\n\n")
+
+    for c in 0..categories.len() {
+        let cat: str = categories[c]
+        out.push("${category_heading(cat)}:\n")
+        for i in 0..tools.len() {
+            let t: ToolInfo = tools[i]
+            if t.category != cat { continue }
+            let inline_aliases: Vec<str> = []
+            let shortcuts: Vec<str> = []
+            for j in 0..t.aliases.len() {
+                let a: str = t.aliases[j]
+                if shortcut_target(a) is .Some(_) {
+                    shortcuts.push(a.clone())
+                } else {
+                    inline_aliases.push(a.clone())
+                }
+            }
+            let alias_col: str = if inline_aliases.len() > 0 {
+                "(${std.text.join(inline_aliases, ", ")})"
+            } else {
+                ""
+            }
+            out.push("  ${pad_right(t.command, 8)}${pad_right(alias_col, 26)} ${t.summary}\n")
+            for k in 0..shortcuts.len() {
+                let sc: str = shortcuts[k]
+                if shortcut_target(sc) is .Some(target) {
+                    out.push("    ${pad_right(sc, 32)} Shortcut for: bnet ${target} ...\n")
+                }
+            }
+        }
+        out.push("\n")
+    }
+
     out.push("EXAMPLES:\n")
     out.push("  bnet rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run\n")
     out.push("  bnet snmp sysinfo bng-syd01.isp.net -v 3 -u netops -l authPriv -a sha256 -x aes128\n")
     out.push("  bnet rpki rpki.isp.net:3323 --validate 203.0.113.0/24 65001\n")
     out.push("  bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434\n\n")
-    out.push("All 15 standalone binaries (*cli) remain available alongside `bnet`.\n")
+    out.push("All ${tools.len()} standalone binaries (*cli) remain available alongside `bnet`.\n")
     out
 }
 
@@ -299,7 +331,7 @@ pub fn run_cli(
         return EXIT_OK
     }
     if first == "-v" || first == "-V" || first == "--version" || first == "version" {
-        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.6.0 · 15 tools)\n")
+        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.6.0 · ${tool_catalog().len()} tools)\n")
         return EXIT_OK
     }
     if first == "list" || first == "tools" {
@@ -327,7 +359,7 @@ pub fn run_cli(
         if dispatch_tool(target, ["--help"]) is .Some(rc) {
             return rc
         }
-        std.sys.Stdio.eprintln("error: unknown subcommand '${target}' (run 'bnet list' to see all 15 tools)")
+        std.sys.Stdio.eprintln("error: unknown subcommand '${target}' (run 'bnet list' to see all ${tool_catalog().len()} tools)")
         return EXIT_USAGE
     }
 
