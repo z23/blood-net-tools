@@ -125,38 +125,6 @@ pub fn Command.label(command: Command) -> str {
     }
 }
 
-pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let trimmed: str = target.trim()
-    if trimmed.len() == 0 { fail .Usage("empty target") }
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '['") }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() {
-            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port'") }
-            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "port")?)
-        }
-    } else {
-        let colons: u64 = 0
-        let first: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first].clone()
-            parsed_port = .Some(parse_u16_flag(trimmed[first + 1..trimmed.len()].clone(), "port")?)
-        } else {
-            host = trimmed
-        }
-    }
-    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? net.gnmi.DEFAULT_PORT }
-    (host, port)
-}
-
 pub fn parse_typed_value(raw: str) -> net.gnmi.TypedValue fails { Error } {
     let t: str = raw.trim()
     if t.starts_with("str:") { return .StringVal(t[4..t.len()].clone()) }
@@ -466,8 +434,11 @@ priv fn encoding_label(e: net.gnmi.Encoding) -> str {
 pub fn execute(
     config: CliConfig,
 ) -> GnmiReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
-    let (host, port) = split_host_port(config.target, config.port_override)?
-    let target_str: str = "${host}:${port}"
+    let (host, port) = cliutil.split_host_port(config.target, net.gnmi.DEFAULT_PORT, config.port_override) catch {
+        cliutil.TargetError.Usage(msg) => fail .Usage(msg),
+        cliutil.TargetError.Resolve { host, detail } => fail .Usage("resolve ${host}: ${detail}"),
+    }
+    let target_str: str = if host.contains(":") { "[${host}]:${port}" } else { "${host}:${port}" }
 
     let req_wire: Vec<u8> = match config.command {
         .Caps => net.gnmi.encode_capability_request(net.gnmi.CapabilityRequest {}),

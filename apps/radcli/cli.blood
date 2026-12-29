@@ -283,78 +283,10 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     config
 }
 
-/// Splits a target string (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6`)
-/// into `(host, port)`.
-pub fn split_host_port(target: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let trimmed: str = target.trim()
-    if trimmed.len() == 0 {
-        fail .Usage("empty target address")
-    }
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch {
-            NotFound {} => fail .Usage("unclosed '[' in target '${target}'")
-        }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() {
-            if trimmed.byte(close + 1) != ':' {
-                fail .Usage("expected ':port' after ']' in target '${target}'")
-            }
-            let port_str: str = trimmed[close + 2..trimmed.len()].clone()
-            parsed_port = .Some(parse_u16_flag(port_str, "target port")?)
-        }
-    } else {
-        // Count colons: 0 => bare host/IPv4, 1 => host:port, >=2 => unbracketed IPv6 literal
-        let colons: u64 = 0
-        let first_colon: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first_colon = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first_colon].clone()
-            let port_str: str = trimmed[first_colon + 1..trimmed.len()].clone()
-            parsed_port = .Some(parse_u16_flag(port_str, "target port")?)
-        } else {
-            host = trimmed
-        }
-    }
-
-    if host.len() == 0 {
-        fail .Usage("missing host in target '${target}'")
-    }
-    let port: u16 = match port_override {
-        .Some(p) => p,
-        .None => parsed_port ?? default_port,
-    }
-    (host, port)
-}
-
-/// Resolves `target` into a concrete `std.sys.SocketAddr`, avoiding DNS for IP literals.
-pub fn resolve_target(
-    target: str,
-    default_port: u16,
-    port_override: Option<u16>,
-) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let (host, port) = split_host_port(target, default_port, port_override)?
-    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let resolved: Vec<str> = std.sys.Dns.resolve(host) catch {
-        e => fail .Resolve { host: host.clone(), detail: "${e}" }
-    }
-    if resolved.len() == 0 {
-        fail .Resolve { host: host.clone(), detail: "resolver returned no addresses" }
-    }
-    std.sys.SocketAddr.parse_ip(resolved[0], port) catch {
-        std.Malformed { .. } => fail .Resolve {
-            host: host.clone(),
-            detail: "resolver returned invalid address '${resolved[0]}'",
-        }
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
     }
 }
 
@@ -913,11 +845,13 @@ pub fn execute(
     config: CliConfig,
 ) -> ExchangeReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, net.radius.Radius } fails { Error } {
     let dict: net.radius.Dictionary = load_dictionary(config.dict_paths)?
-    let server: std.sys.SocketAddr = resolve_target(
+    let server: std.sys.SocketAddr = cliutil.resolve_target(
         config.target,
         config.command.default_port_for(config.use_tcp),
         config.port_override,
-    )?
+    ) catch {
+        e => fail map_target_err(e)
+    }
     let secret: str = resolve_secret(config)?
     let built: BuiltRequest = build_request_bundle(config, secret, dict)?
     let include_ma: bool = should_use_message_auth(config) || (built.packet.find_attr(net.radius.ATTR_EAP_MESSAGE) is .Some(_))

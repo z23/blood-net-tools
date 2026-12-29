@@ -11,5 +11,6 @@ Package {
             source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.6.0", path: "pkg/syslog" }
             caps: [.Net]
         },
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] },
     ]
 }
