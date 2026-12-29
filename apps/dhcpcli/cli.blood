@@ -33,7 +33,7 @@ priv fn parse_ipv6_flag(raw: str, flag: str) -> std.sys.Ipv6Addr fails { Error }
 /// Parses command-line arguments into a [[CliConfig]].
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
-    let first: str = ascii_lower(args[0])
+    let first: str = args[0].lower()
     let command: Command = match first {
         "discover" | "v4-discover" => .Discover,
         "dora" | "v4-dora" => .Dora,

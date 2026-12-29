@@ -14,7 +14,7 @@ priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
 
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
-    let command: Command = match ascii_lower(args[0]) {
+    let command: Command = match args[0].lower() {
         "bmp" => .Bmp,
         "listen" | "bgp" => .Listen,
         "decode" => .Decode,

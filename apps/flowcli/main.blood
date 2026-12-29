@@ -209,39 +209,13 @@ priv fn tcp_flags_label(bits: u8) -> str {
     out
 }
 
-priv fn hex_nibble(n: u8) -> str {
-    match n & 0x0fu8 {
-        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
-        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
-        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
-        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
-    }
-}
-
-pub fn hex_encode(bytes: [u8]) -> str {
-    let out: str = ""
-    for i in 0..bytes.len() {
-        out.push(hex_nibble(bytes[i] >> 4))
-        out.push(hex_nibble(bytes[i]))
-    }
-    out
-}
-
 priv fn format_mac(m: [u8; 6]) -> str {
-    let out: str = ""
+    let out: str = std.text.with_capacity(17)
     for i in 0..6u64 {
         if i > 0 { out.push(":") }
-        out.push(hex_nibble(m[i] >> 4))
-        out.push(hex_nibble(m[i]))
+        std.text.push_hex_u64(mut out, m[i].to_u64(), 2)
     }
     out
-}
-
-priv fn nibble_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
-    .None
 }
 
 pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
@@ -256,8 +230,8 @@ pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = Vec.with_capacity(clean.len() / 2)
     let i: u64 = 0
     while i < clean.len() {
-        let .Some(hi) = nibble_val(clean[i]) else { fail .Hex("invalid hex character") }
-        let .Some(lo) = nibble_val(clean[i + 1]) else { fail .Hex("invalid hex character") }
+        let .Some(hi) = std.enc.hex_nibble(clean[i]) else { fail .Hex("invalid hex character") }
+        let .Some(lo) = std.enc.hex_nibble(clean[i + 1]) else { fail .Hex("invalid hex character") }
         out.push((hi << 4) | lo)
         i += 2
     }
@@ -271,7 +245,7 @@ pub fn field_value_text(v: net.ipfix.FieldValue) -> str {
         .Ipv6(ip) => ip.text(),
         .Mac(m) => format_mac(m),
         .Text(s) => s.clone(),
-        .Bytes(bs) => "0x${hex_encode(bs.view_of())}",
+        .Bytes(bs) => "0x${std.enc.hex_str(bs.view_of())}",
     }
 }
 
@@ -486,7 +460,7 @@ pub fn decode_packet_summary_from(
     show_hex: bool,
 ) -> PacketSummaryOut fails { Error } {
     let pkt: net.ipfix.Packet = net.ipfix.decode_packet_from(raw, exporter, now_secs, mut cache) catch { e => fail .Ipfix(e) }
-    let wire_hex: Option<str> = if show_hex { .Some(hex_encode(raw)) } else { .None }
+    let wire_hex: Option<str> = if show_hex { .Some(std.enc.hex_str(raw)) } else { .None }
     packet_to_summary(pkt, exporter.text(), wire_hex)
 }
 
@@ -500,7 +474,7 @@ pub fn decode_packet_summary(
         std.Malformed { .. } => .V4(std.sys.Ipv4Addr.UNSPECIFIED)
     }
     let pkt: net.ipfix.Packet = net.ipfix.decode_packet_from(raw, exp_addr, 0u64, mut cache) catch { e => fail .Ipfix(e) }
-    let wire_hex: Option<str> = if show_hex { .Some(hex_encode(raw)) } else { .None }
+    let wire_hex: Option<str> = if show_hex { .Some(std.enc.hex_str(raw)) } else { .None }
     packet_to_summary(pkt, exporter, wire_hex)
 }
 
@@ -703,7 +677,7 @@ priv fn next_tcp_summary(
     if show_hex {
         let .Some(raw) = stream.next_raw_message() catch { e => fail .Ipfix(e) } else { return .None }
         let pkt: net.ipfix.Packet = net.ipfix.decode_packet_from(raw.view_of(), exporter, now_secs, mut cache) catch { e => fail .Ipfix(e) }
-        return .Some(packet_to_summary(pkt, exporter_label, .Some(hex_encode(raw.view_of()))))
+        return .Some(packet_to_summary(pkt, exporter_label, .Some(std.enc.hex_str(raw.view_of()))))
     }
     let .Some(msg) = stream.next_message(exporter, now_secs, mut cache) catch { e => fail .Ipfix(e) } else { return .None }
     .Some(flow_message_summary(msg, exporter_label, .None))

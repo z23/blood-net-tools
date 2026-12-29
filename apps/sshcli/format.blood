@@ -54,7 +54,7 @@ pub fn render_report_json(report: SessionReport) -> str {
 
 /// Renders the supported NOS platform profile catalog for `sshcli profiles [filter]`.
 pub fn render_profiles(filter: str) -> str {
-    let needle: str = ascii_lower(filter.trim())
+    let needle: str = filter.trim().lower()
     let profiles: Vec<net.cli.PlatformProfile> = [
         net.cli.Platform.CiscoIos.profile(),
         net.cli.Platform.CiscoNxos.profile(),
@@ -74,7 +74,7 @@ pub fn render_profiles(filter: str) -> str {
         let on_open: str = if p.on_open_commands.len() > 0 { std.text.join(p.on_open_commands, "; ") } else { "(none)" }
         let cfg_in: str = if p.config_enter.len() > 0 { std.text.join(p.config_enter, "; ") } else { "(none)" }
         let block: str = "  ${p.name}\n    prompt:  ${p.prompt_pattern}\n    on_open: ${on_open}\n    config:  ${cfg_in}\n"
-        if needle.len() == 0 || ascii_lower(block).contains(needle) {
+        if needle.len() == 0 || block.lower().contains(needle) {
             if count == 0 { out.push("=== Supported NOS Platform Profiles (--platform <name>) ===\n") }
             out.push(block)
             count += 1

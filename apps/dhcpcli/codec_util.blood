@@ -1,36 +1,6 @@
 /// Parsers and deep wire-level formatters for DHCPv4/v6 MACs, DUIDs, Option 82, and options.
 namespace dhcpcli
 
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
-/// Lowercases ASCII letters in `text`.
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-priv fn parse_hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { .Some(b - '0') }
-    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
-    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
-    else { .None }
-}
-
-/// Encodes `data` as lowercase hexadecimal.
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
 /// Decodes a hex string (optional `0x` prefix and `:`, `-`, `.`, or space separators).
 pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     let clean: str = input.trim()
@@ -43,7 +13,7 @@ pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     for i in 0..body.len() {
         let b: u8 = body.byte(i)
         if b == ':' || b == '-' || b == '.' || b == ' ' || b == '\t' { continue }
-        let .Some(n) = parse_hex_nibble(b) else {
+        let .Some(n) = std.enc.hex_nibble(b) else {
             fail .Parse("invalid hex byte in '${input}'")
         }
         nibs.push(n)
@@ -65,9 +35,7 @@ pub fn format_mac(mac: [u8; 6]) -> str {
     let out: str = std.text.with_capacity(17)
     for i in 0..6u64 {
         if i > 0 { out.push(":") }
-        let b: u8 = mac[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+        std.text.push_hex_u64(mut out, mac[i].to_u64(), 2)
     }
     out
 }
@@ -135,7 +103,7 @@ pub fn parse_bytes_or_text(raw: str) -> Vec<u8> fails { Error } {
 /// Parses a DHCPv6 DUID spec: `ll:<mac>`, `en:<pen>:<hex|str>`, or `hex:<raw-duid-bytes>`.
 pub fn parse_duid_spec(spec: str) -> net.dhcp.Duid fails { Error } {
     let clean: str = spec.trim()
-    let lower: str = ascii_lower(clean)
+    let lower: str = clean.lower()
     if lower.starts_with("ll:") {
         let mac: [u8; 6] = parse_mac(clean[3..clean.len()].clone())?
         return net.dhcp.Duid.ethernet(mac)
@@ -161,16 +129,16 @@ pub fn parse_duid_spec(spec: str) -> net.dhcp.Duid fails { Error } {
 pub fn format_duid(duid: net.dhcp.Duid) -> str {
     let wire: Vec<u8> = net.dhcp.encode_duid(duid)
     match duid {
-        .Llt { hw_type, time, link_layer } => "DUID-LLT(hw=${hw_type}, time=${time}, ll=${hex_encode(link_layer.view_of())})",
-        .En { enterprise_id, identifier } => "DUID-EN(pen=${enterprise_id}, id=0x${hex_encode(identifier.view_of())})",
+        .Llt { hw_type, time, link_layer } => "DUID-LLT(hw=${hw_type}, time=${time}, ll=${std.enc.hex_str(link_layer.view_of())})",
+        .En { enterprise_id, identifier } => "DUID-EN(pen=${enterprise_id}, id=0x${std.enc.hex_str(identifier.view_of())})",
         .Ll { hw_type, link_layer } => if hw_type == 1u16 && link_layer.len() == 6 {
             let mac: [u8; 6] = [link_layer[0], link_layer[1], link_layer[2], link_layer[3], link_layer[4], link_layer[5]]
             "DUID-LL(${format_mac(mac)})"
         } else {
-            "DUID-LL(hw=${hw_type}, ll=${hex_encode(link_layer.view_of())})"
+            "DUID-LL(hw=${hw_type}, ll=${std.enc.hex_str(link_layer.view_of())})"
         },
-        .Uuid(raw) => "DUID-UUID(${hex_encode(raw)})",
-        .Raw { kind, .. } => "DUID-Type${kind}(0x${hex_encode(wire.view_of())})",
+        .Uuid(raw) => "DUID-UUID(${std.enc.hex_str(raw)})",
+        .Raw { kind, .. } => "DUID-Type${kind}(0x${std.enc.hex_str(wire.view_of())})",
     }
 }
 
@@ -342,10 +310,10 @@ priv fn is_printable_ascii(data: [u8]) -> bool {
 priv fn format_bytes_smart(data: [u8]) -> str {
     if is_printable_ascii(data) {
         if (try std.text.from_utf8_slice(data)).ok() is .Some(text) {
-            return "\"${text}\" (0x${hex_encode(data)})"
+            return "\"${text}\" (0x${std.enc.hex_str(data)})"
         }
     }
-    "0x${hex_encode(data)}"
+    "0x${std.enc.hex_str(data)}"
 }
 
 priv fn join_ipv4s(ips: Vec<std.sys.Ipv4Addr>) -> str {
@@ -366,10 +334,10 @@ priv fn format_relay_subopt(sub: net.dhcp.RelaySubOption) -> str {
         .RemoteId(b) => "remote-id=${format_bytes_smart(b.view_of())}",
         .LinkSelection(ip) => "link-select=${ip.text()}",
         .SubscriberId(s) => "subscriber-id=\"${s}\"",
-        .VendorSpecific { enterprise_id, data } => "vendor(${enterprise_id})=0x${hex_encode(data.view_of())}",
+        .VendorSpecific { enterprise_id, data } => "vendor(${enterprise_id})=0x${std.enc.hex_str(data.view_of())}",
         .ServerIdOverride(ip) => "server-id-override=${ip.text()}",
         .VrfName(vrf) => "vrf=\"${vrf}\"",
-        .VpnId { oui, index } => "vpn-id=${hex_encode(oui)}:${index}",
+        .VpnId { oui, index } => "vpn-id=${std.enc.hex_str(oui)}:${index}",
         .Raw { code, data } => if code == 12u8 {
             "relay-id=${format_bytes_smart(data.view_of())}"
         } else {
@@ -484,10 +452,10 @@ priv fn format_auth_body(raw: [u8]) -> str {
         }
         if auth.protocol == net.dhcp.AUTH_PROTO_DELAYED && auth.auth_info.len() == 20 {
             let sid: u32 = std.bytes.load_u32_be(auth.auth_info.view_of(), 0)
-            let mac_hex: str = hex_encode(auth.auth_info.view_of()[4..20])
+            let mac_hex: str = std.enc.hex_str(auth.auth_info.view_of()[4..20])
             return "${base} secret_id=${sid} mac=0x${mac_hex}"
         }
-        return "${base} info=0x${hex_encode(auth.auth_info.view_of())}"
+        return "${base} info=0x${std.enc.hex_str(auth.auth_info.view_of())}"
     }
     format_bytes_smart(raw)
 }
@@ -631,7 +599,7 @@ priv fn format_v6_option_depth(opt: net.dhcp.V6Option, depth: u64) -> FormattedO
             let mac: [u8; 6] = [addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]]
             FormattedOption { code: 79, name: "Client-Link-Layer-Addr", value: format_mac(mac) }
         } else {
-            FormattedOption { code: 79, name: "Client-Link-Layer-Addr", value: "type=${link_type} 0x${hex_encode(addr.view_of())}" }
+            FormattedOption { code: 79, name: "Client-Link-Layer-Addr", value: "type=${link_type} 0x${std.enc.hex_str(addr.view_of())}" }
         },
         .Raw { code, data } => {
             let raw: [u8] = data.view_of()
@@ -682,7 +650,7 @@ pub fn format_v6_option(opt: net.dhcp.V6Option) -> FormattedOption {
 pub fn format_xid_hex(xid: u32) -> str {
     let buf: Vec<u8> = Vec.filled(4, 0u8)
     std.bytes.store_u32_be_slice(mut buf.slice_mut(0, 4), 0, xid)
-    "0x${hex_encode(buf.view_of())}"
+    "0x${std.enc.hex_str(buf.view_of())}"
 }
 
 /// Summarizes a DHCPv4 packet (header, options, and optional wire hex).
@@ -710,7 +678,7 @@ pub fn summarize_v4(packet: net.dhcp.V4Packet, wire: [u8], include_hex: bool) ->
         giaddr: if packet.giaddr != std.sys.Ipv4Addr.UNSPECIFIED { .Some(packet.giaddr.text()) } else { .None },
         mac: mac_opt,
         options: opts,
-        hex: if include_hex { .Some(hex_encode(wire)) } else { .None },
+        hex: if include_hex { .Some(std.enc.hex_str(wire)) } else { .None },
     }
 }
 
@@ -744,7 +712,7 @@ pub fn summarize_v6(message: net.dhcp.V6Message, wire: [u8], include_hex: bool) 
                     relay_link,
                     relay_peer,
                     options: opts,
-                    hex: if include_hex { .Some(hex_encode(wire)) } else { .None },
+                    hex: if include_hex { .Some(std.enc.hex_str(wire)) } else { .None },
                 }
             }
             PacketSummary {
@@ -756,7 +724,7 @@ pub fn summarize_v6(message: net.dhcp.V6Message, wire: [u8], include_hex: bool) 
                 relay_link,
                 relay_peer,
                 options: opts,
-                hex: if include_hex { .Some(hex_encode(wire)) } else { .None },
+                hex: if include_hex { .Some(std.enc.hex_str(wire)) } else { .None },
             }
         },
         .ClientServer { msg_type, transaction_id, options } => {
@@ -769,7 +737,7 @@ pub fn summarize_v6(message: net.dhcp.V6Message, wire: [u8], include_hex: bool) 
                 transaction_id: format_xid_hex(transaction_id),
                 bytes: wire.len(),
                 options: opts,
-                hex: if include_hex { .Some(hex_encode(wire)) } else { .None },
+                hex: if include_hex { .Some(std.enc.hex_str(wire)) } else { .None },
             }
         },
     }
@@ -777,7 +745,7 @@ pub fn summarize_v6(message: net.dhcp.V6Message, wire: [u8], include_hex: bool) 
 
 /// Renders the built-in DHCPv4 / Option 82 / DHCPv6 option code catalog.
 pub fn render_options_catalog(filter: str) -> str {
-    let needle: str = ascii_lower(filter.trim())
+    let needle: str = filter.trim().lower()
     let v4_rows: Vec<str> = [
         "  1\tSubnet-Mask (ipv4)",
         "  3\tRouters (ipv4 list)",
@@ -851,7 +819,7 @@ pub fn render_options_catalog(filter: str) -> str {
     let out: str = ""
     let v4_hit: Vec<str> = []
     for row in v4_rows {
-        if needle.len() == 0 || ascii_lower(row).contains(needle) { v4_hit.push(row.clone()) }
+        if needle.len() == 0 || row.lower().contains(needle) { v4_hit.push(row.clone()) }
     }
     if v4_hit.len() > 0 {
         out.push("=== DHCPv4 Options ===\n")
@@ -859,7 +827,7 @@ pub fn render_options_catalog(filter: str) -> str {
     }
     let o82_hit: Vec<str> = []
     for row in opt82_rows {
-        if needle.len() == 0 || ascii_lower(row).contains(needle) { o82_hit.push(row.clone()) }
+        if needle.len() == 0 || row.lower().contains(needle) { o82_hit.push(row.clone()) }
     }
     if o82_hit.len() > 0 {
         if out.len() > 0 { out.push("\n") }
@@ -868,7 +836,7 @@ pub fn render_options_catalog(filter: str) -> str {
     }
     let v6_hit: Vec<str> = []
     for row in v6_rows {
-        if needle.len() == 0 || ascii_lower(row).contains(needle) { v6_hit.push(row.clone()) }
+        if needle.len() == 0 || row.lower().contains(needle) { v6_hit.push(row.clone()) }
     }
     if v6_hit.len() > 0 {
         if out.len() > 0 { out.push("\n") }

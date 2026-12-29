@@ -74,7 +74,7 @@ priv fn expand_sixwind_li(spec: str) -> Vec<net.radius.Attribute> fails { Error 
 /// Expands one `--preset <spec>` argument into its RADIUS VSA attributes.
 pub fn expand_preset(spec: str) -> Vec<net.radius.Attribute> fails { Error } {
     let (raw_name, raw_arg) = split_once(spec.trim(), ":")
-    let name: str = ascii_lower(raw_name)
+    let name: str = raw_name.lower()
     let arg: str = raw_arg ?? ""
 
     // --- Cisco ASR 9000 IOS-XR BNG presets ---
@@ -85,7 +85,7 @@ pub fn expand_preset(spec: str) -> Vec<net.radius.Attribute> fails { Error } {
     if name == "asr9k-reauth" {
         let attrs: Vec<net.radius.Attribute> = [cisco_avpair("subscriber:command=reauthenticate")?]
         if arg.len() > 0 {
-            let mode: str = ascii_lower(arg)
+            let mode: str = arg.lower()
             if mode != "last" && mode != "rerun" {
                 fail .Preset("asr9k-reauth optional mode must be 'last' or 'rerun', got '${arg}'")
             }
@@ -133,7 +133,7 @@ pub fn expand_preset(spec: str) -> Vec<net.radius.Attribute> fails { Error } {
         if arg.len() == 0 {
             fail .Preset("6wind-limit requires :<in|out>=<cir> <cbs> <eir> <ebs> <unit>")
         }
-        let lower_arg: str = ascii_lower(arg)
+        let lower_arg: str = arg.lower()
         if !lower_arg.starts_with("in=") && !lower_arg.starts_with("out=") {
             fail .Preset("6wind-limit value '${arg}' must begin with 'in=' or 'out=' (e.g. 'out=500 500 500 500 mbps')")
         }

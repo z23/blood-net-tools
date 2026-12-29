@@ -2,36 +2,8 @@
 /// and report rendering (`namespace dnscli`).
 namespace dnscli
 
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
 pub fn hex_encode_upper(data: [u8]) -> str {
     std.enc.hex_str_in(data, .Upper)
-}
-
-priv fn parse_hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { .Some(b - '0') }
-    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
-    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
-    else { .None }
 }
 
 pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
@@ -41,7 +13,7 @@ pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     for i in 0..body.len() {
         let b: u8 = body.byte(i)
         if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
-        let .Some(n) = parse_hex_nibble(b) else { fail .Usage("invalid hex in '${input}'") }
+        let .Some(n) = std.enc.hex_nibble(b) else { fail .Usage("invalid hex in '${input}'") }
         nibs.push(n)
     }
     if nibs.len() % 2 != 0 { fail .Usage("odd hex digit count") }
@@ -66,7 +38,7 @@ pub fn decode_base64_secret(raw: str) -> Vec<u8> fails { Error } {
 }
 
 pub fn parse_rtype(raw: str) -> net.dns.RecordType fails { Error } {
-    let l: str = ascii_lower(raw.trim())
+    let l: str = raw.trim().lower()
     match l {
         "a" => .A,
         "ns" => .Ns,
@@ -159,7 +131,7 @@ pub fn rcode_label(r: net.dns.Rcode) -> str {
 }
 
 pub fn parse_tsig_alg(raw: str) -> net.dns.TsigAlgorithm fails { Error } {
-    let l: str = ascii_lower(raw.trim())
+    let l: str = raw.trim().lower()
     let clean: str = if l.ends_with(".") && l.len() > 1 { l[0..l.len() - 1].clone() } else { l }
     match clean {
         "hmac-md5" | "hmac-md5.sig-alg.reg.int" => .HmacMd5,
@@ -208,7 +180,7 @@ pub fn format_svcb_param(p: net.dns.SvcbParam) -> str {
             }
             return "mandatory=${std.text.join(names, ",")}"
         }
-        return "mandatory=0x${hex_encode(v)}"
+        return "mandatory=0x${std.enc.hex_str(v)}"
     }
     if p.key == net.dns.SVCB_PARAM_ALPN {
         let protos: Vec<str> = []
@@ -230,15 +202,15 @@ pub fn format_svcb_param(p: net.dns.SvcbParam) -> str {
         if ok && protos.len() > 0 {
             return "alpn=\"${std.text.join(protos, ",")}\""
         }
-        return "alpn=0x${hex_encode(v)}"
+        return "alpn=0x${std.enc.hex_str(v)}"
     }
     if p.key == net.dns.SVCB_PARAM_NO_DEFAULT_ALPN {
         if v.len() == 0 { return "no-default-alpn" }
-        return "no-default-alpn=0x${hex_encode(v)}"
+        return "no-default-alpn=0x${std.enc.hex_str(v)}"
     }
     if p.key == net.dns.SVCB_PARAM_PORT {
         if v.len() == 2 { return "port=${std.bytes.load_u16_be(v, 0)}" }
-        return "port=0x${hex_encode(v)}"
+        return "port=0x${std.enc.hex_str(v)}"
     }
     if p.key == net.dns.SVCB_PARAM_IPV4HINT {
         if v.len() >= 4 && v.len() % 4 == 0 {
@@ -250,7 +222,7 @@ pub fn format_svcb_param(p: net.dns.SvcbParam) -> str {
             }
             return "ipv4hint=${std.text.join(ips, ",")}"
         }
-        return "ipv4hint=0x${hex_encode(v)}"
+        return "ipv4hint=0x${std.enc.hex_str(v)}"
     }
     if p.key == net.dns.SVCB_PARAM_ECH {
         return "ech=${std.enc.base64_str(v, .Standard)}"
@@ -267,9 +239,9 @@ pub fn format_svcb_param(p: net.dns.SvcbParam) -> str {
             }
             return "ipv6hint=${std.text.join(ips, ",")}"
         }
-        return "ipv6hint=0x${hex_encode(v)}"
+        return "ipv6hint=0x${std.enc.hex_str(v)}"
     }
-    if v.len() == 0 { "key${p.key}" } else { "key${p.key}=0x${hex_encode(v)}" }
+    if v.len() == 0 { "key${p.key}" } else { "key${p.key}=0x${std.enc.hex_str(v)}" }
 }
 
 pub fn format_edns_option(opt: net.dns.EdnsOption) -> str {
@@ -286,14 +258,14 @@ pub fn format_edns_option(opt: net.dns.EdnsOption) -> str {
                 let ip: str = std.sys.Ipv6Addr.from_octets(o).text()
                 "ecs=${ip}/${source_prefix_len}/${scope_prefix_len}"
             } else {
-                "ecs=family:${family}:0x${hex_encode(address.view_of())}/${source_prefix_len}/${scope_prefix_len}"
+                "ecs=family:${family}:0x${std.enc.hex_str(address.view_of())}/${source_prefix_len}/${scope_prefix_len}"
             }
         },
         .Cookie { client, server } => {
             if server.len() > 0 {
-                "cookie=${hex_encode(client)}:${hex_encode(server.view_of())}"
+                "cookie=${std.enc.hex_str(client)}:${std.enc.hex_str(server.view_of())}"
             } else {
-                "cookie=${hex_encode(client)}"
+                "cookie=${std.enc.hex_str(client)}"
             }
         },
         .TcpKeepalive { timeout_ds } => match timeout_ds {
@@ -304,7 +276,7 @@ pub fn format_edns_option(opt: net.dns.EdnsOption) -> str {
         .ExtendedError { info_code, extra_text } => {
             if extra_text.len() > 0 { "ede=${info_code}(\"${extra_text}\")" } else { "ede=${info_code}" }
         },
-        .Unknown { code, data } => "opt${code}=0x${hex_encode(data.view_of())}",
+        .Unknown { code, data } => "opt${code}=0x${std.enc.hex_str(data.view_of())}",
     }
 }
 
@@ -325,7 +297,7 @@ pub fn format_rdata(rd: net.dns.Rdata) -> str {
             for i in 0..chunks.len() {
                 let s: str = match (try std.text.from_utf8_slice(chunks[i].view_of())).ok() {
                     .Some(t) => "\"${t}\"",
-                    .None => "0x${hex_encode(chunks[i].view_of())}",
+                    .None => "0x${std.enc.hex_str(chunks[i].view_of())}",
                 }
                 parts.push(s)
             }
@@ -381,13 +353,13 @@ pub fn format_rdata(rd: net.dns.Rdata) -> str {
         .Tsig { algorithm, time_signed, fudge, mac, original_id, error, other_data } => {
             let mac_str: str = if mac.len() == 0 { "-" } else { std.enc.base64_str(mac.view_of(), .Standard) }
             let err_str: str = tsig_error_label(error)
-            let other_str: str = if other_data.len() > 0 { " other=0x${hex_encode(other_data.view_of())}" } else { "" }
+            let other_str: str = if other_data.len() > 0 { " other=0x${std.enc.hex_str(other_data.view_of())}" } else { "" }
             "${algorithm} time=${time_signed} fudge=${fudge} mac=${mac_str} orig_id=${original_id} err=${err_str}${other_str}"
         },
         .Caa { flags, tag, value } => {
             let v: str = match (try std.text.from_utf8_slice(value.view_of())).ok() {
                 .Some(t) => "\"${t}\"",
-                .None => "0x${hex_encode(value.view_of())}",
+                .None => "0x${std.enc.hex_str(value.view_of())}",
             }
             "${flags} ${tag} ${v}"
         },
@@ -402,10 +374,10 @@ pub fn format_rdata(rd: net.dns.Rdata) -> str {
                     for i in 0..opts.len() { parts.push(format_edns_option(opts[i])) }
                     "${base} [${std.text.join(parts, " ")}]"
                 },
-                .None => "${base} [raw=0x${hex_encode(data.view_of())}]",
+                .None => "${base} [raw=0x${std.enc.hex_str(data.view_of())}]",
             }
         },
-        .Raw(b) => "0x${hex_encode(b.view_of())}",
+        .Raw(b) => "0x${std.enc.hex_str(b.view_of())}",
     }
 }
 

@@ -656,7 +656,7 @@ test "MS-CHAPv2 request build, MS-CHAP2-Success verification, and Tunnel-Passwor
     assert resp_vsa.vendor_id == net.radius.VENDOR_MICROSOFT && resp_vsa.vendor_type == net.radius.MS_ATTR_CHAP2_RESPONSE
     let parsed_resp: net.radius.Mschap2Response = net.radius.Mschap2Response.from_bytes(resp_vsa.value.view_of())?
     assert parsed_resp.ident == 9u8
-    assert hex_encode(parsed_resp.nt_response) == "82309ecd8d708b5ea08faa3981cd83544233114a3d85d6df"
+    assert std.enc.hex_str(parsed_resp.nt_response) == "82309ecd8d708b5ea08faa3981cd83544233114a3d85d6df"
     assert net.radius.mschap2_format_success(expected_auth_resp) == "S=407A5589115FD0D6209F510FE9C04566932CDA56"
 
     let valid_succ: net.radius.Attribute = net.radius.mschap2_success_vsa(9u8, expected_auth_resp)?

@@ -24,6 +24,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint --dead
+      - run: ./scripts/check-std-helpers.sh
       - run: ./scripts/check-target-resolution.sh
       - run: blood test
       - run: |

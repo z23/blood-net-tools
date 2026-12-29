@@ -185,7 +185,7 @@ test "bfdcli negotiates RFC 5880 Down -> Init -> Up over live UDP loopback and d
             state: .Up, my_discriminator: 42u32, your_discriminator: 99u32,
         })?
         provide { std.sys.Stdio.Capture } {
-            let rc_dec: u8 = run_cli(["decode", hex_encode(sample_wire.view_of())])
+            let rc_dec: u8 = run_cli(["decode", std.enc.hex_str(sample_wire.view_of())])
             assert rc_dec == EXIT_OK
             assert std.sys.Stdio.Capture.stdout_text()?.contains("state=Up")
         }

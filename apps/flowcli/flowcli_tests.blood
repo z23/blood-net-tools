@@ -59,7 +59,7 @@ test "flowcli decodes IPFIX/NFv5 and caches templates across live UDP datagrams"
             assert run_cli(["fields", "bgp"]) == EXIT_OK
             assert std.sys.Stdio.Capture.stdout_text()?.contains("bgpDestinationAsNumber")
             std.sys.Stdio.Capture.clear_stdout()
-            assert run_cli(["decode", hex_encode(combined_wire.view_of())]) == EXIT_OK
+            assert run_cli(["decode", std.enc.hex_str(combined_wire.view_of())]) == EXIT_OK
             let txt: str = std.sys.Stdio.Capture.stdout_text()?
             assert txt.contains("198.51.100.10:54321 -> 203.0.113.5:443")
             assert txt.contains("bytes=144000")
@@ -225,7 +225,7 @@ test "flowcli formats MAC and Text values, resolves v0.6.0 IANA IEs, and parses 
             assert run_cli(["fields", "vrf"]) == EXIT_OK
             assert std.sys.Stdio.Capture.stdout_text()?.contains("VRFname")
             std.sys.Stdio.Capture.clear_stdout()
-            assert run_cli(["decode", hex_encode(wire.view_of()), "--json"]) == EXIT_OK
+            assert run_cli(["decode", std.enc.hex_str(wire.view_of()), "--json"]) == EXIT_OK
             let js: str = std.sys.Stdio.Capture.stdout_text()?
             assert js.contains("\"sourceMacAddress\"")
             assert js.contains("\"aa:bb:cc:dd:ee:01\"")

@@ -115,24 +115,6 @@ pub struct SyslogEventOut {
     pub wire_hex: Option<str> = .None,
 }
 
-priv fn hex_nibble(n: u8) -> str {
-    match n & 0x0fu8 {
-        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
-        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
-        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
-        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
-    }
-}
-
-pub fn hex_encode(bytes: [u8]) -> str {
-    let out: str = ""
-    for i in 0..bytes.len() {
-        out.push(hex_nibble(bytes[i] >> 4))
-        out.push(hex_nibble(bytes[i]))
-    }
-    out
-}
-
 pub fn framing_label(f: net.syslog.Framing) -> str {
     match f {
         .OctetCounted => "octet",
@@ -199,7 +181,7 @@ pub fn message_to_event(
         } else {
             .None
         },
-        wire_hex: if config.show_hex { .Some(hex_encode(wire_bytes)) } else { .None },
+        wire_hex: if config.show_hex { .Some(std.enc.hex_str(wire_bytes)) } else { .None },
     }
 }
 
