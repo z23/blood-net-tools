@@ -67,15 +67,21 @@ pub fn split_host_port(
         }
     }
 
-    if host.len() == 0 {
+    if host.trim().len() == 0 {
         fail .Usage("missing host in '${target}'")
     }
+    for idx in 0..host.len() {
+        let b: u8 = host.byte(idx)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            fail .Usage("invalid whitespace in host '${target}'")
+        }
+    }
     let port: u16 = match port_override {
-        .Some(p) => {
-            if p == 0u16 { fail .Usage("port must be 1..65535") }
-            p
-        },
+        .Some(p) => p,
         .None => parsed_port ?? default_port,
+    }
+    if port == 0u16 {
+        fail .Usage("port must be 1..65535")
     }
     (host, port)
 }

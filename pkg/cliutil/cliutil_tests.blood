@@ -30,6 +30,9 @@ test "split_host_port rejects empty host, malformed brackets, trailing chars, an
     assert (try split_host_port(":53", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("[]", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("[]:53", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("[   ]:53", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("host :53", 53u16, .None)) is .Err(.Usage(_))
+    assert (try split_host_port("bad host:53", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("[2001:db8::1", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("[::1]garbage", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("[::1]:", 53u16, .None)) is .Err(.Usage(_))
@@ -39,6 +42,7 @@ test "split_host_port rejects empty host, malformed brackets, trailing chars, an
     assert (try split_host_port("host:65536", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("host:notaport", 53u16, .None)) is .Err(.Usage(_))
     assert (try split_host_port("198.51.100.1", 53u16, .Some(0u16))) is .Err(.Usage(_))
+    assert (try split_host_port("198.51.100.1", 0u16, .None)) is .Err(.Usage(_))
 }
 
 test "resolve_target resolves IP literals directly and hostnames via DNS" {

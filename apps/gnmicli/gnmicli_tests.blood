@@ -155,6 +155,10 @@ test "gnmicli rejects empty host and invalid port targets via cliutil" {
             assert run_cli(["caps", ":6030", "--dry-run"]) == EXIT_USAGE
             assert run_cli(["caps", "[]:6030", "--dry-run"]) == EXIT_USAGE
             assert run_cli(["caps", "198.51.100.1:0", "--dry-run"]) == EXIT_USAGE
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["caps", "[2001:db8::1]", "--dry-run"]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[2001:db8::1]:6030")
         }
     }
 }

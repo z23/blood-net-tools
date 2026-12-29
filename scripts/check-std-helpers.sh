@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rejects hand-rolled ASCII lowercasing and hex encoding/nibble helpers in apps/.
+# Rejects hand-rolled ASCII lowercasing and hex encoding/nibble helpers in apps/ and pkg/.
 # Blood's standard library provides:
 #   - str.lower()                (std.text.lower)
 #   - std.enc.hex_str(bytes)     (and std.enc.hex_str_in / std.text.push_hex_u64)
@@ -12,7 +12,7 @@ report() {
     local pattern="$1"
     local advice="$2"
     local matches
-    matches="$(grep -Enr --include='*.blood' "$pattern" apps/ || true)"
+    matches="$(grep -Enr --include='*.blood' "$pattern" apps/ pkg/ || true)"
     if [[ -n "$matches" ]]; then
         echo "ERROR: hand-rolled stdlib helper detected — ${advice}" >&2
         echo "$matches" >&2
@@ -37,4 +37,4 @@ if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi
 
-echo "ok: no hand-rolled stdlib text/hex helpers in apps/"
+echo "ok: no hand-rolled stdlib text/hex helpers in apps/ and pkg/"

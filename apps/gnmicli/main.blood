@@ -438,7 +438,7 @@ pub fn execute(
         cliutil.TargetError.Usage(msg) => fail .Usage(msg),
         cliutil.TargetError.Resolve { host, detail } => fail .Usage("resolve ${host}: ${detail}"),
     }
-    let target_str: str = "${host}:${port}"
+    let target_str: str = if host.contains(":") { "[${host}]:${port}" } else { "${host}:${port}" }
 
     let req_wire: Vec<u8> = match config.command {
         .Caps => net.gnmi.encode_capability_request(net.gnmi.CapabilityRequest {}),
