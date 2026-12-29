@@ -2,7 +2,6 @@
 /// OID parser, hex codec, and SMI value formatter for `snmpcli`.
 namespace snmpcli
 
-
 /// Symbolic MIB entry mapping a human name to a numeric OID prefix.
 @derive(std.Eq, std.Show)
 pub struct MibEntry {
@@ -12,7 +11,6 @@ pub struct MibEntry {
     pub summary: str,
 }
 
-/// Lowercases ASCII letters in `text`.
 /// Decodes a hexadecimal string (optional `0x` prefix, optional `:` / whitespace separators) into bytes.
 pub fn hex_decode(raw: str) -> Vec<u8> fails { Error } {
     let trimmed: str = raw.trim()

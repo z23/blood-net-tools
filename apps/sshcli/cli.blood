@@ -1,7 +1,6 @@
 /// Platform profiles (9 built-in NOSes + 6WIND VSR), argument parsing, and PTY/SSH execution for `sshcli`.
 namespace sshcli
 
-/// Lowercases ASCII letters in `text`.
 /// Tuned `net.cli.PlatformProfile` for 6WIND VSR / vBNG CLI.
 pub fn sixwind_vsr_profile() -> net.cli.PlatformProfile {
     net.cli.PlatformProfile {
