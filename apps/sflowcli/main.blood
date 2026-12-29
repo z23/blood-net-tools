@@ -128,31 +128,6 @@ pub struct DatagramOut {
     pub wire_hex: Option<str> = .None,
 }
 
-priv fn hex_nibble(n: u8) -> str {
-    match n & 0x0fu8 {
-        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
-        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
-        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
-        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
-    }
-}
-
-pub fn hex_encode(bytes: [u8]) -> str {
-    let out: str = ""
-    for i in 0..bytes.len() {
-        out.push(hex_nibble(bytes[i] >> 4))
-        out.push(hex_nibble(bytes[i]))
-    }
-    out
-}
-
-priv fn nibble_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
-    .None
-}
-
 pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     let raw: [u8] = input
     let clean: Vec<u8> = []
@@ -165,8 +140,8 @@ pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = Vec.with_capacity(clean.len() / 2)
     let i: u64 = 0
     while i < clean.len() {
-        let .Some(hi) = nibble_val(clean[i]) else { fail .Hex("invalid hex character") }
-        let .Some(lo) = nibble_val(clean[i + 1]) else { fail .Hex("invalid hex character") }
+        let .Some(hi) = std.enc.hex_nibble(clean[i]) else { fail .Hex("invalid hex character") }
+        let .Some(lo) = std.enc.hex_nibble(clean[i + 1]) else { fail .Hex("invalid hex character") }
         out.push((hi << 4) | lo)
         i += 2
     }
@@ -194,14 +169,14 @@ priv fn proto_label_u32(p: u32) -> str {
 }
 
 priv fn format_hex_u16(v: u16) -> str {
-    "0x${hex_encode([(v >> 8u16).to_u8(), (v & 0xffu16).to_u8()])}"
+    "0x${std.enc.hex_str([(v >> 8u16).to_u8(), (v & 0xffu16).to_u8()])}"
 }
 
 priv fn format_hex_u32_compact(v: u32) -> str {
     if v <= 0xffffu32 {
         return format_hex_u16(v.to_u16())
     }
-    "0x${hex_encode([
+    "0x${std.enc.hex_str([
         ((v >> 24u32) & 0xffu32).to_u8(),
         ((v >> 16u32) & 0xffu32).to_u8(),
         ((v >> 8u32) & 0xffu32).to_u8(),
@@ -210,7 +185,7 @@ priv fn format_hex_u32_compact(v: u32) -> str {
 }
 
 priv fn format_hex_byte_u32(v: u32) -> str {
-    if v <= 0xffu32 { "0x${hex_encode([v.to_u8()])}" } else { format_hex_u32_compact(v) }
+    if v <= 0xffu32 { "0x${std.enc.hex_str([v.to_u8()])}" } else { format_hex_u32_compact(v) }
 }
 
 priv fn format_mac(octets: [u8; 6]) -> str {
@@ -264,7 +239,7 @@ priv fn format_user_bytes(bs: [u8]) -> str {
             return s
         }
     }
-    "0x${hex_encode(bs)}"
+    "0x${std.enc.hex_str(bs)}"
 }
 
 priv fn charset_label(cs: u32) -> str {
@@ -375,7 +350,7 @@ priv fn format_header_summary(h: net.sflow.HeaderSummary, show_mac: bool) -> str
             out.push(" -> ")
             out.push(format_ip_port(d, h.dst_port))
             if h.ip_proto is .Some(p) { out.push(" ${proto_label(p)}") }
-            if h.tcp_flags is .Some(fl) { out.push(" tcp_flags=0x${hex_encode([fl])}") }
+            if h.tcp_flags is .Some(fl) { out.push(" tcp_flags=0x${std.enc.hex_str([fl])}") }
             if h.icmp_type is .Some(it) {
                 match h.icmp_code {
                     .Some(ic) => out.push(" icmp=${it}/${ic}"),
@@ -559,7 +534,7 @@ priv fn format_counter_sample(
                 push_counter_line(move line, mut summary, mut details)
             },
             .LagPort(l) => {
-                let line: str = "lag agg=${l.attached_agg_id} actor=${format_mac(l.actor_system_id)}(admin=0x${hex_encode([l.actor_admin_state])},oper=0x${hex_encode([l.actor_oper_state])}) partner=${format_mac(l.partner_oper_system_id)}(admin=0x${hex_encode([l.partner_admin_state])},oper=0x${hex_encode([l.partner_oper_state])}) lacp_rx=${l.lacpdus_rx} lacp_tx=${l.lacpdus_tx}"
+                let line: str = "lag agg=${l.attached_agg_id} actor=${format_mac(l.actor_system_id)}(admin=0x${std.enc.hex_str([l.actor_admin_state])},oper=0x${std.enc.hex_str([l.actor_oper_state])}) partner=${format_mac(l.partner_oper_system_id)}(admin=0x${std.enc.hex_str([l.partner_admin_state])},oper=0x${std.enc.hex_str([l.partner_oper_state])}) lacp_rx=${l.lacpdus_rx} lacp_tx=${l.lacpdus_tx}"
                 if l.marker_pdus_rx > 0u32 || l.marker_pdus_tx > 0u32 || l.marker_resp_pdus_rx > 0u32 || l.marker_resp_pdus_tx > 0u32 {
                     line.push(" marker_rx=${l.marker_pdus_rx}/${l.marker_resp_pdus_rx} marker_tx=${l.marker_pdus_tx}/${l.marker_resp_pdus_tx}")
                 }
@@ -638,7 +613,7 @@ pub fn decode_datagram_out(raw: [u8], options: DecodeOptions) -> DatagramOut fai
         uptime_ms: dg.uptime_ms,
         sample_count: samples.len(),
         samples,
-        wire_hex: if options.show_hex { .Some(hex_encode(raw)) } else { .None },
+        wire_hex: if options.show_hex { .Some(std.enc.hex_str(raw)) } else { .None },
     }
 }
 

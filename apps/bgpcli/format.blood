@@ -1,34 +1,6 @@
 /// Wire-level formatting, BGP/BMP/RTR event conversion, and text/JSON renderers for `bgpcli`.
 namespace bgpcli
 
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
-priv fn parse_hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { .Some(b - '0') }
-    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
-    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
-    else { .None }
-}
-
 pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     let clean: str = input.trim()
     let body: str = if clean.starts_with("0x") || clean.starts_with("0X") { clean[2..clean.len()].clone() } else { clean }
@@ -36,7 +8,7 @@ pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     for i in 0..body.len() {
         let b: u8 = body.byte(i)
         if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
-        let .Some(n) = parse_hex_nibble(b) else { fail .Usage("invalid hex") }
+        let .Some(n) = std.enc.hex_nibble(b) else { fail .Usage("invalid hex") }
         nibs.push(n)
     }
     if nibs.len() % 2 != 0 { fail .Usage("odd hex length") }
@@ -75,7 +47,7 @@ pub fn parse_prefix(raw: str) -> net.bgp.Prefix fails { Error } {
 /// Parses an autonomous system number (accepting optional `AS` prefix, e.g. `65001` or `AS65001`).
 pub fn parse_asn(raw: str) -> u32 fails { Error } {
     let clean: str = raw.trim()
-    let body: str = if clean.len() >= 2 && (ascii_lower(clean[0..2].clone()) == "as") {
+    let body: str = if clean.len() >= 2 && (clean[0..2].clone().lower() == "as") {
         clean[2..clean.len()].clone()
     } else {
         clean
@@ -141,7 +113,7 @@ pub fn format_ext_community(ext: net.bgp.ExtCommunity) -> str {
         .FlowSpecTrafficAction { terminal, sample } => "FS-ACTION:terminal=${terminal},sample=${sample}",
         .FlowSpecRedirect2As { asn, local } => "FS-REDIRECT:${asn}:${local}",
         .FlowSpecTrafficMarking { dscp } => "FS-DSCP:${dscp}",
-        .Raw(b) => "EXT:0x${hex_encode(b)}",
+        .Raw(b) => "EXT:0x${std.enc.hex_str(b)}",
     }
 }
 
@@ -190,7 +162,7 @@ priv fn format_mp_next_hop(afi: net.bgp.Afi, safi: net.bgp.Safi, raw: [u8]) -> s
     if (afi is .Ipv6) || raw.len() == 16 || raw.len() == 32 {
         if format_ipv6_next_hop(raw) is .Some(s) { return s }
     }
-    "0x${hex_encode(raw)}"
+    "0x${std.enc.hex_str(raw)}"
 }
 
 priv fn format_labels(labels: Vec<net.bgp.MplsLabel>) -> str {
@@ -200,21 +172,18 @@ priv fn format_labels(labels: Vec<net.bgp.MplsLabel>) -> str {
 }
 
 priv fn format_mac(mac: [u8; 6]) -> str {
-    let parts: Vec<str> = Vec.with_capacity(6)
+    let out: str = std.text.with_capacity(17)
     for i in 0..6u64 {
-        let b: u8 = mac[i]
-        let s: str = std.text.with_capacity(2)
-        s.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        s.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-        parts.push(s)
+        if i > 0 { out.push(":") }
+        std.text.push_hex_u64(mut out, mac[i].to_u64(), 2)
     }
-    std.text.join(parts, ":")
+    out
 }
 
 priv fn format_evpn_route(route: net.bgp.EvpnRoute) -> str {
     match route {
         .EthernetAutoDiscovery { rd, esi, eth_tag, label } => {
-            "EVPN-T1(rd=${rd},esi=${hex_encode(esi)},tag=${eth_tag},label=${label.label})"
+            "EVPN-T1(rd=${rd},esi=${std.enc.hex_str(esi)},tag=${eth_tag},label=${label.label})"
         },
         .MacIpAdvertisement { rd, eth_tag, mac, ip, label1, label2, .. } => {
             let ip_part: str = match ip { .Some(a) => ",ip=${a.text()}", .None => "" }
@@ -225,13 +194,13 @@ priv fn format_evpn_route(route: net.bgp.EvpnRoute) -> str {
             "EVPN-T3(rd=${rd},tag=${eth_tag},orig=${orig_ip.text()})"
         },
         .EthernetSegment { rd, esi, orig_ip } => {
-            "EVPN-T4(rd=${rd},esi=${hex_encode(esi)},orig=${orig_ip.text()})"
+            "EVPN-T4(rd=${rd},esi=${std.enc.hex_str(esi)},orig=${orig_ip.text()})"
         },
         .IpPrefix { rd, eth_tag, prefix, gw_ip, label, .. } => {
             "EVPN-T5(rd=${rd},tag=${eth_tag},pfx=${prefix},gw=${gw_ip.text()},label=${label.label})"
         },
         .Unknown { route_type, data } => {
-            "EVPN-T${route_type}(0x${hex_encode(data.view_of())})"
+            "EVPN-T${route_type}(0x${std.enc.hex_str(data.view_of())})"
         },
     }
 }
@@ -288,7 +257,7 @@ priv fn format_flowspec_rule(rule: net.bgp.FlowSpecRule) -> str {
             .Dscp(ts) => parts.push("dscp${format_fs_terms(ts, false)}"),
             .Fragment(ts) => parts.push("frag${format_fs_terms(ts, true)}"),
             .FlowLabel(ts) => parts.push("flow_label${format_fs_terms(ts, false)}"),
-            .Raw { comp_type, data } => parts.push("comp${comp_type}=0x${hex_encode(data.view_of())}"),
+            .Raw { comp_type, data } => parts.push("comp${comp_type}=0x${std.enc.hex_str(data.view_of())}"),
         }
     }
     "FLOWSPEC(${std.text.join(parts, ",")})"
@@ -349,7 +318,7 @@ priv fn decode_mp_raw_entries(
             return
         }
     }
-    target.push("raw(${format_af(afi, safi)},0x${hex_encode(raw)})")
+    target.push("raw(${format_af(afi, safi)},0x${std.enc.hex_str(raw)})")
 }
 
 priv fn populate_update_attrs(
@@ -434,7 +403,7 @@ pub fn bgp_message_to_event(msg: net.bgp.Message, protocol: str) -> BgpEvent {
         .Keepalive => BgpEvent { protocol: protocol.clone(), kind: "KEEPALIVE" },
         .Notification { code, subcode, data } => BgpEvent {
             protocol: protocol.clone(), kind: "NOTIFICATION",
-            details: ["code=${code} subcode=${subcode} data=0x${hex_encode(data.view_of())}"],
+            details: ["code=${code} subcode=${subcode} data=0x${std.enc.hex_str(data.view_of())}"],
         },
         .RouteRefresh { afi, safi, subtype } => BgpEvent {
             protocol: protocol.clone(), kind: "ROUTE-REFRESH",
@@ -532,7 +501,7 @@ priv fn format_bmp_tlvs(tlvs: Vec<net.bgp.BmpTlv>) -> Vec<str> {
         let t: net.bgp.BmpTlv = tlvs[i]
         let val: str = match (try std.text.from_utf8_slice(t.value.view_of())).ok() {
             .Some(s) => s,
-            .None => "0x${hex_encode(t.value.view_of())}",
+            .None => "0x${std.enc.hex_str(t.value.view_of())}",
         }
         out.push("tlv(${t.kind})=${val}")
     }
@@ -559,7 +528,7 @@ priv fn format_bmp_stat(stat: net.bgp.BmpStat) -> str {
         .AdjRibOutPostPolicyRoutes(n) => "adj_rib_out_post_policy=${n}",
         .PerAfiSafiAdjRibOutPrePolicy { afi, safi, count } => "adj_rib_out_pre_policy[${format_af(afi, safi)}]=${count}",
         .PerAfiSafiAdjRibOutPostPolicy { afi, safi, count } => "adj_rib_out_post_policy[${format_af(afi, safi)}]=${count}",
-        .Unknown { kind, value } => "stat(${kind})=0x${hex_encode(value.view_of())}",
+        .Unknown { kind, value } => "stat(${kind})=0x${std.enc.hex_str(value.view_of())}",
     }
 }
 
@@ -588,8 +557,8 @@ priv fn format_bmp_peer_down(reason: u8, data: Vec<u8>, four_byte: bool) -> str 
         .Some(.RemoteNotification(pdu)) => "reason=remote-notification(${format_embedded_notification(pdu, four_byte)})",
         .Some(.RemoteClosed) => "reason=remote-closed",
         .Some(.PeerDeconfigured) => "reason=peer-deconfigured",
-        .Some(.Other { code, data: extra }) => "reason=other(${code},0x${hex_encode(extra.view_of())})",
-        .None => "reason=${reason} data=0x${hex_encode(data.view_of())}",
+        .Some(.Other { code, data: extra }) => "reason=other(${code},0x${std.enc.hex_str(extra.view_of())})",
+        .None => "reason=${reason} data=0x${std.enc.hex_str(data.view_of())}",
     }
 }
 
@@ -606,7 +575,7 @@ pub fn bmp_message_to_event(msg: net.bgp.BmpMessage) -> BgpEvent {
             }
             for i in 0..tlvs.len() {
                 if tlvs[i].kind > 2u16 {
-                    det.push("tlv(${tlvs[i].kind})=0x${hex_encode(tlvs[i].value.view_of())}")
+                    det.push("tlv(${tlvs[i].kind})=0x${std.enc.hex_str(tlvs[i].value.view_of())}")
                 }
             }
             BgpEvent { protocol: "bmp", kind: "INITIATION", details: det }
@@ -620,7 +589,7 @@ pub fn bmp_message_to_event(msg: net.bgp.BmpMessage) -> BgpEvent {
             for i in 0..strs.len() { det.push("info=${strs[i]}") }
             for i in 0..tlvs.len() {
                 if tlvs[i].kind > 1u16 {
-                    det.push("tlv(${tlvs[i].kind})=0x${hex_encode(tlvs[i].value.view_of())}")
+                    det.push("tlv(${tlvs[i].kind})=0x${std.enc.hex_str(tlvs[i].value.view_of())}")
                 }
             }
             BgpEvent { protocol: "bmp", kind: "TERMINATION", details: det }
@@ -646,7 +615,7 @@ pub fn bmp_message_to_event(msg: net.bgp.BmpMessage) -> BgpEvent {
                 let tlv: net.bgp.BmpTlv = stats[i]
                 match (try net.bgp.decode_bmp_stat(tlv)).ok() {
                     .Some(st) => det.push(format_bmp_stat(st)),
-                    .None => det.push("stat(${tlv.kind})=0x${hex_encode(tlv.value.view_of())}"),
+                    .None => det.push("stat(${tlv.kind})=0x${std.enc.hex_str(tlv.value.view_of())}"),
                 }
             }
             BgpEvent {
@@ -760,7 +729,7 @@ pub fn rtr_pdu_to_event(pdu: net.bgp.RtrPdu) -> BgpEvent {
             BgpEvent {
                 protocol: "rtr", kind: "ROUTER-KEY",
                 peer_asn: .Some(asn),
-                details: ["v${version}", "action=${act}", "origin=AS${asn}", "ski=0x${hex_encode(ski)}", "spki=${spki.len()}B"],
+                details: ["v${version}", "action=${act}", "origin=AS${asn}", "ski=0x${std.enc.hex_str(ski)}", "spki=${spki.len()}B"],
             }
         },
         .ErrorReport { version, error_code, erroneous_pdu, error_text } => BgpEvent {

@@ -6,8 +6,6 @@ pub const EXIT_USAGE: u8 = 1
 pub const EXIT_RPC_ERR: u8 = 2
 pub const EXIT_NETWORK: u8 = 3
 
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
 @derive(std.Eq, std.Show, Copy)
 pub enum Command { Caps, Get, Set, Subscribe, Help }
 
@@ -100,25 +98,6 @@ pub struct GnmiReport {
     pub request_hex: Option<str> = .None,
 }
 
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
 priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
     if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
     args[idx + 1].clone()
@@ -185,7 +164,7 @@ pub fn parse_typed_value(raw: str) -> net.gnmi.TypedValue fails { Error } {
     if t.starts_with("json:") { return .JsonVal(std.bytes.of_str(t[5..t.len()].clone())) }
     if t.starts_with("json_ietf:") { return .JsonIetfVal(std.bytes.of_str(t[10..t.len()].clone())) }
     if t.starts_with("bool:") {
-        let b: str = ascii_lower(t[5..t.len()].clone())
+        let b: str = t[5..t.len()].clone().lower()
         if b == "true" || b == "1" { return .BoolVal(true) }
         if b == "false" || b == "0" { return .BoolVal(false) }
         fail .Usage("invalid bool value '${raw}'")
@@ -213,7 +192,7 @@ pub fn format_typed_value(v: net.gnmi.TypedValue) -> (str, str) {
         .IntVal(n) => ("int", "${n}"),
         .UintVal(n) => ("uint", "${n}"),
         .BoolVal(b) => ("bool", "${b}"),
-        .BytesVal(b) => ("bytes", "0x${hex_encode(b.view_of())}"),
+        .BytesVal(b) => ("bytes", "0x${std.enc.hex_str(b.view_of())}"),
         .FloatVal(f) => ("float", "${f}"),
         .DoubleVal(f) => ("double", "${f}"),
         .DecimalVal { digits, precision } => ("decimal", "${digits}e-${precision}"),
@@ -225,23 +204,23 @@ pub fn format_typed_value(v: net.gnmi.TypedValue) -> (str, str) {
             }
             ("leaf_list", "[${std.text.join(parts, ", ")}]")
         },
-        .AnyVal(b) => ("any", "0x${hex_encode(b.view_of())}"),
+        .AnyVal(b) => ("any", "0x${std.enc.hex_str(b.view_of())}"),
         .JsonVal(b) => match (try std.text.from_utf8_slice(b.view_of())).ok() {
             .Some(s) => ("json", s),
-            .None => ("json", "0x${hex_encode(b.view_of())}"),
+            .None => ("json", "0x${std.enc.hex_str(b.view_of())}"),
         },
         .JsonIetfVal(b) => match (try std.text.from_utf8_slice(b.view_of())).ok() {
             .Some(s) => ("json_ietf", s),
-            .None => ("json_ietf", "0x${hex_encode(b.view_of())}"),
+            .None => ("json_ietf", "0x${std.enc.hex_str(b.view_of())}"),
         },
         .AsciiVal(s) => ("ascii", s.clone()),
-        .ProtoBytes(b) => ("proto_bytes", "0x${hex_encode(b.view_of())}"),
+        .ProtoBytes(b) => ("proto_bytes", "0x${std.enc.hex_str(b.view_of())}"),
     }
 }
 
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
-    let command: Command = match ascii_lower(args[0]) {
+    let command: Command = match args[0].lower() {
         "caps" | "capabilities" => .Caps,
         "get" => .Get,
         "set" => .Set,
@@ -286,14 +265,14 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.prefix = .Some(take_val(args, i, tok)?)
             i += 2
         } else if tok == "--type" || tok == "--data-type" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
+            let v: str = take_val(args, i, tok)?.lower()
             config.data_type = match v {
                 "all" => .All, "config" => .Config, "state" => .State, "operational" => .Operational,
                 _ => fail .Usage("--type must be all, config, state, or operational"),
             }
             i += 2
         } else if tok == "--encoding" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
+            let v: str = take_val(args, i, tok)?.lower()
             config.encoding = match v {
                 "json" => .Json, "json_ietf" | "json-ietf" => .JsonIetf,
                 "proto" => .Proto, "ascii" => .Ascii, "bytes" => .Bytes,
@@ -310,14 +289,14 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.set_deletes.push(take_val(args, i, tok)?)
             i += 2
         } else if tok == "--mode" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
+            let v: str = take_val(args, i, tok)?.lower()
             config.list_mode = match v {
                 "stream" => .Stream, "once" => .Once, "poll" => .Poll,
                 _ => fail .Usage("--mode must be stream, once, or poll"),
             }
             i += 2
         } else if tok == "--sub-mode" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
+            let v: str = take_val(args, i, tok)?.lower()
             config.sub_mode = match v {
                 "target-defined" | "target_defined" => .TargetDefined,
                 "on-change" | "on_change" => .OnChange,
@@ -497,7 +476,7 @@ pub fn execute(
         .Subscribe => net.gnmi.encode_subscribe_request(build_sub_req(config)?),
         .Help => [],
     }
-    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+    let req_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(req_wire.view_of())) } else { .None }
 
     if config.run_mode is .DryRun {
         return GnmiReport {
@@ -539,12 +518,12 @@ pub fn execute(
             let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
             let encs: Vec<str> = Vec.with_capacity(caps.supported_encodings.len())
             for i in 0..caps.supported_encodings.len() { encs.push(encoding_label(caps.supported_encodings[i])) }
-            let needle: str = ascii_lower(config.model_filter.trim())
+            let needle: str = config.model_filter.trim().lower()
             let models: Vec<ModelRow> = []
             for i in 0..caps.supported_models.len() {
                 let m: net.gnmi.ModelData = caps.supported_models[i]
                 let row_str: str = "${m.name} ${m.organization} ${m.version}"
-                if needle.len() == 0 || ascii_lower(row_str).contains(needle) {
+                if needle.len() == 0 || row_str.lower().contains(needle) {
                     models.push(ModelRow { name: m.name.clone(), organization: m.organization.clone(), version: m.version.clone() })
                 }
             }

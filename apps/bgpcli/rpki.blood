@@ -90,7 +90,7 @@ pub fn run_rpki_client(
 ) -> RpkiReport needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let query_pdu: net.bgp.RtrPdu = .ResetQuery { version: config.rtr_version }
     let query_wire: Vec<u8> = net.bgp.encode_rtr(query_pdu) catch { e => fail .Bgp(e) }
-    let query_hex: Option<str> = if config.show_hex { .Some(hex_encode(query_wire.view_of())) } else { .None }
+    let query_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(query_wire.view_of())) } else { .None }
 
     if config.dry_run {
         let disp: str = format_dry_run_target(config.target, config.port_override)?

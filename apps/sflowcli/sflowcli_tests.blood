@@ -65,7 +65,7 @@ test "sflowcli decodes sampled Ethernet/IPv4/TCP headers, BGP gateway, and inter
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // 1. Offline hex decode
         provide { std.sys.Stdio.Capture } {
-            assert run_cli(["decode", hex_encode(wire.view_of())]) == EXIT_OK
+            assert run_cli(["decode", std.enc.hex_str(wire.view_of())]) == EXIT_OK
             let txt: str = std.sys.Stdio.Capture.stdout_text()?
             assert txt.contains("vlan=100 198.51.100.1:51234 -> 203.0.113.8:443 TCP(6)")
             assert txt.contains("as_path=[65002 13335]")
@@ -345,7 +345,7 @@ test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICM
             },
         ],
     }
-    let hex_dg: str = hex_encode(net.sflow.encode_datagram(dg).view_of())
+    let hex_dg: str = std.enc.hex_str(net.sflow.encode_datagram(dg).view_of())
 
     provide { std.sys.Host } {
         // Text mode with --show-mac
@@ -393,7 +393,7 @@ test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICM
 }
 
 test "sflowcli decodes all v0.6.0 extended flow records in text and JSON" {
-    let hex_dg: str = hex_encode(net.sflow.encode_datagram(build_extended_flows_datagram()).view_of())
+    let hex_dg: str = std.enc.hex_str(net.sflow.encode_datagram(build_extended_flows_datagram()).view_of())
 
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
@@ -424,7 +424,7 @@ test "sflowcli decodes all v0.6.0 extended flow records in text and JSON" {
 }
 
 test "sflowcli decodes all v0.6.0 switch and host counter records in text and JSON" {
-    let hex_dg: str = hex_encode(net.sflow.encode_datagram(build_extended_counters_datagram()).view_of())
+    let hex_dg: str = std.enc.hex_str(net.sflow.encode_datagram(build_extended_counters_datagram()).view_of())
 
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {

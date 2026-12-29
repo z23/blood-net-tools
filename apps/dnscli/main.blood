@@ -144,7 +144,7 @@ priv fn parse_tsig_spec(spec: str, mut config: CliConfig) fails { Error } {
 
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
-    let first: str = ascii_lower(args[0])
+    let first: str = args[0].lower()
     let (command, start_idx): (Command, u64) = match first {
         "query" | "q" => (.Query, 1),
         "ptr" | "reverse" | "rev" => (.Ptr, 1),
@@ -423,7 +423,7 @@ priv fn execute_decode(
         answers: format_records(msg.answers),
         authorities: format_records(msg.authorities),
         additionals: format_records(msg.additionals),
-        response_hex: if config.show_hex { .Some(hex_encode(raw.view_of())) } else { .None },
+        response_hex: if config.show_hex { .Some(std.enc.hex_str(raw.view_of())) } else { .None },
     }
 }
 
@@ -460,7 +460,7 @@ priv fn execute_zone_transfer(
             dry_run: true,
             ok: true,
             flags: .Some(format_flags(preview_msg.header)),
-            request_hex: if config.show_hex { .Some(hex_encode(preview_framed.view_of())) } else { .None },
+            request_hex: if config.show_hex { .Some(std.enc.hex_str(preview_framed.view_of())) } else { .None },
         }
     }
 
@@ -496,7 +496,7 @@ priv fn execute_zone_transfer(
             tsig_verified: .Some(res.verified),
             tsig_error: res.error,
             answers: format_records(res.records),
-            request_hex: if config.show_hex { .Some(hex_encode(res.request_framed.view_of())) } else { .None },
+            request_hex: if config.show_hex { .Some(std.enc.hex_str(res.request_framed.view_of())) } else { .None },
         }
     }
 
@@ -519,7 +519,7 @@ priv fn execute_zone_transfer(
         flags: .Some("qr aa"),
         rtt_us: .Some(rtt_us),
         answers: format_records(records),
-        request_hex: if config.show_hex { .Some(hex_encode(preview_framed.view_of())) } else { .None },
+        request_hex: if config.show_hex { .Some(std.enc.hex_str(preview_framed.view_of())) } else { .None },
     }
 }
 
@@ -562,7 +562,7 @@ pub fn execute(
         },
         .None => net.dns.encode_message(preview_msg) catch { e => fail .Dns(e) },
     }
-    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+    let req_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(req_wire.view_of())) } else { .None }
 
     if config.run_mode is .DryRun {
         return DnsReport {
@@ -613,8 +613,8 @@ pub fn execute(
             answers,
             authorities,
             additionals: format_records(res.msg.additionals),
-            request_hex: if config.show_hex { .Some(hex_encode(res.request_wire.view_of())) } else { .None },
-            response_hex: if config.show_hex { .Some(hex_encode(res.raw_wire.view_of())) } else { .None },
+            request_hex: if config.show_hex { .Some(std.enc.hex_str(res.request_wire.view_of())) } else { .None },
+            response_hex: if config.show_hex { .Some(std.enc.hex_str(res.raw_wire.view_of())) } else { .None },
         }
     }
 
@@ -622,7 +622,7 @@ pub fn execute(
     let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
     let resp_hex: Option<str> = if config.show_hex {
         match (try net.dns.encode_message(resp)).ok() {
-            .Some(w) => .Some(hex_encode(w.view_of())),
+            .Some(w) => .Some(std.enc.hex_str(w.view_of())),
             .None => .None,
         }
     } else {

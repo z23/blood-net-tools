@@ -43,7 +43,7 @@ priv fn parse_ipv4_flag(raw: str, flag: str) -> std.sys.Ipv4Addr fails { Error }
 }
 
 priv fn parse_sec_level(raw: str) -> net.snmp.SecurityLevel fails { Error } {
-    match ascii_lower(raw.trim()) {
+    match raw.trim().lower() {
         "noauth" | "noauthnopriv" => .NoAuthNoPriv,
         "auth" | "authnopriv" => .AuthNoPriv,
         "priv" | "authpriv" => .AuthPriv,
@@ -60,7 +60,7 @@ priv fn sec_level_label(lvl: net.snmp.SecurityLevel) -> str {
 }
 
 priv fn parse_auth_proto(raw: str) -> net.snmp.AuthProtocol fails { Error } {
-    match ascii_lower(raw.trim()) {
+    match raw.trim().lower() {
         "none" => .None,
         "md5" | "hmac-md5" => .Md5,
         "sha" | "sha1" | "sha-1" | "hmac-sha1" => .Sha1,
@@ -72,7 +72,7 @@ priv fn parse_auth_proto(raw: str) -> net.snmp.AuthProtocol fails { Error } {
 }
 
 priv fn parse_priv_proto(raw: str) -> net.snmp.PrivProtocol fails { Error } {
-    match ascii_lower(raw.trim()) {
+    match raw.trim().lower() {
         "none" => .None,
         "aes" | "aes128" | "aes-128" => .Aes128,
         "aes192" | "aes-192" => .Aes192,
@@ -83,7 +83,7 @@ priv fn parse_priv_proto(raw: str) -> net.snmp.PrivProtocol fails { Error } {
 }
 
 priv fn parse_v1_generic(raw: str) -> net.snmp.GenericTrap fails { Error } {
-    let low: str = ascii_lower(raw.trim())
+    let low: str = raw.trim().lower()
     match low {
         "0" | "coldstart" => .ColdStart,
         "1" | "warmstart" => .WarmStart,
@@ -143,7 +143,7 @@ priv fn args_use_v3(args: Vec<str>) -> bool {
             return true
         } else if tok == "-v" || tok == "--version" {
             if i + 1 < args.len() {
-                let v: str = ascii_lower(args[i + 1])
+                let v: str = args[i + 1].lower()
                 if v == "3" || v == "v3" || v == "snmpv3" { return true }
             }
             i += 2
@@ -173,7 +173,7 @@ pub fn parse_varbind_assignment(spec: str) -> net.snmp.VarBind fails { Error } {
     let value: net.snmp.Value = if type_raw == "C" {
         .Counter64(parse_u64_flag(val_raw, "Counter64 '${spec}'")?)
     } else {
-        match ascii_lower(type_raw) {
+        match type_raw.lower() {
             "i" | "int" | "integer" => .Integer(parse_i64_flag(val_raw, "Integer '${spec}'")?),
             "s" | "str" | "string" => .OctetString(std.bytes.of_str(val_raw)),
             "u" | "uint" | "unsigned" | "g" | "gauge" | "gauge32" => .Gauge32(parse_u32_flag(val_raw, "Gauge32 '${spec}'")?),
@@ -195,7 +195,7 @@ pub fn parse_varbind_assignment(spec: str) -> net.snmp.VarBind fails { Error } {
 /// Parses command-line arguments into a [[CliConfig]].
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
-    let first: str = ascii_lower(args[0])
+    let first: str = args[0].lower()
     let command: Command = match first {
         "get" => .Get,
         "next" | "getnext" => .GetNext,
@@ -238,7 +238,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.community_source = .EnvVar(take_val(args, i, tok)?)
             i += 2
         } else if tok == "-v" || tok == "--version" {
-            let v: str = ascii_lower(take_val(args, i, tok)?)
+            let v: str = take_val(args, i, tok)?.lower()
             config.version = match v {
                 "1" | "v1" | "snmpv1" => .V1,
                 "2" | "2c" | "v2c" | "snmpv2c" => .V2c,
@@ -790,7 +790,7 @@ priv fn walk_column_map_v3(
 priv fn value_to_text(v: Option<net.snmp.Value>) -> str {
     match v {
         .Some(.OctetString(b)) => std.text.from_utf8_slice(b.view_of()) catch {
-            std.Malformed { .. } => "0x${hex_encode(b.view_of())}"
+            std.Malformed { .. } => "0x${std.enc.hex_str(b.view_of())}"
         },
         .Some(.Integer(n)) => "${n}",
         _ => "",
@@ -1000,13 +1000,13 @@ priv fn execute_v3_live(
     defer net.snmp.V3Client.close(move v3)
 
     let discovered: net.snmp.UsmEngineState = v3.discover() catch { e => fail .Snmp(e) }
-    let engine_hex: Option<str> = .Some(hex_encode(discovered.engine_id.view_of()))
+    let engine_hex: Option<str> = .Some(std.enc.hex_str(discovered.engine_id.view_of()))
 
     if config.command is .Ifaces {
         let rows: Vec<InterfaceRow> = poll_interfaces_v3(mut v3, config.max_entries)?
         let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
         let final_eid: Option<str> = match v3.engine_state() {
-            .Some(st) => .Some(hex_encode(st.engine_id.view_of())),
+            .Some(st) => .Some(std.enc.hex_str(st.engine_id.view_of())),
             .None => engine_hex,
         }
         return PollReport {
@@ -1033,7 +1033,7 @@ priv fn execute_v3_live(
         let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
         let (cols, rows) = build_table_data(reg, entry_oid, walked, val_opts)
         let final_eid: Option<str> = match v3.engine_state() {
-            .Some(st) => .Some(hex_encode(st.engine_id.view_of())),
+            .Some(st) => .Some(std.enc.hex_str(st.engine_id.view_of())),
             .None => engine_hex,
         }
         return PollReport {
@@ -1071,7 +1071,7 @@ priv fn execute_v3_live(
     }
     let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
     let final_eid: Option<str> = match v3.engine_state() {
-        .Some(st) => .Some(hex_encode(st.engine_id.view_of())),
+        .Some(st) => .Some(std.enc.hex_str(st.engine_id.view_of())),
         .None => engine_hex,
     }
     let (formatted, any_ok) = format_varbinds_list(raw_vbs, val_opts)
@@ -1190,13 +1190,13 @@ pub fn execute(
     if config.version is .V3 {
         let creds: net.snmp.V3Credentials = resolve_v3_credentials(config)?
         let req_wire: Vec<u8> = encode_preview_v3(config, creds, preview_vbs)?
-        let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+        let req_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(req_wire.view_of())) } else { .None }
 
         if config.run_mode is .DryRun {
             let (formatted, _) = format_varbinds_list(preview_vbs, val_opts)
             let ctx_opt: Option<str> = if config.v3_context.len() > 0 { .Some(config.v3_context.clone()) } else { .None }
             let eid_opt: Option<str> = if config.v3_context_engine_id.len() > 0 {
-                .Some(hex_encode(config.v3_context_engine_id.view_of()))
+                .Some(std.enc.hex_str(config.v3_context_engine_id.view_of()))
             } else {
                 .None
             }
@@ -1232,7 +1232,7 @@ pub fn execute(
 
     let community: str = resolve_community(config.community_source)?
     let req_wire: Vec<u8> = encode_preview_v12(config, community, preview_vbs, v1_trap)?
-    let req_hex: Option<str> = if config.show_hex { .Some(hex_encode(req_wire.view_of())) } else { .None }
+    let req_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(req_wire.view_of())) } else { .None }
 
     if config.run_mode is .DryRun {
         let (formatted, _) = format_varbinds_list(preview_vbs, val_opts)

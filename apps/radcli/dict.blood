@@ -31,45 +31,6 @@ pub struct VsaAttrDef {
     pub value_kind: ValueKind,
 }
 
-/// Lowercases ASCII letters in `text`.
-pub fn ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => text.clone() }
-}
-
-priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
-priv fn parse_hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' {
-        .Some(b - '0')
-    } else if b >= 'a' && b <= 'f' {
-        .Some(10u8 + (b - 'a'))
-    } else if b >= 'A' && b <= 'F' {
-        .Some(10u8 + (b - 'A'))
-    } else {
-        .None
-    }
-}
-
-/// Encodes `data` as lowercase hexadecimal without a `0x` prefix.
-pub fn hex_encode(data: [u8]) -> str {
-    let out: str = std.text.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
-    }
-    out
-}
-
 /// Decodes a hex string (with optional `0x` / `0X` prefix and optional `:` / `-` / whitespace separators).
 pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
     let clean: str = input.trim()
@@ -84,7 +45,7 @@ pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
         if b == ':' || b == '-' || b == ' ' || b == '\t' {
             continue
         }
-        let .Some(n) = parse_hex_nibble(b) else {
+        let .Some(n) = std.enc.hex_nibble(b) else {
             fail .ParseAttr { line: 0, detail: "invalid hex character in '${input}'" }
         }
         digits.push(n)
@@ -120,7 +81,7 @@ pub fn vendor_name(vendor_id: u32) -> Option<str> {
 
 /// Resolves a vendor name or numeric PEN into a `u32` Enterprise ID.
 pub fn parse_vendor_id(token: str) -> u32 fails { Error } {
-    let lower: str = ascii_lower(token.trim())
+    let lower: str = token.trim().lower()
     match lower {
         "cisco" | "asr9k" => 9u32,
         "microsoft" | "ms" => 311u32,
@@ -250,9 +211,9 @@ pub fn vsa_attributes() -> Vec<VsaAttrDef> {
 
 /// Looks up a standard RFC attribute by case-insensitive name.
 pub fn lookup_standard_by_name(name: str) -> Option<StandardAttrDef> {
-    let want: str = ascii_lower(name.trim())
+    let want: str = name.trim().lower()
     for def in standard_attributes() {
-        if ascii_lower(def.name) == want {
+        if def.name.lower() == want {
             return .Some(def.clone())
         }
     }
@@ -271,9 +232,9 @@ pub fn lookup_standard_by_id(kind: u8) -> Option<StandardAttrDef> {
 
 /// Looks up a known VSA by case-insensitive name.
 pub fn lookup_vsa_by_name(name: str) -> Option<VsaAttrDef> {
-    let want: str = ascii_lower(name.trim())
+    let want: str = name.trim().lower()
     for def in vsa_attributes() {
-        if ascii_lower(def.name) == want {
+        if def.name.lower() == want {
             return .Some(def.clone())
         }
     }
@@ -402,7 +363,7 @@ pub fn vsa_enum_name(vendor_id: u32, vendor_type: u8, value: u32) -> Option<str>
 
 /// Parses a named or numeric integer value for a standard attribute.
 pub fn parse_standard_u32(kind: u8, raw: str) -> u32 fails { Error } {
-    let lower: str = ascii_lower(raw.trim())
+    let lower: str = raw.trim().lower()
     if kind == net.radius.ATTR_SERVICE_TYPE {
         match lower {
             "login-user" | "login" => return 1u32,
@@ -452,7 +413,7 @@ pub fn parse_standard_u32(kind: u8, raw: str) -> u32 fails { Error } {
 
 /// Parses a named or numeric integer value for a known VSA.
 pub fn parse_vsa_u32(vendor_id: u32, vendor_type: u8, raw: str) -> u32 fails { Error } {
-    let lower: str = ascii_lower(raw.trim())
+    let lower: str = raw.trim().lower()
     if vendor_id == VENDOR_6WIND && (vendor_type == SIXWIND_ATTR_IFACE_RPF || vendor_type == SIXWIND_ATTR_LI_ACTION) {
         match lower {
             "disable" | "disabled" | "off" | "false" => return 0u32,
@@ -723,11 +684,11 @@ pub fn load_dictionary(paths: Vec<str>) -> net.radius.Dictionary needs { std.sys
 }
 
 priv fn dict_find_vendor_by_name_ci(d: net.radius.Dictionary, name: str) -> Option<net.radius.VendorDef> {
-    let want: str = ascii_lower(name.trim())
+    let want: str = name.trim().lower()
     let i: u64 = d.vendors.len()
     while i > 0 {
         i -= 1
-        if ascii_lower(d.vendors[i].name) == want {
+        if d.vendors[i].name.lower() == want {
             return .Some(d.vendors[i].clone())
         }
     }
@@ -735,12 +696,12 @@ priv fn dict_find_vendor_by_name_ci(d: net.radius.Dictionary, name: str) -> Opti
 }
 
 priv fn dict_find_attr_by_name_ci(d: net.radius.Dictionary, name: str) -> Option<net.radius.AttrDef> {
-    let want: str = ascii_lower(name.trim())
+    let want: str = name.trim().lower()
     let i: u64 = d.attrs.len()
     while i > 0 {
         i -= 1
         let a: view net.radius.AttrDef = d.attrs[i]
-        if a.tlv_parent is .None && ascii_lower(a.name) == want {
+        if a.tlv_parent is .None && a.name.lower() == want {
             return .Some(d.attrs[i].clone())
         }
     }
@@ -748,12 +709,12 @@ priv fn dict_find_attr_by_name_ci(d: net.radius.Dictionary, name: str) -> Option
 }
 
 priv fn dict_find_value_int_ci(d: net.radius.Dictionary, attr_name: str, val_name: str) -> Option<u64> {
-    let want_a: str = ascii_lower(attr_name.trim())
-    let want_v: str = ascii_lower(val_name.trim())
+    let want_a: str = attr_name.trim().lower()
+    let want_v: str = val_name.trim().lower()
     let i: u64 = d.values.len()
     while i > 0 {
         i -= 1
-        if ascii_lower(d.values[i].attr_name) == want_a && ascii_lower(d.values[i].name) == want_v {
+        if d.values[i].attr_name.lower() == want_a && d.values[i].name.lower() == want_v {
             return .Some(d.values[i].value)
         }
     }
@@ -761,11 +722,11 @@ priv fn dict_find_value_int_ci(d: net.radius.Dictionary, attr_name: str, val_nam
 }
 
 priv fn dict_find_value_name_ci(d: net.radius.Dictionary, attr_name: str, val: u64) -> Option<str> {
-    let want_a: str = ascii_lower(attr_name.trim())
+    let want_a: str = attr_name.trim().lower()
     let i: u64 = d.values.len()
     while i > 0 {
         i -= 1
-        if ascii_lower(d.values[i].attr_name) == want_a && d.values[i].value == val {
+        if d.values[i].attr_name.lower() == want_a && d.values[i].value == val {
             return .Some(d.values[i].name.clone())
         }
     }
@@ -1235,7 +1196,7 @@ pub fn parse_attr_to_vec_with_dict(
     }
 
     // 4. Generic `Attr-<N>` numeric standard attribute
-    let lower: str = ascii_lower(name)
+    let lower: str = name.lower()
     if lower.starts_with("attr-") {
         let num_str: str = lower[5..lower.len()].clone()
         let num: u64 = std.num.parse_u64(num_str) catch {
@@ -1378,7 +1339,7 @@ priv fn format_typed_value(
     match kind {
         .Text => match (try std.text.from_utf8_slice(data)).ok() {
             .Some(text) => ("string", text),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         },
         .U32 => if data.len() == 4 {
             let v: u32 = std.bytes.load_u32_be(data, 0)
@@ -1394,25 +1355,25 @@ priv fn format_typed_value(
                 .None => ("u32", "${v}"),
             }
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Ipv4 => if data.len() == 4 {
             ("ipv4", std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 0)).text())
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Ipv6 => if data.len() == 16 {
             let octs: [u8; 16] = [0u8; 16]
             for i in 0..16u64 { octs[i] = data[i] }
             ("ipv6", std.sys.Ipv6Addr.from_octets(octs).text())
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Ipv6Prefix => match format_ipv6_prefix(data) {
             .Some(text) => ("ipv6-prefix", text),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         },
-        .Octets => ("octets", "0x${hex_encode(data)}"),
+        .Octets => ("octets", "0x${std.enc.hex_str(data)}"),
     }
 }
 
@@ -1563,9 +1524,7 @@ priv fn format_colon_hex(data: [u8]) -> str {
     let out: str = std.text.with_capacity(data.len() * 3)
     for i in 0..data.len() {
         if i > 0 { out.push(":") }
-        let b: u8 = data[i]
-        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
-        out.push(HEX_DIGITS[(b & 0x0fu8).to_u64()])
+        std.text.push_hex_u64(mut out, data[i].to_u64(), 2)
     }
     out
 }
@@ -1585,7 +1544,7 @@ priv fn format_dict_attr_data(
                 let tv: net.radius.TaggedValue = tmp_attr.as_tagged_bytes()
                 let text: str = match (try std.text.from_utf8_slice(tv.value.view_of())).ok() {
                     .Some(s) => s,
-                    .None => "0x${hex_encode(tv.value.view_of())}",
+                    .None => "0x${std.enc.hex_str(tv.value.view_of())}",
                 }
                 let formatted: str = match tv.tag {
                     .Some(t) => "${t}:${text}",
@@ -1605,7 +1564,7 @@ priv fn format_dict_attr_data(
                     }
                     return ("u32", formatted)
                 }
-                return ("octets", "0x${hex_encode(data)}")
+                return ("octets", "0x${std.enc.hex_str(data)}")
             },
             _ => (),
         }
@@ -1613,7 +1572,7 @@ priv fn format_dict_attr_data(
     match def.data_type {
         .String => match (try std.text.from_utf8_slice(data)).ok() {
             .Some(s) => ("string", s),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         },
         .Integer | .Date => if data.len() == 4 {
             let v: u32 = std.bytes.load_u32_be(data, 0)
@@ -1622,7 +1581,7 @@ priv fn format_dict_attr_data(
                 .None => ("u32", "${v}"),
             }
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Byte => if data.len() == 1 {
             let v: u8 = data[0]
@@ -1631,7 +1590,7 @@ priv fn format_dict_attr_data(
                 .None => ("u8", "${v}"),
             }
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Short => if data.len() == 2 {
             let v: u16 = std.bytes.load_u16_be(data, 0)
@@ -1640,57 +1599,57 @@ priv fn format_dict_attr_data(
                 .None => ("u16", "${v}"),
             }
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Integer64 => if data.len() == 8 {
             ("u64", "${std.bytes.load_u64_be(data, 0)}")
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Signed => if data.len() == 4 {
             ("i32", "${std.bytes.load_i32_be(data, 0)}")
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .IpAddr => if data.len() == 4 {
             ("ipv4", std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 0)).text())
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Ipv4Prefix => match (try tmp_attr.as_ipv4_prefix()).ok() {
             .Some(p) => ("ipv4-prefix", "${p.addr.text()}/${p.prefix_len}"),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         },
         .Ipv6Addr => match (try tmp_attr.as_ipv6()).ok() {
             .Some(ip) => ("ipv6", ip.text()),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         },
         .Ipv6Prefix => match (try tmp_attr.as_ipv6_prefix()).ok() {
             .Some(p) => ("ipv6-prefix", "${p.addr.text()}/${p.prefix_len}"),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         },
         .ComboIp => if data.len() == 4 {
             ("ipv4", std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 0)).text())
         } else if data.len() == 16 {
             match (try tmp_attr.as_ipv6()).ok() {
                 .Some(ip) => ("ipv6", ip.text()),
-                .None => ("octets", "0x${hex_encode(data)}"),
+                .None => ("octets", "0x${std.enc.hex_str(data)}"),
             }
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Ifid => if data.len() == 8 {
             ("ifid", format_colon_hex(data))
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Ether => if data.len() == 6 {
             ("ether", format_colon_hex(data))
         } else {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
         .Octets | .Abinary | .Tlv | .Vsa | .Extended | .LongExtended | .Evs => {
-            ("octets", "0x${hex_encode(data)}")
+            ("octets", "0x${std.enc.hex_str(data)}")
         },
     }
 }
@@ -1712,7 +1671,7 @@ priv fn format_vsa_sub_attr(
             let ident: u8 = data[0]
             let body_text: str = match (try std.text.from_utf8_slice(data[1..data.len()])).ok() {
                 .Some(s) => s,
-                .None => "0x${hex_encode(data[1..data.len()])}",
+                .None => "0x${std.enc.hex_str(data[1..data.len()])}",
             }
             let status: str = match (ctx.mschap2_ident, ctx.mschap2_expected_auth_resp) {
                 (.Some(want_id), .Some(want_resp)) => if verify_mschap2_success_vsa(data, want_id, want_resp) {
@@ -1751,7 +1710,7 @@ priv fn format_vsa_sub_attr(
             }
             if !options.redact_secret && ctx.secret is .Some(sec) && ctx.req_auth is .Some(ra) {
                 let (vtype, val) = match (try net.radius.mppe_key_decrypt(data, sec, ra)) {
-                    .Ok(key) => ("decrypted", "0x${hex_encode(key.view_of())} (decrypted, ${key.len()} bytes)"),
+                    .Ok(key) => ("decrypted", "0x${std.enc.hex_str(key.view_of())} (decrypted, ${key.len()} bytes)"),
                     .Err(_) => ("octets", "<MPPE key decrypt failed, ${data.len()} bytes>"),
                 }
                 return FormattedAttr {
@@ -1819,10 +1778,10 @@ priv fn format_vsa_sub_attr(
     let (vtype, val) = if data.len() > 0 && is_printable_ascii(data) {
         match (try std.text.from_utf8_slice(data)).ok() {
             .Some(text) => ("string", text),
-            .None => ("octets", "0x${hex_encode(data)}"),
+            .None => ("octets", "0x${std.enc.hex_str(data)}"),
         }
     } else {
-        ("octets", "0x${hex_encode(data)}")
+        ("octets", "0x${std.enc.hex_str(data)}")
     }
     let label: str = match vname {
         .Some(vn) => "${vn}-Attr-${vendor_type}",
@@ -1847,7 +1806,7 @@ pub fn format_extended_attribute(
     options: FormatOptions,
 ) -> FormattedAttr {
     let raw_hex: Option<str> = if options.include_hex {
-        .Some(hex_encode(ext.value.view_of()))
+        .Some(std.enc.hex_str(ext.value.view_of()))
     } else {
         .None
     }
@@ -1889,10 +1848,10 @@ pub fn format_extended_attribute(
     let (vtype, val) = if ext.value.len() > 0 && is_printable_ascii(ext.value.view_of()) {
         match (try std.text.from_utf8_slice(ext.value.view_of())).ok() {
             .Some(text) => ("string", text),
-            .None => ("octets", "0x${hex_encode(ext.value.view_of())}"),
+            .None => ("octets", "0x${std.enc.hex_str(ext.value.view_of())}"),
         }
     } else {
-        ("octets", "0x${hex_encode(ext.value.view_of())}")
+        ("octets", "0x${std.enc.hex_str(ext.value.view_of())}")
     }
     FormattedAttr {
         name: label,
@@ -1915,7 +1874,7 @@ pub fn format_attribute_with(
     ctx: ResponseCryptoContext,
 ) -> FormattedAttr {
     let raw_hex: Option<str> = if options.include_hex {
-        .Some(hex_encode(attr.value.view_of()))
+        .Some(std.enc.hex_str(attr.value.view_of()))
     } else {
         .None
     }
@@ -1959,12 +1918,12 @@ pub fn format_attribute_with(
                     let inner: str = if tv.value.len() > 0 && is_printable_ascii(tv.value.view_of()) {
                         match (try std.text.from_utf8_slice(tv.value.view_of())).ok() {
                             .Some(text) => "\"${text}\" (decrypted)",
-                            .None => "0x${hex_encode(tv.value.view_of())} (decrypted, ${tv.value.len()} bytes)",
+                            .None => "0x${std.enc.hex_str(tv.value.view_of())} (decrypted, ${tv.value.len()} bytes)",
                         }
                     } else if tv.value.len() == 0 {
                         "\"\" (decrypted)"
                     } else {
-                        "0x${hex_encode(tv.value.view_of())} (decrypted, ${tv.value.len()} bytes)"
+                        "0x${std.enc.hex_str(tv.value.view_of())} (decrypted, ${tv.value.len()} bytes)"
                     }
                     ("decrypted", "${tag_prefix}${inner}")
                 },
@@ -2006,7 +1965,7 @@ pub fn format_attribute_with(
                 name: "Class",
                 kind: attr.kind,
                 value_type: "octets",
-                value: "\"${text}\" (0x${hex_encode(attr.value.view_of())})",
+                value: "\"${text}\" (0x${std.enc.hex_str(attr.value.view_of())})",
                 hex: raw_hex,
             }
         }
@@ -2069,7 +2028,7 @@ pub fn format_attribute_with(
             name: "Attr-${attr.kind}",
             kind: attr.kind,
             value_type: "octets",
-            value: "0x${hex_encode(attr.value.view_of())}",
+            value: "0x${std.enc.hex_str(attr.value.view_of())}",
             hex: raw_hex,
         },
     }
@@ -2096,7 +2055,7 @@ pub fn format_packet_attributes(
         .Some(eap_bytes) => match (try net.radius.decode_eap(eap_bytes.view_of())).ok() {
             .Some(eap) => {
                 let hex_opt: Option<str> = if options.include_hex {
-                    .Some(hex_encode(eap_bytes.view_of()))
+                    .Some(std.enc.hex_str(eap_bytes.view_of()))
                 } else {
                     .None
                 }
@@ -2171,7 +2130,7 @@ pub fn format_packet_attributes(
                 if (try attr.as_vsa_list_fmt(vfmt)).ok() is .Some((_, subs)) && subs.len() > 0 {
                     for j in 0..subs.len() {
                         let sub_hex: Option<str> = if options.include_hex {
-                            .Some(hex_encode(subs[j].value.view_of()))
+                            .Some(std.enc.hex_str(subs[j].value.view_of()))
                         } else {
                             .None
                         }
@@ -2251,7 +2210,7 @@ priv struct DictDisplayExt {
 /// Renders the RADIUS dictionary (IANA standard + any `--dict` files + built-in Cisco ASR 9k,
 /// 6WIND VSR, and Microsoft VSAs + BNG presets) for `radcli dict [filter] [--dict <file>]`.
 pub fn render_dictionary_with(filter: str, dict: net.radius.Dictionary) -> str {
-    let needle: str = ascii_lower(filter.trim())
+    let needle: str = filter.trim().lower()
 
     // Merge standard attributes: built-in + dict (latest dict definition overrides built-in).
     let std_items: Vec<DictDisplayStd> = []
@@ -2351,7 +2310,7 @@ pub fn render_dictionary_with(filter: str, dict: net.radius.Dictionary) -> str {
     for i in 0..std_items.len() {
         let item: view DictDisplayStd = std_items[i]
         let line: str = "  ${item.code}\t${item.name} (${item.type_label})\n"
-        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+        if needle.len() == 0 || line.lower().contains(needle) {
             std_lines.push(line)
         }
     }
@@ -2359,7 +2318,7 @@ pub fn render_dictionary_with(filter: str, dict: net.radius.Dictionary) -> str {
     for i in 0..vsa_items.len() {
         let item: view DictDisplayVsa = vsa_items[i]
         let line: str = "  ${item.vendor_id}:${item.vendor_type}\t${item.name} [${item.vendor_name}] (${item.type_label})\n"
-        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+        if needle.len() == 0 || line.lower().contains(needle) {
             vsa_lines.push(line)
         }
     }
@@ -2367,13 +2326,13 @@ pub fn render_dictionary_with(filter: str, dict: net.radius.Dictionary) -> str {
     for i in 0..ext_items.len() {
         let item: view DictDisplayExt = ext_items[i]
         let line: str = "  ${item.oid}\t${item.name} (${item.type_label})\n"
-        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+        if needle.len() == 0 || line.lower().contains(needle) {
             ext_lines.push(line)
         }
     }
     let preset_lines: Vec<str> = []
     for line in preset_help_lines() {
-        if needle.len() == 0 || ascii_lower(line).contains(needle) {
+        if needle.len() == 0 || line.lower().contains(needle) {
             preset_lines.push("  ${line}\n")
         }
     }

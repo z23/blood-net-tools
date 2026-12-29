@@ -147,7 +147,7 @@ test "syslogcli strict RFC 5424, UTF-8 BOM, IANA SD builders, framing hex, and f
                 msg: "tcp dry",
             }
             let expected_octet: Vec<u8> = net.syslog.encode_framed(expected_msg, .Rfc5424, .OctetCounted)?
-            let expected_octet_hex: str = hex_encode(expected_octet.view_of())
+            let expected_octet_hex: str = std.enc.hex_str(expected_octet.view_of())
             let tcp_oct_out: str = std.sys.Stdio.Capture.stdout_text()?
             assert tcp_oct_out.contains("[tcp/octet]")
             assert tcp_oct_out.contains(expected_octet_hex)
@@ -161,7 +161,7 @@ test "syslogcli strict RFC 5424, UTF-8 BOM, IANA SD builders, framing hex, and f
                 "--dry-run", "--hex",
             ]) == EXIT_OK
             let expected_nl: Vec<u8> = net.syslog.encode_framed(expected_msg, .Rfc5424, .Newline)?
-            let expected_nl_hex: str = hex_encode(expected_nl.view_of())
+            let expected_nl_hex: str = std.enc.hex_str(expected_nl.view_of())
             let tcp_nl_out: str = std.sys.Stdio.Capture.stdout_text()?
             assert tcp_nl_out.contains("[tcp/newline]")
             assert tcp_nl_out.contains(expected_nl_hex)
