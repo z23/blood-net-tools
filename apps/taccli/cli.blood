@@ -777,86 +777,6 @@ priv fn run_live_exchange(
     ExchangeOutcome { steps, ok: all_ok, single_connect }
 }
 
-priv fn run_service_exchange(
-    config: CliConfig,
-    options: net.tacacs.ClientOptions,
-    password: str,
-) -> ExchangeOutcome needs { net.tacacs.Tacacs, std.sys.Clock } fails { Error } {
-    let steps: Vec<StepResult> = []
-    let all_ok: bool = true
-
-    if config.command is .Authen | .Check | .Enable | .Chpass {
-        let login: net.tacacs.LoginRequest = net.tacacs.LoginRequest {
-            user: config.username.clone(),
-            password: password.clone(),
-            port: config.tty.clone(),
-            rem_addr: config.rem_addr.clone(),
-        }
-        let phase: str = match config.command {
-            .Enable => "enable",
-            .Chpass => "chpass",
-            _ => "authen",
-        }
-        let t0: u64 = std.sys.Clock.now()
-        let rep: net.tacacs.AuthenReply = match config.command {
-            .Enable | .Chpass => net.tacacs.Tacacs.authenticate_ascii(options, login) catch { e => fail .Tacacs(e) },
-            _ => match config.auth_protocol {
-                .Ascii => net.tacacs.Tacacs.authenticate_ascii(options, login) catch { e => fail .Tacacs(e) },
-                .Pap | .Chap | .MsChap | .MsChapV2 => net.tacacs.Tacacs.authenticate_pap(options, login) catch { e => fail .Tacacs(e) },
-            },
-        }
-        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
-        let step: StepResult = build_authen_step(phase, rep, rtt_us)
-        if !step.ok { all_ok = false }
-        steps.push(step)
-    }
-
-    if config.command is .Author || (config.command is .Check && all_ok) {
-        let priv_lvl: u8 = config.priv_lvl ?? 15u8
-        let avs: Vec<str> = build_author_args(config)
-        let req: net.tacacs.AuthorRequest = net.tacacs.AuthorRequest {
-            authen_method: config.authen_method,
-            priv_lvl,
-            authen_type: config.authen_type,
-            service: config.service,
-            user: config.username.clone(),
-            port: config.tty.clone(),
-            rem_addr: config.rem_addr.clone(),
-            args: avs.clone(),
-        }
-        let t0: u64 = std.sys.Clock.now()
-        let resp: net.tacacs.AuthorResponse = net.tacacs.Tacacs.authorize(options, req) catch { e => fail .Tacacs(e) }
-        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
-        let step: StepResult = build_author_step(avs, resp, rtt_us)
-        if !step.ok { all_ok = false }
-        steps.push(step)
-    }
-
-    if config.command is .Acct || (config.command is .Check && config.check_acct && all_ok) {
-        let priv_lvl: u8 = config.priv_lvl ?? 15u8
-        let avs: Vec<str> = build_acct_args(config)
-        let req: net.tacacs.AcctRequest = net.tacacs.AcctRequest {
-            flags: config.acct_flags,
-            authen_method: config.authen_method,
-            priv_lvl,
-            authen_type: config.authen_type,
-            service: config.service,
-            user: config.username.clone(),
-            port: config.tty.clone(),
-            rem_addr: config.rem_addr.clone(),
-            args: avs,
-        }
-        let t0: u64 = std.sys.Clock.now()
-        let rep: net.tacacs.AcctReply = net.tacacs.Tacacs.account(options, req) catch { e => fail .Tacacs(e) }
-        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
-        let step: StepResult = build_acct_step(rep, rtt_us)
-        if !step.ok { all_ok = false }
-        steps.push(step)
-    }
-
-    ExchangeOutcome { steps, ok: all_ok, single_connect: false }
-}
-
 /// Session execution service wiring live `net.tacacs.TcpClient` (`SINGLE_CONNECT`, CHAP/MS-CHAP,
 /// `enable`, `chpass`) in production while preserving `net.tacacs.Tacacs.Mock` for pure unit tests.
 pub shareable service TacacsSession {
@@ -877,18 +797,6 @@ pub layer TacacsSession.Live: TacacsSession needs { std.sys.Net, std.sys.Poll, s
         new_password: str,
     ) -> ExchangeOutcome fails { Error } {
         run_live_exchange(config, options, password, new_password)?
-    }
-}
-
-/// Service-backed adapter delegating to `net.tacacs.Tacacs` (used with `net.tacacs.Tacacs.Mock`).
-pub layer TacacsSession.FromTacacs: TacacsSession needs { net.tacacs.Tacacs, std.sys.Clock } {
-    fn exchange(
-        config: CliConfig,
-        options: net.tacacs.ClientOptions,
-        password: str,
-        _new_password: str,
-    ) -> ExchangeOutcome fails { Error } {
-        run_service_exchange(config, options, password)?
     }
 }
 

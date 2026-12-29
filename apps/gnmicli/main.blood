@@ -686,11 +686,22 @@ pub fn run_cli(
     let report: GnmiReport = execute(config) catch {
         Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
         Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Gnmi(.Grpc { code: .Unavailable | .DeadlineExceeded, message }) => {
+            std.sys.Stdio.eprintln("gNMI network error: ${message}")
+            return EXIT_NETWORK
+        },
         Error.Gnmi(.Grpc { code, message }) => {
             std.sys.Stdio.eprintln("gNMI gRPC error [${code}]: ${message}")
             return EXIT_RPC_ERR
         },
-        Error.Gnmi(ge) => { std.sys.Stdio.eprintln("gNMI error: ${ge}"); return EXIT_USAGE },
+        Error.Gnmi(.BadPath { detail }) => {
+            std.sys.Stdio.eprintln("gNMI path error: ${detail}")
+            return EXIT_USAGE
+        },
+        Error.Gnmi(.Proto { detail }) => {
+            std.sys.Stdio.eprintln("gNMI protobuf error: ${detail}")
+            return EXIT_NETWORK
+        },
     }
     let out: str = match config.output_format {
         .Text => render_report_text(report),

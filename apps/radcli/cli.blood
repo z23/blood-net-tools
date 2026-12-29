@@ -731,16 +731,6 @@ priv fn build_request_bundle(
     }
 }
 
-/// Assembles the outgoing RADIUS request packet and its signed wire representation.
-pub fn build_request(
-    config: CliConfig,
-    secret: str,
-) -> (net.radius.Packet, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { Error } {
-    let dict: net.radius.Dictionary = load_dictionary(config.dict_paths)?
-    let built: BuiltRequest = build_request_bundle(config, secret, dict)?
-    (built.packet, built.wire)
-}
-
 priv fn summarize_packet(
     packet: net.radius.Packet,
     wire_bytes: [u8],
