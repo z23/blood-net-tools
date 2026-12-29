@@ -132,6 +132,8 @@ test "every tool_catalog command and alias appears in render_help and dispatches
 
                 for j in 0..t.aliases.len() {
                     let alias: str = t.aliases[j]
+                    for k in 0..seen_cmds.len() { assert seen_cmds[k] != alias }
+                    seen_cmds.push(alias.clone())
                     assert help_txt.contains(alias)
                     std.sys.Stdio.Capture.clear_stdout()
                     assert run_cli([alias.clone(), "--help"]) == EXIT_OK

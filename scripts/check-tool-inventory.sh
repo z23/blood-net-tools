@@ -40,7 +40,7 @@ check_list() {
 }
 
 bnet_deps="$(
-    sed -nE 's/.*source: \.Path \{ path: "\.\.\/([^"]+)" \}.*/\1/p' apps/bnet/package.blood \
+    sed -nE 's|.*source: \.Path \{ path: "\.\./([^"/]+)" \}.*|\1|p' apps/bnet/package.blood \
         | LC_ALL=C sort -u
 )"
 check_list "apps/bnet/package.blood (workspace path deps)" "$bnet_deps"
