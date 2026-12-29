@@ -23,7 +23,7 @@ jobs:
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
       - run: blood pkg fetch
       - run: blood check
-      - run: blood lint
+      - run: blood lint --dead
       - run: blood test
       - run: |
           mkdir -p /tmp/blood-net-tools-bin

@@ -59,8 +59,8 @@ impl grpc.ServerHandler for FakeGnmiServer {
     fn cancel(mut _h: Self, mut _call: grpc.ServerCall, _cause: grpc.CancelCause) { () }
 }
 
-priv fn serve_fake_gnmi(listener: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    for _ in 0..3u64 {
+priv fn serve_fake_gnmi(listener: std.os.Fd, count: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for _ in 0..count {
         let peer: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("accept: ${e}") }
         let sock: http.H2Socket = http.H2Socket.accept(move peer, http.H2Config.streaming()) catch {
             e => fail .Io("h2 accept: ${e}")
@@ -83,7 +83,7 @@ test "gnmicli dry-run protobuf hex and live HTTP/2 gRPC loopback caps/get/set" {
         let target: str = "127.0.0.1:${port}"
 
         scope {
-            let srv = fork { serve_fake_gnmi(listener)? }
+            let srv = fork { serve_fake_gnmi(listener, 3u64)? }
             let client_res = try {
                 provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
                     std.sys.Env.Test.set("GNMI_PASSWORD", "gnmi-pass")
@@ -117,6 +117,34 @@ test "gnmicli dry-run protobuf hex and live HTTP/2 gRPC loopback caps/get/set" {
             }
             let _ = srv.join()?
             client_res?
+        }
+    }
+}
+
+test "gnmicli maps transport failures to EXIT_NETWORK and gRPC auth errors to EXIT_RPC_ERR" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let unused_port: u16 = {
+            let closed_sock: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move closed_sock)
+            std.sys.Net.local_port(closed_sock)?
+        }
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let rc_net: u8 = run_cli(["caps", "127.0.0.1:${unused_port}", "--timeout-ms", "1000"])
+            assert rc_net == EXIT_NETWORK
+        }
+
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        scope {
+            let srv = fork { serve_fake_gnmi(listener, 1u64)? }
+            provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Env.Test.set("GNMI_PASSWORD", "wrong-pass")
+                let rc_rpc: u8 = run_cli(["caps", "127.0.0.1:${port}", "-u", "ops"])
+                assert rc_rpc == EXIT_RPC_ERR
+            }
+            let _ = srv.join()?
         }
     }
 }
