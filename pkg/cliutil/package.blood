@@ -1,0 +1,7 @@
+/// Shared CLI target parsing and DNS resolution utilities for `blood-net-tools`.
+Package {
+    name: "cliutil"
+    src: "."
+    caps: []
+    test_caps: []
+}

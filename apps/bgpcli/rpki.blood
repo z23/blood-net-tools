@@ -1,66 +1,17 @@
 /// RPKI-to-Router (RFC 6810/8210) TCP cache client and RFC 6811 Route Origin Validation (`bgpcli rpki`).
 namespace bgpcli
 
-priv fn split_host_port(raw: str, default_port: u16, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let clean: str = raw.trim()
-    if clean.starts_with("[") {
-        // Bracketed IPv6 literal with optional :port.
-        if (try std.sys.SocketAddr.parse(clean)).ok() is .Some(sa) {
-            let p: u16 = match port_override { .Some(ov) => ov, .None => sa.port() }
-            return (sa.ip().text(), p)
-        }
-        if clean.ends_with("]") && clean.len() > 2 {
-            let inner: str = clean[1..clean.len() - 1].clone()
-            if (try std.sys.Ipv6Addr.parse(inner)).ok() is .Some(v6) {
-                return (v6.text(), port_override ?? default_port)
-            }
-        }
-        fail .Usage("invalid bracketed address '${raw}'")
-    }
-    let colons: u64 = 0
-    let last_colon: u64 = 0
-    for i in 0..clean.len() {
-        if clean.byte(i) == ':' { colons += 1; last_colon = i }
-    }
-    if colons == 1 {
-        let host: str = clean[0..last_colon].clone()
-        let pstr: str = clean[last_colon + 1..clean.len()].clone()
-        let pnum: u64 = std.num.parse_u64(pstr) catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid port in '${raw}'")
-        }
-        if pnum == 0 || pnum > 65535 { fail .Usage("port out of range in '${raw}'") }
-        let p: u16 = port_override ?? pnum.to_u16()
-        return (host, p)
-    }
-    (clean, port_override ?? default_port)
-}
-
-priv fn resolve_rtr_target(
-    raw: str,
-    port_override: Option<u16>,
-) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    if (try std.sys.SocketAddr.parse(raw)).ok() is .Some(sa) {
-        return match port_override { .Some(p) => sa.with_port(p), .None => sa }
-    }
-    let (host, port): (str, u16) = split_host_port(raw, PORT_RPKI_CACHE, port_override)?
-    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
-        e => fail .Resolve { host: host.clone(), detail: "${e}" }
-    }
-    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses" } }
-    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
-        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "invalid resolved IP" }
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
     }
 }
 
 priv fn format_dry_run_target(raw: str, port_override: Option<u16>) -> str fails { Error } {
-    if (try std.sys.SocketAddr.parse(raw)).ok() is .Some(sa) {
-        let final_sa: std.sys.SocketAddr = match port_override { .Some(p) => sa.with_port(p), .None => sa }
-        return final_sa.text()
+    let (host, port): (str, u16) = cliutil.split_host_port(raw, PORT_RPKI_CACHE, port_override) catch {
+        e => fail map_target_err(e)
     }
-    let (host, port): (str, u16) = split_host_port(raw, PORT_RPKI_CACHE, port_override)?
     if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
         return std.sys.SocketAddr.from_ip(ip, port).text()
     }
@@ -102,7 +53,9 @@ pub fn run_rpki_client(
         }
     }
 
-    let peer: std.sys.SocketAddr = resolve_rtr_target(config.target, config.port_override)?
+    let peer: std.sys.SocketAddr = cliutil.resolve_target(config.target, PORT_RPKI_CACHE, config.port_override) catch {
+        e => fail map_target_err(e)
+    }
     let fd: std.os.Fd = connect_tcp_timeout(peer, config.timeout_ms)?
     defer std.sys.Net.close_quiet(move fd)
 

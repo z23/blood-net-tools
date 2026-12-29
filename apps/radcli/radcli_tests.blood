@@ -112,16 +112,16 @@ test "Cisco ASR 9000 and 6WIND VSR CoA presets expand and validate" {
 }
 
 test "target host:port splitting and RFC 2865 CHAP digest" {
-    let (h1, p1) = split_host_port("198.51.100.1", 3799u16, .None)?
+    let (h1, p1) = cliutil.split_host_port("198.51.100.1", 3799u16, .None)?
     assert h1 == "198.51.100.1" && p1 == 3799u16
 
-    let (h2, p2) = split_host_port("198.51.100.1:1700", 3799u16, .None)?
+    let (h2, p2) = cliutil.split_host_port("198.51.100.1:1700", 3799u16, .None)?
     assert h2 == "198.51.100.1" && p2 == 1700u16
 
-    let (h3, p3) = split_host_port("[2001:db8::1]:1700", 3799u16, .None)?
+    let (h3, p3) = cliutil.split_host_port("[2001:db8::1]:1700", 3799u16, .None)?
     assert h3 == "2001:db8::1" && p3 == 1700u16
 
-    let (h4, p4) = split_host_port("2001:db8::1", 3799u16, .Some(1812u16))?
+    let (h4, p4) = cliutil.split_host_port("2001:db8::1", 3799u16, .Some(1812u16))?
     assert h4 == "2001:db8::1" && p4 == 1812u16
 
     // RFC 2865 §5.3 CHAP-Password = chap_id || MD5(chap_id || password || challenge)

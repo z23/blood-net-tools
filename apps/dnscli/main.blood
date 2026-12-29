@@ -326,42 +326,10 @@ pub fn resolve_tsig_key(config: CliConfig) -> Option<net.dns.TsigKey> needs { st
     .Some(net.dns.TsigKey { name: name.clone(), algorithm: config.tsig_alg, secret })
 }
 
-priv fn resolve_server(server: str, port_override: Option<u16>) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
-    let trimmed: str = server.trim()
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '['") }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() && trimmed.byte(close + 1) == ':' {
-            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "port")?)
-        }
-    } else {
-        let colons: u64 = 0
-        let first: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first].clone()
-            parsed_port = .Some(parse_u16_flag(trimmed[first + 1..trimmed.len()].clone(), "port")?)
-        } else {
-            host = trimmed
-        }
-    }
-    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? net.dns.PORT_DEFAULT }
-    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
-        e => fail .Resolve { host: host.clone(), detail: "${e}" }
-    }
-    if addrs.len() == 0 { fail .Resolve { host: host.clone(), detail: "no addresses" } }
-    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
-        std.Malformed { .. } => fail .Resolve { host: host.clone(), detail: "bad address" }
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
     }
 }
 
@@ -376,14 +344,18 @@ pub fn resolve_default_server(
             return std.sys.SocketAddr.from_ip(rc.nameservers[0], port)
         }
     }
-    resolve_server(DEFAULT_FALLBACK_SERVER, port_override)?
+    cliutil.resolve_target(DEFAULT_FALLBACK_SERVER, net.dns.PORT_DEFAULT, port_override) catch {
+        e => fail map_target_err(e)
+    }
 }
 
 priv fn resolve_target_server(
     config: CliConfig,
 ) -> std.sys.SocketAddr needs { std.sys.Fs, std.sys.Dns } fails { Error } {
     if config.server_explicit {
-        return resolve_server(config.server, config.port_override)?
+        return cliutil.resolve_target(config.server, net.dns.PORT_DEFAULT, config.port_override) catch {
+            e => fail map_target_err(e)
+        }
     }
     resolve_default_server(config.resolv_conf, config.port_override)?
 }

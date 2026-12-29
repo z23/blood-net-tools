@@ -63,40 +63,6 @@ priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
     n.to_u16()
 }
 
-/// Splits `host`, `host:port`, `[ipv6]:port`, or bare `ipv6` into `(host, port)`.
-pub fn split_host_port(target: str, port_override: Option<u16>) -> (str, u16) fails { Error } {
-    let trimmed: str = target.trim()
-    if trimmed.len() == 0 { fail .Usage("empty target host") }
-    let host: str = ""
-    let parsed_port: Option<u16> = .None
-    if trimmed.starts_with("[") {
-        let close: u64 = trimmed.find("]") catch { NotFound {} => fail .Usage("unclosed '[' in '${target}'") }
-        host = trimmed[1..close].clone()
-        if close + 1 < trimmed.len() {
-            if trimmed.byte(close + 1) != ':' { fail .Usage("expected ':port' after ']' in '${target}'") }
-            parsed_port = .Some(parse_u16_flag(trimmed[close + 2..trimmed.len()].clone(), "target port")?)
-        }
-    } else {
-        let colons: u64 = 0
-        let first_colon: u64 = 0
-        for idx in 0..trimmed.len() {
-            if trimmed.byte(idx) == ':' {
-                if colons == 0 { first_colon = idx }
-                colons += 1
-            }
-        }
-        if colons == 1 {
-            host = trimmed[0..first_colon].clone()
-            parsed_port = .Some(parse_u16_flag(trimmed[first_colon + 1..trimmed.len()].clone(), "target port")?)
-        } else {
-            host = trimmed
-        }
-    }
-    if host.len() == 0 { fail .Usage("missing host in '${target}'") }
-    let port: u16 = match port_override { .Some(p) => p, .None => parsed_port ?? 22u16 }
-    (host, port)
-}
-
 /// Parses command-line arguments into a [[CliConfig]].
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
@@ -320,7 +286,10 @@ pub fn build_ssh_options(
     if config.skip_on_open { profile.on_open_commands = [] }
 
     let (host, port) = if config.target.len() > 0 {
-        split_host_port(config.target, config.port_override)?
+        cliutil.split_host_port(config.target, 22u16, config.port_override) catch {
+            cliutil.TargetError.Usage(msg) => fail .Usage(msg),
+            cliutil.TargetError.Resolve { host, detail } => fail .Usage("resolve ${host}: ${detail}"),
+        }
     } else {
         ("local", 22u16)
     }

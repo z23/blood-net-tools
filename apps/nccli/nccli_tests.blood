@@ -475,3 +475,13 @@ test "live caps command highlights RFC 8526 NMDA and RFC 6243 with-defaults capa
         }
     }
 }
+
+test "nccli rejects empty host and invalid port targets via cliutil" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["caps", ":830", "-u", "ops", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["caps", "[]:830", "-u", "ops", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["caps", "198.51.100.1:0", "-u", "ops", "--dry-run"]) == EXIT_USAGE
+        }
+    }
+}

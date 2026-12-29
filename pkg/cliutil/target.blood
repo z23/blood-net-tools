@@ -1,0 +1,112 @@
+/// Shared host[:port] parsing and target resolution for `blood-net-tools` CLIs.
+namespace cliutil
+
+/// Errors returned by [[split_host_port]] and [[resolve_target]].
+pub enum TargetError {
+    /// Target syntax, host, or port validation error.
+    Usage(str),
+    /// DNS lookup failed or yielded an unusable address.
+    Resolve { host: str, detail: str },
+}
+
+priv fn parse_port(raw: str, target: str) -> u16 fails { TargetError } {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0 {
+        fail .Usage("missing port in '${target}'")
+    }
+    let n: u64 = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid port '${raw}' in '${target}'")
+    }
+    if n == 0 || n > 65535 {
+        fail .Usage("port must be 1..65535 in '${target}'")
+    }
+    n.to_u16()
+}
+
+/// Splits `host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6` into `(host, port)`.
+///
+/// Rejects empty hosts, unclosed brackets, trailing characters after `]`, and ports outside
+/// `1..65535`. When `port_override` is `.Some(p)`, `p` overrides any inline or default port.
+pub fn split_host_port(
+    target: str,
+    default_port: u16,
+    port_override: Option<u16>,
+) -> (str, u16) fails { TargetError } {
+    let trimmed: str = target.trim()
+    if trimmed.len() == 0 {
+        fail .Usage("empty target address")
+    }
+    let host: str = ""
+    let parsed_port: Option<u16> = .None
+
+    if trimmed.starts_with("[") {
+        let close: u64 = trimmed.find("]") catch {
+            NotFound {} => fail .Usage("unclosed '[' in '${target}'")
+        }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' {
+                fail .Usage("expected ':port' after ']' in '${target}'")
+            }
+            parsed_port = .Some(parse_port(trimmed[close + 2..trimmed.len()].clone(), target)?)
+        }
+    } else {
+        let colons: u64 = 0
+        let first_colon: u64 = 0
+        for idx in 0..trimmed.len() {
+            if trimmed.byte(idx) == ':' {
+                if colons == 0 { first_colon = idx }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            host = trimmed[0..first_colon].clone()
+            parsed_port = .Some(parse_port(trimmed[first_colon + 1..trimmed.len()].clone(), target)?)
+        } else {
+            host = trimmed
+        }
+    }
+
+    if host.trim().len() == 0 {
+        fail .Usage("missing host in '${target}'")
+    }
+    for idx in 0..host.len() {
+        let b: u8 = host.byte(idx)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            fail .Usage("invalid whitespace in host '${target}'")
+        }
+    }
+    let port: u16 = match port_override {
+        .Some(p) => p,
+        .None => parsed_port ?? default_port,
+    }
+    if port == 0u16 {
+        fail .Usage("port must be 1..65535")
+    }
+    (host, port)
+}
+
+/// Resolves `target` (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6`) into a
+/// concrete `std.sys.SocketAddr`, bypassing DNS for IPv4 and IPv6 literals.
+pub fn resolve_target(
+    target: str,
+    default_port: u16,
+    port_override: Option<u16>,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { TargetError } {
+    let (host, port) = split_host_port(target, default_port, port_override)?
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
+        e => fail .Resolve { host: host.clone(), detail: "${e}" }
+    }
+    if addrs.len() == 0 {
+        fail .Resolve { host: host.clone(), detail: "no addresses returned" }
+    }
+    std.sys.SocketAddr.parse_ip(addrs[0], port) catch {
+        std.Malformed { .. } => fail .Resolve {
+            host: host.clone(),
+            detail: "invalid address '${addrs[0]}'",
+        }
+    }
+}
