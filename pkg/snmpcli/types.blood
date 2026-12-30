@@ -1,0 +1,210 @@
+/// Core types, CLI options, JSON report structs, and errors for `snmpcli`.
+namespace tool.snmpcli
+
+/// Exit codes matching the `blood-net-tools` convention.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_NEGATIVE: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+/// Subcommand selected by the operator.
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Get,
+    GetNext,
+    GetBulk,
+    Walk,
+    Set,
+    Trap,
+    Inform,
+    Table,
+    SysInfo,
+    Ifaces,
+    Mibs,
+    Help,
+}
+
+/// Output format for `snmpcli`.
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+/// Execution mode (`Send` over UDP vs `DryRun` BER preview).
+@derive(std.Eq, std.Show, Copy)
+pub enum RunMode {
+    Send,
+    DryRun,
+}
+
+/// Where the SNMP community string comes from.
+@derive(std.Eq, std.Show)
+pub enum CommunitySource {
+    DefaultEnv,
+    EnvVar(str),
+    Inline(str),
+}
+
+/// Where an SNMPv3 USM passphrase comes from (redacted in [[std.Show]]).
+@derive(std.Eq)
+pub enum SecretSource {
+    DefaultEnv,
+    EnvVar(str),
+    Inline(str),
+}
+
+pub impl std.Show for SecretSource {
+    fn show(s: SecretSource, mut out: str) {
+        match s {
+            .DefaultEnv => out.push("DefaultEnv"),
+            .EnvVar(name) => {
+                out.push("EnvVar(\"")
+                out.push(name)
+                out.push("\")")
+            },
+            .Inline(_) => out.push("Inline(<redacted>)"),
+        }
+    }
+}
+
+/// Error raised by `snmpcli`.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    BadOid(str),
+    Resolve { host: str, detail: str },
+    Snmp(net.snmp.Error),
+    Io(str),
+}
+
+/// Parsed CLI configuration for one `snmpcli` invocation.
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command,
+    pub target: str = "",
+    pub oids: Vec<str> = [],
+    pub port_override: Option<u16> = .None,
+    pub community_source: CommunitySource = .DefaultEnv,
+    pub version: net.snmp.Version = .V2c,
+    pub timeout_ms: u32 = 2000,
+    pub attempts: u8 = 2,
+    pub non_repeaters: u16 = 0,
+    pub max_repetitions: u16 = 25,
+    pub max_entries: u64 = 2000,
+    pub numeric_oids: bool = false,
+    pub raw_ticks: bool = false,
+    pub run_mode: RunMode = .Send,
+    pub output_format: OutputFormat = .Text,
+    pub show_hex: bool = false,
+    pub mibs_filter: str = "",
+    pub v3_user: str = "",
+    pub v3_sec_level: Option<net.snmp.SecurityLevel> = .None,
+    pub v3_auth_proto: Option<net.snmp.AuthProtocol> = .None,
+    pub v3_auth_pass: SecretSource = .DefaultEnv,
+    pub v3_priv_proto: Option<net.snmp.PrivProtocol> = .None,
+    pub v3_priv_pass: SecretSource = .DefaultEnv,
+    pub v3_context: str = "",
+    pub v3_context_engine_id: Vec<u8> = [],
+    pub trap_uptime: u32 = 0,
+    pub trap_oid: str = "",
+    pub v1_generic: Option<net.snmp.GenericTrap> = .None,
+    pub v1_specific: Option<i64> = .None,
+    pub v1_enterprise: str = "",
+    pub v1_agent_addr: Option<std.sys.Ipv4Addr> = .None,
+}
+
+/// Display options for formatting OIDs and SMI values.
+@derive(std.Eq, std.Show, Copy)
+pub struct ValueFormatOptions {
+    pub numeric_oids: bool = false,
+    pub raw_ticks: bool = false,
+}
+
+/// Formatted variable binding for both text and JSON output.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FormattedVarBind {
+    pub oid: str,
+    @std.Json(omit_empty)
+    pub symbol: Option<str> = .None,
+    @std.Json(rename: "type")
+    pub value_type: str,
+    pub value: str,
+    pub is_exception: bool = false,
+}
+
+/// Summarized interface row produced by `snmpcli ifaces`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InterfaceRow {
+    pub index: u32,
+    pub name: str,
+    pub admin: str,
+    pub oper: str,
+    pub speed_mbps: u32,
+    pub in_octets: u64,
+    pub out_octets: u64,
+    pub in_errors: u32,
+    pub out_errors: u32,
+    pub alias: str,
+}
+
+/// One column cell inside a pivoted MIB table row produced by `snmpcli table`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FormattedTableCell {
+    pub column: u32,
+    pub name: str,
+    @std.Json(rename: "type")
+    pub value_type: str,
+    pub value: str,
+}
+
+/// One pivoted MIB table row produced by `snmpcli table`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FormattedTableRow {
+    pub index: str,
+    pub cells: Vec<FormattedTableCell>,
+}
+
+/// Complete report for one `snmpcli` invocation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PollReport {
+    pub command: str,
+    pub target: str,
+    pub version: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub sec_level: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub context: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub engine_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub rtt_us: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub request_bytes: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub request_hex: Option<str> = .None,
+    pub varbinds: Vec<FormattedVarBind> = [],
+    pub interfaces: Vec<InterfaceRow> = [],
+    pub table_columns: Vec<str> = [],
+    pub table_rows: Vec<FormattedTableRow> = [],
+}
+
+/// Canonical command label.
+pub fn Command.label(command: Command) -> str {
+    match command {
+        .Get => "get",
+        .GetNext => "next",
+        .GetBulk => "bulk",
+        .Walk => "walk",
+        .Set => "set",
+        .Trap => "trap",
+        .Inform => "inform",
+        .Table => "table",
+        .SysInfo => "sysinfo",
+        .Ifaces => "ifaces",
+        .Mibs => "mibs",
+        .Help => "help",
+    }
+}

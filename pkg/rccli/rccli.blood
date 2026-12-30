@@ -1,0 +1,420 @@
+/// RFC 8040 RESTCONF, RFC 8072 YANG Patch, RFC 8527 NMDA & SSE CLI client (`rccli`).
+namespace tool.rccli
+
+priv fn resolve_auth(config: CliConfig) -> net.restconf.Auth needs { std.sys.Env } fails { Error } {
+    if config.use_bearer {
+        let tok: str = match config.token_source {
+            .Inline(t) => t.clone(),
+            .EnvVar(v) => match std.sys.Env.var(v) { .Some(val) => val, .None => fail .Usage("token env '${v}' unset") },
+            .DefaultEnv => std.sys.Env.var("RESTCONF_TOKEN") ?? "",
+        }
+        return .Bearer(tok)
+    }
+    if config.username is .Some(u) {
+        let pw: str = match config.password_source {
+            .Inline(p) => p.clone(),
+            .EnvVar(v) => match std.sys.Env.var(v) { .Some(val) => val, .None => fail .Usage("password env '${v}' unset") },
+            .DefaultEnv => std.sys.Env.var("RESTCONF_PASSWORD") ?? "",
+        }
+        return .Basic { username: u.clone(), password: pw }
+    }
+    if std.sys.Env.var("RESTCONF_TOKEN") is .Some(tok) && tok.len() > 0 {
+        return .Bearer(tok)
+    }
+    .None
+}
+
+priv fn build_target(config: CliConfig) -> net.restconf.Target needs { std.sys.Env } fails { Error } {
+    let auth: net.restconf.Auth = resolve_auth(config)?
+    let tmo: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: config.timeout_ms.to_u64(),
+        headers_ms: config.timeout_ms.to_u64(),
+        idle_ms: config.timeout_ms.to_u64(),
+        total_ms: config.timeout_ms.to_u64(),
+    }
+    net.restconf.Target {
+        base_url: config.base_url.clone(),
+        root: config.root.clone(),
+        encoding: config.encoding,
+        auth,
+        timeout: tmo,
+    }
+}
+
+priv fn resolve_body(
+    input: BodyInput,
+    required: bool,
+    label: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    match input {
+        .None => if required { fail .Usage("${label} requires -d/--data, -f/--file, or --stdin") } else { .None },
+        .Inline(s) => .Some(s.clone()),
+        .File(path) => {
+            let text: str = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, path: ep } => fail .Io("failed to read '${ep}': ${kind}"),
+                std.Malformed { .. } => fail .Io("file '${path}' is not valid UTF-8"),
+            }
+            .Some(text)
+        },
+        .Stdin => {
+            let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(4_194_304u64) catch {
+                std.sys.IoError { kind, .. } => fail .Io("stdin read failed: ${kind}")
+            }
+            let text: str = raw.to_str() catch { std.Malformed { .. } => fail .Io("stdin is not valid UTF-8") }
+            .Some(text)
+        },
+    }
+}
+
+priv fn error_items_to_rows(errors: Vec<net.restconf.ErrorItem>) -> Vec<RestconfErrorRow> {
+    let rows: Vec<RestconfErrorRow> = Vec.with_capacity(errors.len())
+    for i in 0..errors.len() {
+        let e: net.restconf.ErrorItem = errors[i]
+        rows.push(RestconfErrorRow {
+            error_type: e.error_type.clone(),
+            error_tag: e.error_tag.clone(),
+            error_app_tag: e.error_app_tag.clone(),
+            error_path: e.error_path.clone(),
+            error_message: e.error_message.clone(),
+        })
+    }
+    rows
+}
+
+/// Parses RFC 8040 §7.1 errors in either JSON or XML format via `net.restconf.parse_errors`.
+pub fn parse_restconf_errors(body: str, content_type: Option<str>) -> Vec<RestconfErrorRow> {
+    error_items_to_rows(net.restconf.parse_errors(body, content_type))
+}
+
+priv fn protocol_error_rows(
+    errors: Vec<net.restconf.ErrorItem>,
+    raw_body: str,
+    fallback_media_type: str,
+) -> Vec<RestconfErrorRow> {
+    if errors.len() > 0 {
+        return error_items_to_rows(errors)
+    }
+    if raw_body.len() > 0 {
+        return parse_restconf_errors(raw_body, .Some(fallback_media_type.clone()))
+    }
+    []
+}
+
+priv fn trim_slash_end(s: str) -> str {
+    if s.ends_with("/") && s.len() > 1 { return s[0..s.len() - 1].clone() }
+    s.clone()
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> ExchangeReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Error } {
+    let target: net.restconf.Target = build_target(config)?
+    let q: net.restconf.QueryParams = net.restconf.QueryParams {
+        content: config.content_query,
+        depth: config.depth,
+        fields: config.fields.clone(),
+        with_defaults: config.with_defaults,
+    }
+    let wp: net.restconf.WriteParams = net.restconf.WriteParams {
+        insert: config.insert_mode,
+        point: config.insert_point.clone(),
+    }
+    let sp: net.restconf.StreamParams = net.restconf.StreamParams {
+        filter: config.stream_filter.clone(),
+        start_time: config.stream_start_time.clone(),
+        stop_time: config.stream_stop_time.clone(),
+    }
+    let ds_label: Option<str> = match config.datastore {
+        .Some(ds) => .Some(ds.segment()),
+        .None => .None,
+    }
+
+    let base_clean: str = trim_slash_end(target.base_url)
+    let root_clean: str = trim_slash_end(target.root)
+    let patch_obj: Option<net.restconf.YangPatch> = if config.command is .YangPatch {
+        .Some(build_yang_patch(config)?)
+    } else {
+        .None
+    }
+    let (method, url, media_type, req_body): (str, str, str, Option<str>) = match config.command {
+        .Discover => ("GET", "${base_clean}/.well-known/host-meta", net.restconf.MEDIA_XRD_XML, .None),
+        .YangLib => ("GET", "${base_clean}${root_clean}/yang-library-version", target.encoding.media_type(), .None),
+        .Get => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_url(target, ds, config.resource_path, q),
+                .None => net.restconf.data_url(target, config.resource_path, q),
+            }
+            ("GET", u, target.encoding.media_type(), .None)
+        },
+        .Head => ("HEAD", net.restconf.data_url(target, config.resource_path, q), target.encoding.media_type(), .None),
+        .Options => ("OPTIONS", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), target.encoding.media_type(), .None),
+        .Create => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_write_url(target, ds, config.resource_path, wp),
+                .None => net.restconf.data_write_url(target, config.resource_path, wp),
+            }
+            ("POST", u, target.encoding.media_type(), resolve_body(config.body_input, true, "create")?)
+        },
+        .Replace => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_write_url(target, ds, config.resource_path, wp),
+                .None => net.restconf.data_write_url(target, config.resource_path, wp),
+            }
+            ("PUT", u, target.encoding.media_type(), resolve_body(config.body_input, true, "replace")?)
+        },
+        .Merge => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_url(target, ds, config.resource_path, net.restconf.QueryParams {}),
+                .None => net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}),
+            }
+            ("PATCH", u, target.encoding.media_type(), resolve_body(config.body_input, true, "merge")?)
+        },
+        .YangPatch => {
+            let (encoded, patch_mt): (str, str) = match config.encoding {
+                .Json => (
+                    match patch_obj { .Some(p) => net.restconf.encode_yang_patch_json(p), .None => "" },
+                    net.restconf.MEDIA_YANG_PATCH_JSON,
+                ),
+                .Xml => (
+                    match patch_obj { .Some(p) => net.restconf.encode_yang_patch_xml(p), .None => "" },
+                    net.restconf.MEDIA_YANG_PATCH_XML,
+                ),
+            }
+            ("PATCH", net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}), patch_mt, .Some(encoded))
+        },
+        .Delete => {
+            let u: str = match config.datastore {
+                .Some(ds) => net.restconf.datastore_url(target, ds, config.resource_path, net.restconf.QueryParams {}),
+                .None => net.restconf.data_url(target, config.resource_path, net.restconf.QueryParams {}),
+            }
+            ("DELETE", u, target.encoding.media_type(), .None)
+        },
+        .Rpc => ("POST", net.restconf.operation_url(target, config.resource_path), target.encoding.media_type(), resolve_body(config.body_input, false, "rpc")?),
+        .Subscribe => ("GET", net.restconf.stream_url(target, config.resource_path, sp), net.restconf.MEDIA_EVENT_STREAM, .None),
+        .EncodeKey | .Help => fail .Usage("internal"),
+    }
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            method,
+            url,
+            media_type,
+            dry_run: true,
+            ok: true,
+            datastore: ds_label,
+            last_event_id: config.last_event_id.clone(),
+            request_body: req_body,
+        }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let res: Result<net.restconf.Response, net.restconf.Error> = try {
+        match config.command {
+            .Discover => {
+                let root: str = net.restconf.discover_root(target)?
+                net.restconf.Response { status: 200u16, body: root }
+            },
+            .YangLib => net.restconf.yang_library_version(target)?,
+            .Get => match config.datastore {
+                .Some(ds) => net.restconf.get_datastore(target, ds, config.resource_path, q)?,
+                .None => match config.if_none_match {
+                    .Some(etag) => match net.restconf.get_data_if_none_match(target, config.resource_path, etag, q)? {
+                        .Some(r) => r,
+                        .None => net.restconf.Response { status: 304u16, body: "" },
+                    },
+                    .None => net.restconf.get_data(target, config.resource_path, q)?,
+                },
+            },
+            .Head => net.restconf.head_data(target, config.resource_path, q)?,
+            .Options => net.restconf.options_data(target, config.resource_path)?,
+            .Create => match config.datastore {
+                .Some(ds) => net.restconf.create_datastore(target, ds, config.resource_path, req_body ?? "", wp)?,
+                .None => net.restconf.create_data_with(target, config.resource_path, req_body ?? "", wp)?,
+            },
+            .Replace => match config.datastore {
+                .Some(ds) => net.restconf.replace_datastore(target, ds, config.resource_path, req_body ?? "", config.if_match, wp)?,
+                .None => net.restconf.replace_data_with(target, config.resource_path, req_body ?? "", config.if_match, wp)?,
+            },
+            .Merge => match config.datastore {
+                .Some(ds) => net.restconf.merge_datastore(target, ds, config.resource_path, req_body ?? "", config.if_match)?,
+                .None => net.restconf.merge_data(target, config.resource_path, req_body ?? "", config.if_match)?,
+            },
+            .YangPatch => match patch_obj {
+                .Some(p) => net.restconf.yang_patch(target, config.resource_path, p, config.if_match)?,
+                .None => net.restconf.Response { status: 400u16 },
+            },
+            .Delete => match config.datastore {
+                .Some(ds) => net.restconf.delete_datastore(target, ds, config.resource_path, config.if_match)?,
+                .None => net.restconf.delete_data(target, config.resource_path, config.if_match)?,
+            },
+            .Rpc => net.restconf.invoke_rpc(target, config.resource_path, req_body)?,
+            .Subscribe | .EncodeKey | .Help => net.restconf.Response { status: 200u16 },
+        }
+    }
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+
+    match res {
+        .Ok(resp) => {
+            let final_body: str = if config.pretty_body && resp.body.len() > 0 && !(config.encoding is .Xml) {
+                std.json.format_pretty(resp.body) catch { std.json.Bad { .. } => resp.body.clone() }
+            } else {
+                resp.body.clone()
+            }
+            ExchangeReport {
+                command: config.command.label(),
+                method,
+                url,
+                media_type,
+                dry_run: false,
+                ok: true,
+                datastore: ds_label,
+                status: .Some(resp.status),
+                etag: resp.etag,
+                last_modified: resp.last_modified,
+                content_type: resp.content_type,
+                allow: resp.allow,
+                location: resp.location,
+                rtt_us: .Some(rtt_us),
+                request_body: req_body,
+                body: if final_body.len() > 0 { .Some(final_body) } else { .None },
+            }
+        },
+        .Err(.Protocol { status, errors, raw_body }) => {
+            let rows: Vec<RestconfErrorRow> = protocol_error_rows(errors, raw_body, target.encoding.media_type())
+            ExchangeReport {
+                command: config.command.label(),
+                method,
+                url,
+                media_type,
+                dry_run: false,
+                ok: false,
+                datastore: ds_label,
+                status: .Some(status),
+                rtt_us: .Some(rtt_us),
+                request_body: req_body,
+                body: if raw_body.len() > 0 { .Some(raw_body.clone()) } else { .None },
+                errors: rows,
+            }
+        },
+        .Err(other) => fail .Restconf(other),
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+priv fn run_subscribe(
+    config: CliConfig,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client } fails { Error } {
+    let target: net.restconf.Target = build_target(config)?
+    let sp: net.restconf.StreamParams = net.restconf.StreamParams {
+        filter: config.stream_filter.clone(),
+        start_time: config.stream_start_time.clone(),
+        stop_time: config.stream_stop_time.clone(),
+    }
+    let url: str = net.restconf.stream_url(target, config.resource_path, sp)
+    let t0: u64 = std.sys.Clock.now()
+    let opened: Result<net.restconf.EventStream, net.restconf.Error> = try net.restconf.subscribe_events(
+        target,
+        config.resource_path,
+        sp,
+        config.last_event_id,
+    )
+    let es: net.restconf.EventStream = match move opened {
+        .Ok(stream) => move stream,
+        .Err(.Protocol { status, errors, raw_body }) => {
+            let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+            let rows: Vec<RestconfErrorRow> = protocol_error_rows(errors, raw_body, target.encoding.media_type())
+            let report: ExchangeReport = ExchangeReport {
+                command: config.command.label(),
+                method: "GET",
+                url,
+                media_type: net.restconf.MEDIA_EVENT_STREAM,
+                dry_run: false,
+                ok: false,
+                last_event_id: config.last_event_id.clone(),
+                status: .Some(status),
+                rtt_us: .Some(rtt_us),
+                body: if raw_body.len() > 0 { .Some(raw_body.clone()) } else { .None },
+                errors: rows,
+            }
+            let out: str = match config.output_format {
+                .Text => render_report_text(report),
+                .Json => render_report_json(report),
+            }
+            write_stdout(out)?
+            return EXIT_PROTOCOL
+        },
+        .Err(other) => fail .Restconf(other),
+    }
+    defer net.restconf.EventStream.close(move es)
+
+    let received: u64 = 0
+    loop {
+        if config.event_count > 0 && received >= config.event_count {
+            break
+        }
+        let next_ev: Option<net.restconf.SseEvent> = es.next_event() catch {
+            re => fail .Restconf(re)
+        }
+        let .Some(ev) = next_ev else { break }
+        received += 1
+        let line: str = match config.output_format {
+            .Text => render_sse_event_text(received, ev, config.pretty_body),
+            .Json => render_sse_event_ndjson(ev),
+        }
+        write_stdout(line)?
+    }
+    EXIT_OK
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    if config.command is .EncodeKey {
+        write_stdout("${net.restconf.encode_key_value(config.resource_path)}\n") catch {
+            e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+        }
+        return EXIT_OK
+    }
+    if config.command is .Subscribe && config.run_mode is .Live {
+        return run_subscribe(config) catch {
+            Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); EXIT_USAGE },
+            Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); EXIT_USAGE },
+            Error.Restconf(re) => { std.sys.Stdio.eprintln("RESTCONF error: ${re}"); EXIT_NETWORK },
+        }
+    }
+    let report: ExchangeReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Restconf(re) => { std.sys.Stdio.eprintln("RESTCONF error: ${re}"); return EXIT_NETWORK },
+    }
+    let out: str = match config.output_format {
+        .Text => render_report_text(report),
+        .Json => render_report_json(report),
+    }
+    write_stdout(out) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+    if report.ok { EXIT_OK } else { EXIT_PROTOCOL }
+}
+
+/// Live entrypoint wiring `http.DnsLookup` & `http.ClientFetch` around [[run_cli]] (used by `main` and `bnet`).
+pub fn run_live(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, tls.Tls } {
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        run_cli(args)
+    }
+}

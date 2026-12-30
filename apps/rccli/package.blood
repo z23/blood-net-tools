@@ -3,17 +3,12 @@ Package {
     entry: "rccli.main"
     src: "."
     caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler]
-    test_caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler]
     deps: [
         Dep {
-            name: "net.restconf"
-            source: .Git {
-                url: "https://github.com/z23/blood-net.git"
-                tag: "v0.6.0"
-                path: "pkg/restconf"
-            }
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            name: "tool.rccli"
+            source: .Path { path: "../../pkg/rccli" }
+            caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler]
         }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
 }

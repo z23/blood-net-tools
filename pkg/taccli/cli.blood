@@ -1,0 +1,806 @@
+/// CLI parsing, RFC 8907 AV-pair assembly, target resolution, and TACACS+ execution.
+namespace tool.taccli
+
+priv fn format_u32_hex(v: u32) -> str {
+    let buf: Vec<u8> = Vec.filled(4, 0u8)
+    std.bytes.store_u32_be_slice(mut buf.slice_mut(0, 4), 0, v)
+    "0x${std.enc.hex_str(buf.view_of())}"
+}
+
+priv fn format_u8_hex(v: u8) -> str {
+    let b: [u8; 1] = [v]
+    "0x${std.enc.hex_str(b)}"
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32: '${raw}'") }
+    n.to_u32()
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u32 = parse_u32_flag(raw, flag)?
+    if n == 0u32 || n > 65535u32 { fail .Usage("${flag} must be 1..65535, got '${raw}'") }
+    n.to_u16()
+}
+
+priv fn parse_u8_flag(raw: str, flag: str) -> u8 fails { Error } {
+    let n: u32 = parse_u32_flag(raw, flag)?
+    if n > 255u32 { fail .Usage("${flag} must be 0..255, got '${raw}'") }
+    n.to_u8()
+}
+
+priv fn parse_authen_method(raw: str) -> u8 fails { Error } {
+    match raw.trim().lower() {
+        "not-set" => net.tacacs.AUTHEN_METH_NOT_SET,
+        "none" => net.tacacs.AUTHEN_METH_NONE,
+        "krb5" => net.tacacs.AUTHEN_METH_KRB5,
+        "line" => net.tacacs.AUTHEN_METH_LINE,
+        "enable" => net.tacacs.AUTHEN_METH_ENABLE,
+        "local" => net.tacacs.AUTHEN_METH_LOCAL,
+        "tacacsplus" | "tacacs+" | "tacacs" => net.tacacs.AUTHEN_METH_TACACSPLUS,
+        "guest" => net.tacacs.AUTHEN_METH_GUEST,
+        "radius" => net.tacacs.AUTHEN_METH_RADIUS,
+        other => parse_u8_flag(other, "--authen-method")?,
+    }
+}
+
+priv fn parse_authen_type(raw: str) -> net.tacacs.AuthenType fails { Error } {
+    match raw.trim().lower() {
+        "not-set" => .NotSet,
+        "ascii" => .Ascii,
+        "pap" => .Pap,
+        "chap" => .Chap,
+        "mschap" | "mschap1" | "mschapv1" => .MsChap,
+        "mschap2" | "mschapv2" => .MsChapV2,
+        other => net.tacacs.AuthenType.from_u8(parse_u8_flag(other, "--authen-type")?),
+    }
+}
+
+priv fn parse_service(raw: str) -> net.tacacs.AuthenService fails { Error } {
+    match raw.trim().lower() {
+        "none" => .None,
+        "login" => .Login,
+        "enable" => .Enable,
+        "ppp" => .Ppp,
+        "pt" => .Pt,
+        "rcmd" => .Rcmd,
+        "x25" => .X25,
+        "nasi" => .Nasi,
+        other => net.tacacs.AuthenService.from_u8(parse_u8_flag(other, "--service")?),
+    }
+}
+
+/// Splits an operator command line like `"show bgp summary"` into RFC 8907 shell AV pairs via
+/// `net.tacacs.shell_command_args`: `["service=shell", "cmd=show", "cmd-arg=bgp", "cmd-arg=summary", "cmd-arg=<cr>"]`.
+pub fn build_cmd_av_pairs(cmd_line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur: str = ""
+    for i in 0..cmd_line.len() {
+        let b: u8 = cmd_line.byte(i)
+        if b == ' ' || b == '\t' {
+            if cur.len() > 0 {
+                words.push(cur)
+                cur = ""
+            }
+        } else {
+            let single: str = cmd_line[i..i + 1].clone()
+            cur.push(single)
+        }
+    }
+    if cur.len() > 0 { words.push(cur) }
+    if words.len() == 0 {
+        return net.tacacs.shell_exec_args()
+    }
+    let rest: Vec<str> = Vec.with_capacity(words.len() - 1)
+    for i in 1..words.len() {
+        rest.push(words[i].clone())
+    }
+    net.tacacs.shell_command_args(words[0], rest)
+}
+
+/// Parses command-line arguments into a [[CliConfig]].
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let command: Command = match first {
+        "authen" | "auth" | "login" => .Authen,
+        "enable" => .Enable,
+        "chpass" | "change-password" => .Chpass,
+        "author" | "authz" => .Author,
+        "acct" | "accounting" => .Acct,
+        "check" => .Check,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected authen, enable, chpass, author, acct, check, help)"),
+    }
+
+    let config: CliConfig = CliConfig { command, single_connect: command is .Check }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-s" || tok == "--secret" {
+            config.secret_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--secret-env" {
+            config.secret_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--unencrypted" {
+            config.allow_unencrypted = true
+            i += 1
+        } else if tok == "--single-connect" {
+            config.single_connect = true
+            i += 1
+        } else if tok == "--no-single-connect" {
+            config.single_connect = false
+            i += 1
+        } else if tok == "--acct" {
+            config.check_acct = true
+            i += 1
+        } else if tok == "-u" || tok == "--user" {
+            config.username = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "-p" || tok == "--password" {
+            config.password_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--password-env" {
+            config.password_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--new-password" {
+            config.new_password_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--new-password-env" {
+            config.new_password_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--ascii" {
+            config.auth_protocol = .Ascii
+            config.authen_type = .Ascii
+            i += 1
+        } else if tok == "--pap" {
+            config.auth_protocol = .Pap
+            config.authen_type = .Pap
+            i += 1
+        } else if tok == "--chap" {
+            config.auth_protocol = .Chap
+            config.authen_type = .Chap
+            i += 1
+        } else if tok == "--mschap" || tok == "--mschapv1" {
+            config.auth_protocol = .MsChap
+            config.authen_type = .MsChap
+            i += 1
+        } else if tok == "--mschap2" || tok == "--mschapv2" {
+            config.auth_protocol = .MsChapV2
+            config.authen_type = .MsChapV2
+            i += 1
+        } else if tok == "--priv-lvl" {
+            let lvl: u8 = parse_u8_flag(take_val(args, i, tok)?, tok)?
+            if lvl > 15u8 { fail .Usage("--priv-lvl must be 0..15, got ${lvl}") }
+            config.priv_lvl = .Some(lvl)
+            i += 2
+        } else if tok == "--tty" {
+            config.tty = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--rem-addr" {
+            config.rem_addr = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--authen-method" {
+            config.authen_method = parse_authen_method(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--authen-type" {
+            config.authen_type = parse_authen_type(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--service" {
+            config.service = parse_service(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--shell" {
+            config.shell_mode = true
+            i += 1
+        } else if tok == "-c" || tok == "--cmd" {
+            config.cmd_line = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-a" || tok == "--arg" {
+            let raw_av: str = take_val(args, i, tok)?
+            let _ = net.tacacs.AvPair.parse(raw_av) catch {
+                _ => fail .Usage("invalid AV-pair '${raw_av}' for ${tok} (expected key=value or key*value)")
+            }
+            config.raw_args.push(raw_av)
+            i += 2
+        } else if tok == "--start" {
+            config.acct_flags = net.tacacs.ACCT_FLAG_START
+            i += 1
+        } else if tok == "--stop" {
+            config.acct_flags = net.tacacs.ACCT_FLAG_STOP
+            i += 1
+        } else if tok == "--watchdog" {
+            config.acct_flags = net.tacacs.ACCT_FLAG_WATCHDOG
+            i += 1
+        } else if tok == "--task-id" {
+            config.task_id = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--session-id" {
+            config.session_id_override = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--port" {
+            config.port_override = .Some(parse_u16_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--show-request" {
+            config.show_request = true
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'taccli help' for usage)")
+        } else if config.target.len() == 0 {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected positional argument '${tok}'")
+        }
+    }
+
+    if config.target.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires a TACACS+ server host[:port]")
+    }
+    if config.username.len() == 0 {
+        fail .Usage("command '${config.command.label()}' requires -u / --user <name>")
+    }
+    config
+}
+
+priv fn map_target_err(e: cliutil.TargetError) -> Error {
+    match e {
+        .Usage(msg) => .Usage(msg.clone()),
+        .Resolve { host, detail } => .Resolve { host: host.clone(), detail: detail.clone() },
+    }
+}
+
+priv fn resolve_secret(config: CliConfig) -> str needs { std.sys.Env } fails { Error } {
+    match config.secret_source {
+        .Inline(s) => {
+            if s.len() == 0 && !config.allow_unencrypted {
+                fail .SecretMissing("empty TACACS+ secret (pass --unencrypted to allow cleartext)")
+            }
+            s.clone()
+        },
+        .EnvVar(var_name) => match std.sys.Env.var(var_name) {
+            .Some(val) if val.len() > 0 => val,
+            _ => if config.run_mode is .DryRun { "dry-run-secret" }
+                 else if config.allow_unencrypted { "" }
+                 else { fail .SecretMissing("environment variable '${var_name}' is unset or empty") },
+        },
+        .DefaultEnv => match std.sys.Env.var("TACACS_SECRET") {
+            .Some(val) if val.len() > 0 => val,
+            _ => if config.run_mode is .DryRun { "dry-run-secret" }
+                 else if config.allow_unencrypted { "" }
+                 else { fail .SecretMissing("shared secret required: pass --secret, --secret-env <VAR>, or set TACACS_SECRET") },
+        },
+    }
+}
+
+priv fn resolve_password(source: PasswordSource) -> Option<str> needs { std.sys.Env } fails { Error } {
+    match source {
+        .None => .None,
+        .Inline(p) => .Some(p.clone()),
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(val) => .Some(val),
+            .None => fail .Usage("password environment variable '${name}' is unset"),
+        },
+    }
+}
+
+priv fn build_author_args(config: CliConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.cmd_line is .Some(cmd) {
+        let pairs: Vec<str> = build_cmd_av_pairs(cmd)
+        for i in 0..pairs.len() { out.push(pairs[i].clone()) }
+    } else if config.shell_mode || config.raw_args.len() == 0 {
+        let exec_pairs: Vec<str> = net.tacacs.shell_exec_args()
+        for i in 0..exec_pairs.len() { out.push(exec_pairs[i].clone()) }
+    }
+    for i in 0..config.raw_args.len() {
+        out.push(config.raw_args[i].clone())
+    }
+    out
+}
+
+priv fn build_acct_args(config: CliConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.cmd_line is .Some(cmd) {
+        let tid: str = config.task_id ?? "1"
+        let pairs: Vec<str> = net.tacacs.acct_shell_args(tid, cmd)
+        for i in 0..pairs.len() { out.push(pairs[i].clone()) }
+    } else if config.task_id is .Some(tid) {
+        out.push("task_id=${tid}")
+        if config.shell_mode || config.raw_args.len() == 0 {
+            out.push("service=shell")
+        }
+    }
+    for i in 0..config.raw_args.len() {
+        out.push(config.raw_args[i].clone())
+    }
+    if out.len() == 0 {
+        out.push("service=shell")
+    }
+    out
+}
+
+priv fn random_bytes_exact(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n) catch {
+        std.os.Errno { code } => fail .Io("random failed: errno ${code}")
+    }
+    if raw.len() != n { fail .Io("short random read: expected ${n}, got ${raw.len()}") }
+    raw
+}
+
+priv fn random_sid() -> u32 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(4)?
+    std.bytes.load_u32_be(raw.view_of(), 0)
+}
+
+priv fn build_authen_preview_data(
+    protocol: AuthProtocol,
+    username: str,
+    password: str,
+) -> (u8, net.tacacs.AuthenType, str, Vec<u8>) needs { std.sys.Random } fails { Error } {
+    match protocol {
+        .Ascii => (net.tacacs.VERSION_DEFAULT, .Ascii, "Authen-START (ASCII)", []),
+        .Pap => (net.tacacs.VERSION_MINOR_ONE, .Pap, "Authen-START (PAP)", std.bytes.of_str(password)),
+        .Chap => {
+            let rnd: Vec<u8> = random_bytes_exact(17)?
+            let data: Vec<u8> = net.tacacs.build_chap_data(rnd[0], rnd.view_of()[1..17], password) catch {
+                e => fail .Tacacs(e)
+            }
+            (net.tacacs.VERSION_MINOR_ONE, .Chap, "Authen-START (CHAP)", data)
+        },
+        .MsChap => {
+            let rnd: Vec<u8> = random_bytes_exact(9)?
+            let chal: [u8; 8] = [rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7], rnd[8]]
+            let data: Vec<u8> = net.tacacs.build_mschap_data(rnd[0], chal, password)
+            (net.tacacs.VERSION_MINOR_ONE, .MsChap, "Authen-START (MS-CHAP)", data)
+        },
+        .MsChapV2 => {
+            let rnd: Vec<u8> = random_bytes_exact(33)?
+            let auth_ch: [u8; 16] = [0u8; 16]
+            let peer_ch: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 {
+                auth_ch[i] = rnd[1 + i]
+                peer_ch[i] = rnd[17 + i]
+            }
+            let data: Vec<u8> = net.tacacs.build_mschap2_data(rnd[0], auth_ch, peer_ch, username, password)
+            (net.tacacs.VERSION_MINOR_ONE, .MsChapV2, "Authen-START (MS-CHAPv2)", data)
+        },
+    }
+}
+
+priv fn make_request_preview(
+    config: CliConfig,
+    secret: str,
+    password: str,
+    sid: u32,
+) -> RequestPreview needs { std.sys.Random } fails { Error } {
+    let flags: u8 = (if config.allow_unencrypted && secret.is_empty() { net.tacacs.FLAG_UNENCRYPTED } else { 0u8 })
+        | (if config.single_connect { net.tacacs.FLAG_SINGLE_CONNECT } else { 0u8 })
+    match config.command {
+        .Authen | .Check => {
+            let priv_lvl: u8 = config.priv_lvl ?? 1u8
+            let (ver, authen_type, kind_label, data) = build_authen_preview_data(
+                config.auth_protocol,
+                config.username,
+                password,
+            )?
+            let start: net.tacacs.AuthenStart = net.tacacs.AuthenStart {
+                action: .Login,
+                priv_lvl,
+                authen_type,
+                service: config.service,
+                user: config.username.clone(),
+                port: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                data,
+            }
+            let body: Vec<u8> = net.tacacs.encode_authen_start(start) catch { e => fail .Tacacs(e) }
+            let hdr: net.tacacs.Header = net.tacacs.Header { version: ver, kind: .Authen, seq_no: 1u8, flags, session_id: sid }
+            let wire: Vec<u8> = net.tacacs.encode_packet(hdr, body.view_of(), secret) catch { e => fail .Tacacs(e) }
+            RequestPreview {
+                kind: kind_label,
+                version: format_u8_hex(ver),
+                seq_no: 1u8,
+                flags,
+                session_id: format_u32_hex(sid),
+                user: config.username.clone(),
+                tty: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                priv_lvl,
+                wire_bytes: wire.len(),
+                body_hex: if config.show_hex { .Some(std.enc.hex_str(body.view_of())) } else { .None },
+                wire_hex: if config.show_hex { .Some(std.enc.hex_str(wire.view_of())) } else { .None },
+            }
+        },
+        .Enable => {
+            let priv_lvl: u8 = config.priv_lvl ?? 15u8
+            let start: net.tacacs.AuthenStart = net.tacacs.AuthenStart {
+                action: .Login,
+                priv_lvl,
+                authen_type: .Ascii,
+                service: .Enable,
+                user: config.username.clone(),
+                port: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+            }
+            let body: Vec<u8> = net.tacacs.encode_authen_start(start) catch { e => fail .Tacacs(e) }
+            let hdr: net.tacacs.Header = net.tacacs.Header { version: net.tacacs.VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, flags, session_id: sid }
+            let wire: Vec<u8> = net.tacacs.encode_packet(hdr, body.view_of(), secret) catch { e => fail .Tacacs(e) }
+            RequestPreview {
+                kind: "Authen-START (Enable)",
+                version: format_u8_hex(net.tacacs.VERSION_DEFAULT),
+                seq_no: 1u8,
+                flags,
+                session_id: format_u32_hex(sid),
+                user: config.username.clone(),
+                tty: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                priv_lvl,
+                wire_bytes: wire.len(),
+                body_hex: if config.show_hex { .Some(std.enc.hex_str(body.view_of())) } else { .None },
+                wire_hex: if config.show_hex { .Some(std.enc.hex_str(wire.view_of())) } else { .None },
+            }
+        },
+        .Chpass => {
+            let priv_lvl: u8 = config.priv_lvl ?? 1u8
+            let start: net.tacacs.AuthenStart = net.tacacs.AuthenStart {
+                action: .ChangePass,
+                priv_lvl,
+                authen_type: .Ascii,
+                service: .Login,
+                user: config.username.clone(),
+                port: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+            }
+            let body: Vec<u8> = net.tacacs.encode_authen_start(start) catch { e => fail .Tacacs(e) }
+            let hdr: net.tacacs.Header = net.tacacs.Header { version: net.tacacs.VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, flags, session_id: sid }
+            let wire: Vec<u8> = net.tacacs.encode_packet(hdr, body.view_of(), secret) catch { e => fail .Tacacs(e) }
+            RequestPreview {
+                kind: "Authen-START (ChangePass)",
+                version: format_u8_hex(net.tacacs.VERSION_DEFAULT),
+                seq_no: 1u8,
+                flags,
+                session_id: format_u32_hex(sid),
+                user: config.username.clone(),
+                tty: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                priv_lvl,
+                wire_bytes: wire.len(),
+                body_hex: if config.show_hex { .Some(std.enc.hex_str(body.view_of())) } else { .None },
+                wire_hex: if config.show_hex { .Some(std.enc.hex_str(wire.view_of())) } else { .None },
+            }
+        },
+        .Author => {
+            let priv_lvl: u8 = config.priv_lvl ?? 15u8
+            let avs: Vec<str> = build_author_args(config)
+            let req: net.tacacs.AuthorRequest = net.tacacs.AuthorRequest {
+                authen_method: config.authen_method,
+                priv_lvl,
+                authen_type: config.authen_type,
+                service: config.service,
+                user: config.username.clone(),
+                port: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                args: avs.clone(),
+            }
+            let body: Vec<u8> = net.tacacs.encode_author_request(req) catch { e => fail .Tacacs(e) }
+            let hdr: net.tacacs.Header = net.tacacs.Header { version: net.tacacs.VERSION_DEFAULT, kind: .Author, seq_no: 1u8, flags, session_id: sid }
+            let wire: Vec<u8> = net.tacacs.encode_packet(hdr, body.view_of(), secret) catch { e => fail .Tacacs(e) }
+            RequestPreview {
+                kind: "Author-REQUEST",
+                version: format_u8_hex(net.tacacs.VERSION_DEFAULT),
+                seq_no: 1u8,
+                flags,
+                session_id: format_u32_hex(sid),
+                user: config.username.clone(),
+                tty: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                priv_lvl,
+                args: avs,
+                wire_bytes: wire.len(),
+                body_hex: if config.show_hex { .Some(std.enc.hex_str(body.view_of())) } else { .None },
+                wire_hex: if config.show_hex { .Some(std.enc.hex_str(wire.view_of())) } else { .None },
+            }
+        },
+        .Acct => {
+            let priv_lvl: u8 = config.priv_lvl ?? 15u8
+            let avs: Vec<str> = build_acct_args(config)
+            let req: net.tacacs.AcctRequest = net.tacacs.AcctRequest {
+                flags: config.acct_flags,
+                authen_method: config.authen_method,
+                priv_lvl,
+                authen_type: config.authen_type,
+                service: config.service,
+                user: config.username.clone(),
+                port: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                args: avs.clone(),
+            }
+            let body: Vec<u8> = net.tacacs.encode_acct_request(req) catch { e => fail .Tacacs(e) }
+            let hdr: net.tacacs.Header = net.tacacs.Header { version: net.tacacs.VERSION_DEFAULT, kind: .Acct, seq_no: 1u8, flags, session_id: sid }
+            let wire: Vec<u8> = net.tacacs.encode_packet(hdr, body.view_of(), secret) catch { e => fail .Tacacs(e) }
+            RequestPreview {
+                kind: "Acct-REQUEST (flags=${format_u8_hex(config.acct_flags)})",
+                version: format_u8_hex(net.tacacs.VERSION_DEFAULT),
+                seq_no: 1u8,
+                flags,
+                session_id: format_u32_hex(sid),
+                user: config.username.clone(),
+                tty: config.tty.clone(),
+                rem_addr: config.rem_addr.clone(),
+                priv_lvl,
+                args: avs,
+                wire_bytes: wire.len(),
+                body_hex: if config.show_hex { .Some(std.enc.hex_str(body.view_of())) } else { .None },
+                wire_hex: if config.show_hex { .Some(std.enc.hex_str(wire.view_of())) } else { .None },
+            }
+        },
+        .Help => fail .Usage("internal: help"),
+    }
+}
+
+priv fn non_empty_opt(s: str) -> Option<str> {
+    if s.len() > 0 { .Some(s.clone()) } else { .None }
+}
+
+priv fn build_authen_step(phase: str, rep: net.tacacs.AuthenReply, rtt_us: u64) -> StepResult {
+    let step_ok: bool = rep.status is .Pass
+    let data_opt: Option<str> = if rep.data.len() > 0 { .Some("0x${std.enc.hex_str(rep.data.view_of())}") } else { .None }
+    StepResult {
+        phase: phase.clone(),
+        status: "${rep.status}",
+        ok: step_ok,
+        rtt_us,
+        server_msg: non_empty_opt(rep.server_msg),
+        data: data_opt,
+    }
+}
+
+priv fn build_author_step(req_args: Vec<str>, resp: net.tacacs.AuthorResponse, rtt_us: u64) -> StepResult {
+    let step_ok: bool = resp.status is .PassAdd | .PassRepl
+    let effective_args: Vec<AvPairEntry> = []
+    if step_ok {
+        if (try net.tacacs.parse_av_pairs(req_args)).ok() is .Some(req_pairs) {
+            if (try net.tacacs.apply_author_response(req_pairs, resp)).ok() is .Some(merged) {
+                for i in 0..merged.len() {
+                    effective_args.push(AvPairEntry {
+                        key: merged[i].key.clone(),
+                        value: merged[i].value.clone(),
+                        mandatory: merged[i].mandatory,
+                    })
+                }
+            }
+        }
+    }
+    StepResult {
+        phase: "author",
+        status: "${resp.status}",
+        ok: step_ok,
+        rtt_us,
+        server_msg: non_empty_opt(resp.server_msg),
+        data: non_empty_opt(resp.data),
+        args: resp.args.clone(),
+        effective_args,
+    }
+}
+
+priv fn build_acct_step(rep: net.tacacs.AcctReply, rtt_us: u64) -> StepResult {
+    let step_ok: bool = rep.status is .Success
+    StepResult {
+        phase: "acct",
+        status: "${rep.status}",
+        ok: step_ok,
+        rtt_us,
+        server_msg: non_empty_opt(rep.server_msg),
+        data: non_empty_opt(rep.data),
+    }
+}
+
+priv fn run_live_exchange(
+    config: CliConfig,
+    options: net.tacacs.ClientOptions,
+    password: str,
+    new_password: str,
+) -> ExchangeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error } {
+    let client: net.tacacs.TcpClient = net.tacacs.TcpClient.open(options) catch { e => fail .Tacacs(e) }
+    defer net.tacacs.TcpClient.close(move client)
+
+    let steps: Vec<StepResult> = []
+    let all_ok: bool = true
+
+    if config.command is .Authen | .Check {
+        let login: net.tacacs.LoginRequest = net.tacacs.LoginRequest {
+            user: config.username.clone(),
+            password: password.clone(),
+            port: config.tty.clone(),
+            rem_addr: config.rem_addr.clone(),
+        }
+        let t0: u64 = std.sys.Clock.now()
+        let rep: net.tacacs.AuthenReply = match config.auth_protocol {
+            .Ascii => client.authenticate_ascii(login) catch { e => fail .Tacacs(e) },
+            .Pap => client.authenticate_pap(login) catch { e => fail .Tacacs(e) },
+            .Chap => client.authenticate_chap(login) catch { e => fail .Tacacs(e) },
+            .MsChap => client.authenticate_mschap(login) catch { e => fail .Tacacs(e) },
+            .MsChapV2 => client.authenticate_mschap2(login) catch { e => fail .Tacacs(e) },
+        }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let step: StepResult = build_authen_step("authen", rep, rtt_us)
+        if !step.ok { all_ok = false }
+        steps.push(step)
+    }
+
+    if config.command is .Enable {
+        let login: net.tacacs.LoginRequest = net.tacacs.LoginRequest {
+            user: config.username.clone(),
+            password: password.clone(),
+            port: config.tty.clone(),
+            rem_addr: config.rem_addr.clone(),
+        }
+        let priv_lvl: u8 = config.priv_lvl ?? 15u8
+        let t0: u64 = std.sys.Clock.now()
+        let rep: net.tacacs.AuthenReply = client.enable(login, priv_lvl) catch { e => fail .Tacacs(e) }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let step: StepResult = build_authen_step("enable", rep, rtt_us)
+        if !step.ok { all_ok = false }
+        steps.push(step)
+    }
+
+    if config.command is .Chpass {
+        let login: net.tacacs.LoginRequest = net.tacacs.LoginRequest {
+            user: config.username.clone(),
+            password: password.clone(),
+            port: config.tty.clone(),
+            rem_addr: config.rem_addr.clone(),
+        }
+        let t0: u64 = std.sys.Clock.now()
+        let rep: net.tacacs.AuthenReply = client.change_password(login, new_password) catch { e => fail .Tacacs(e) }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let step: StepResult = build_authen_step("chpass", rep, rtt_us)
+        if !step.ok { all_ok = false }
+        steps.push(step)
+    }
+
+    if config.command is .Author || (config.command is .Check && all_ok) {
+        let priv_lvl: u8 = config.priv_lvl ?? 15u8
+        let avs: Vec<str> = build_author_args(config)
+        let req: net.tacacs.AuthorRequest = net.tacacs.AuthorRequest {
+            authen_method: config.authen_method,
+            priv_lvl,
+            authen_type: config.authen_type,
+            service: config.service,
+            user: config.username.clone(),
+            port: config.tty.clone(),
+            rem_addr: config.rem_addr.clone(),
+            args: avs.clone(),
+        }
+        let t0: u64 = std.sys.Clock.now()
+        let resp: net.tacacs.AuthorResponse = client.authorize(req) catch { e => fail .Tacacs(e) }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let step: StepResult = build_author_step(avs, resp, rtt_us)
+        if !step.ok { all_ok = false }
+        steps.push(step)
+    }
+
+    if config.command is .Acct || (config.command is .Check && config.check_acct && all_ok) {
+        let priv_lvl: u8 = config.priv_lvl ?? 15u8
+        let avs: Vec<str> = build_acct_args(config)
+        let req: net.tacacs.AcctRequest = net.tacacs.AcctRequest {
+            flags: config.acct_flags,
+            authen_method: config.authen_method,
+            priv_lvl,
+            authen_type: config.authen_type,
+            service: config.service,
+            user: config.username.clone(),
+            port: config.tty.clone(),
+            rem_addr: config.rem_addr.clone(),
+            args: avs,
+        }
+        let t0: u64 = std.sys.Clock.now()
+        let rep: net.tacacs.AcctReply = client.account(req) catch { e => fail .Tacacs(e) }
+        let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+        let step: StepResult = build_acct_step(rep, rtt_us)
+        if !step.ok { all_ok = false }
+        steps.push(step)
+    }
+
+    let single_connect: bool = client.is_single_connect()
+    ExchangeOutcome { steps, ok: all_ok, single_connect }
+}
+
+/// Session execution service wiring live `net.tacacs.TcpClient` (`SINGLE_CONNECT`, CHAP/MS-CHAP,
+/// `enable`, `chpass`) in production while preserving `net.tacacs.Tacacs.Mock` for pure unit tests.
+pub shareable service TacacsSession {
+    fn exchange(
+        config: CliConfig,
+        options: net.tacacs.ClientOptions,
+        password: str,
+        new_password: str,
+    ) -> ExchangeOutcome fails { Error }
+}
+
+/// Live TCP layer using reusable `net.tacacs.TcpClient`.
+pub layer TacacsSession.Live: TacacsSession needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    fn exchange(
+        config: CliConfig,
+        options: net.tacacs.ClientOptions,
+        password: str,
+        new_password: str,
+    ) -> ExchangeOutcome fails { Error } {
+        run_live_exchange(config, options, password, new_password)?
+    }
+}
+
+/// Executes a parsed [[CliConfig]] (dry-run preview or live TACACS+ exchange).
+pub fn execute(
+    config: CliConfig,
+) -> ExchangeReport needs { std.sys.Env, std.sys.Dns, std.sys.Random, TacacsSession } fails { Error } {
+    let server: std.sys.SocketAddr = cliutil.resolve_target(config.target, net.tacacs.PORT_DEFAULT, config.port_override) catch {
+        e => fail map_target_err(e)
+    }
+    let secret: str = resolve_secret(config)?
+    let maybe_pw: Option<str> = resolve_password(config.password_source)?
+    if (config.command is .Authen | .Check | .Enable | .Chpass) && maybe_pw is .None && config.run_mode is .Send {
+        fail .Usage("${config.command.label()} requires --password or --password-env <VAR>")
+    }
+    let maybe_new_pw: Option<str> = resolve_password(config.new_password_source)?
+    if (config.command is .Chpass) && maybe_new_pw is .None && config.run_mode is .Send {
+        fail .Usage("chpass requires --new-password or --new-password-env <VAR>")
+    }
+    let password: str = maybe_pw ?? ""
+    let new_password: str = maybe_new_pw ?? ""
+    let sid: u32 = match config.session_id_override { .Some(s) => s, .None => random_sid()? }
+    let preview: RequestPreview = make_request_preview(config, secret, password, sid)?
+
+    if config.run_mode is .DryRun {
+        return ExchangeReport {
+            command: config.command.label(),
+            target: server.text(),
+            dry_run: true,
+            ok: true,
+            single_connect: config.single_connect,
+            request: preview,
+        }
+    }
+
+    let client_opts: net.tacacs.ClientOptions = net.tacacs.ClientOptions {
+        server,
+        secret,
+        timeout_ms: config.timeout_ms,
+        allow_unencrypted: config.allow_unencrypted,
+        single_connect: config.single_connect,
+    }
+
+    let outcome: ExchangeOutcome = TacacsSession.exchange(config, client_opts, password, new_password)?
+
+    ExchangeReport {
+        command: config.command.label(),
+        target: server.text(),
+        dry_run: false,
+        ok: outcome.ok,
+        single_connect: outcome.single_connect,
+        request: preview,
+        steps: outcome.steps,
+    }
+}

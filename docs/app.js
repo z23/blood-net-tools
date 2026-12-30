@@ -66,8 +66,8 @@ const TOOLS = [
     path: "apps/rccli",
     lib: "net.restconf",
     cat: "mgmt",
-    badge: "pure · HTTP/TLS",
-    badgeClass: "badge-caps",
+    badge: "awslc · HTTP/TLS",
+    badgeClass: "badge-ffi",
     rfcs: "RFC 8040 (RESTCONF & SSE) · RFC 8072 (YANG Patch JSON/XML) · RFC 8527 (NMDA)",
     desc: "RESTCONF & YANG Patch CLI with RFC 1918 router access, NMDA --datastore targets, live SSE subscribe streaming (--last-event-id), head/options, ordered --insert/--point writes, JSON & XML parity, and Basic/Bearer auth.",
     cmds: ["discover", "get", "merge", "yang-patch", "subscribe", "head", "options", "rpc", "--datastore", "--xml"],
@@ -78,10 +78,10 @@ const TOOLS = [
     path: "apps/gnmicli",
     lib: "net.gnmi",
     cat: "mgmt",
-    badge: "pure · HTTP/2 gRPC",
-    badgeClass: "badge-caps",
+    badge: "awslc · HTTP/2 gRPC",
+    badgeClass: "badge-ffi",
     rfcs: "OpenConfig gNMI v0.10.0 · Protobuf Wire Inspection",
-    desc: "OpenConfig gNMI client over pure-Blood HTTP/2 gRPC: Capabilities, Get, Set (update/replace/delete), and Subscribe (stream/once/poll) over TLS or cleartext with Protobuf wire-hex preview.",
+    desc: "OpenConfig gNMI client over HTTP/2 gRPC with AWS-LC TLS: Capabilities, Get, Set (update/replace/delete), and Subscribe (stream/once/poll) over TLS or cleartext with Protobuf wire-hex preview.",
     cmds: ["caps", "get", "set", "subscribe", "--sample-ms", "--tls", "--cleartext", "--hex"],
     build: "blood build gnmicli.main -o target/gnmicli",
   },
@@ -264,7 +264,7 @@ nlcli route 1.1.1.1 --dscp 46 --proto udp --dport 33434 --json`,
     code: `git clone https://github.com/z23/blood-net-tools.git
 cd blood-net-tools
 
-# Verify everything (84 tests across unit + live UDP/TCP/HTTP2/PTY/Netlink loopbacks)
+# Verify everything (94 tests across unit + live UDP/TCP/HTTP2/PTY/Netlink loopbacks)
 blood check
 blood lint
 blood test

@@ -1,0 +1,488 @@
+/// Platform profiles (9 built-in NOSes + 6WIND VSR), argument parsing, and PTY/SSH execution for `sshcli`.
+namespace tool.sshcli
+
+/// Tuned `net.cli.PlatformProfile` for 6WIND VSR / vBNG CLI.
+pub fn sixwind_vsr_profile() -> net.cli.PlatformProfile {
+    net.cli.PlatformProfile {
+        name: "6wind_vsr",
+        prompt_pattern: "(?m)^[A-Za-z0-9_.:/-]+(?:\\s+[A-Za-z0-9_.:/-]+)*[>#] ?$",
+        pager_pattern: .Some("(?m)(?:--More--|^:$)"),
+        pager_send: " ",
+        on_open_commands: ["cli-disable-pager"],
+        enable_command: .None,
+        enable_prompt_pattern: .None,
+        config_enter: ["edit running"],
+        config_exit: ["exit"],
+        error_markers: [
+            "Error:",
+            "ERROR:",
+            "Invalid ",
+            "Unknown command",
+            "Ambiguous command",
+            "Failed to commit",
+        ],
+        exit_command: "exit",
+        newline: "\n",
+    }
+}
+
+/// Resolves a platform name or ISP alias (e.g. `asr9k`, `iosxr`, `6wind`, `eos`, `junos`)
+/// into `(net.cli.Platform, net.cli.PlatformProfile)`.
+pub fn resolve_platform(name: str) -> (net.cli.Platform, net.cli.PlatformProfile) fails { Error } {
+    match name.trim().lower() {
+        "cisco_ios" | "cisco-ios" | "ios" | "iosxe" | "ios-xe" => (.CiscoIos, net.cli.Platform.CiscoIos.profile()),
+        "cisco_nxos" | "cisco-nxos" | "nxos" | "nx-os" => (.CiscoNxos, net.cli.Platform.CiscoNxos.profile()),
+        "cisco_iosxr" | "cisco-iosxr" | "iosxr" | "ios-xr" | "asr9k" | "xr" => (.CiscoIosXr, net.cli.Platform.CiscoIosXr.profile()),
+        "arista_eos" | "arista-eos" | "eos" | "arista" => (.AristaEos, net.cli.Platform.AristaEos.profile()),
+        "juniper_junos" | "juniper-junos" | "junos" | "juniper" => (.JuniperJunos, net.cli.Platform.JuniperJunos.profile()),
+        "mikrotik_routeros" | "mikrotik" | "routeros" | "ros" => (.MikrotikRouterOs, net.cli.Platform.MikrotikRouterOs.profile()),
+        "nokia_sros" | "nokia-sros" | "sros" | "sr-os" | "nokia" => (.NokiaSros, net.cli.Platform.NokiaSros.profile()),
+        "vyos" => (.Vyos, net.cli.Platform.Vyos.profile()),
+        "linux" | "generic_linux" | "generic" => (.GenericLinux, net.cli.Platform.GenericLinux.profile()),
+        "6wind" | "6wind_vsr" | "6wind-vsr" | "vsr" | "vbng" => (.GenericLinux, sixwind_vsr_profile()),
+        _ => fail .Usage("unknown platform '${name}' (run 'sshcli profiles' to list supported platforms)"),
+    }
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32: '${raw}'") }
+    n.to_u32()
+}
+
+priv fn parse_u16_flag(raw: str, flag: str) -> u16 fails { Error } {
+    let n: u32 = parse_u32_flag(raw, flag)?
+    if n == 0u32 || n > 65535u32 { fail .Usage("${flag} must be 1..65535, got '${raw}'") }
+    n.to_u16()
+}
+
+/// Parses command-line arguments into a [[CliConfig]].
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let command: Command = match first {
+        "run" | "exec" | "show" => .Run,
+        "config" | "cfg" | "configure" => .Config,
+        "interact" | "expect" => .Interact,
+        "profiles" | "platforms" => .Profiles,
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        _ => fail .Usage("unknown command '${args[0]}' (expected run, config, interact, profiles, help)"),
+    }
+
+    let config: CliConfig = CliConfig { command }
+    if command is .Profiles {
+        if args.len() > 1 {
+            if args[1] == "-h" || args[1] == "--help" { return CliConfig { command: .Help } }
+            config.profiles_filter = args[1].clone()
+        }
+        return config
+    }
+
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-u" || tok == "--user" {
+            config.username = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "-p" || tok == "--password" {
+            config.password_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--password-env" {
+            config.password_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--no-password" {
+            config.password_source = .Disabled
+            i += 1
+        } else if tok == "--enable-secret" {
+            config.enable_source = .Inline(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--enable-env" {
+            config.enable_source = .EnvVar(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-i" || tok == "--identity" {
+            config.identity_file = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-J" || tok == "--proxy-jump" {
+            config.proxy_jump = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--port" {
+            config.port_override = .Some(parse_u16_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
+        } else if tok == "--platform" || tok == "--os" {
+            config.platform_name = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--host-key" {
+            let pol: str = take_val(args, i, tok)?.lower()
+            config.host_key_policy = match pol {
+                "strict" => .Strict,
+                "accept-new" | "accept_new" => .AcceptNew,
+                "ignore" | "insecure" => .InsecureIgnore,
+                _ => fail .Usage("--host-key must be strict, accept-new, or ignore"),
+            }
+            i += 2
+        } else if tok == "--legacy-ssh" {
+            config.legacy_ssh = true
+            i += 1
+        } else if tok == "--ssh-opt" {
+            config.ssh_options.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--ssh-binary" {
+            config.ssh_binary = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--exec-cmd" {
+            config.exec_program = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--exec-arg" {
+            config.exec_args.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--prompt-regex" {
+            config.custom_prompt_regex = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--pager-regex" {
+            config.custom_pager_regex = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--no-on-open" {
+            config.skip_on_open = true
+            i += 1
+        } else if tok == "--timeout-ms" {
+            config.timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--connect-timeout-ms" {
+            config.connect_timeout_ms = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--cols" {
+            config.cols = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--rows" {
+            config.rows = parse_u16_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "-c" || tok == "--cmd" {
+            config.commands.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--step" {
+            config.interact_specs.push(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "-f" || tok == "--file" {
+            config.cmd_input = .File(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--stdin" {
+            config.cmd_input = .Stdin
+            i += 1
+        } else if tok == "--ignore-errors" {
+            config.ignore_errors = true
+            i += 1
+        } else if tok == "--raw" {
+            config.show_raw = true
+            i += 1
+        } else if tok == "--parse-table" {
+            config.parse_table = true
+            i += 1
+        } else if tok == "--parse-kv" {
+            config.parse_kv_delim = .Some(take_val(args, i, tok)?)
+            i += 2
+        } else if tok == "--dry-run" {
+            config.run_mode = .DryRun
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'sshcli help' for usage)")
+        } else if config.target.len() == 0 && config.exec_program is .None {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            config.commands.push(tok.clone())
+            i += 1
+        }
+    }
+
+    if config.target.len() == 0 && config.exec_program is .None {
+        fail .Usage("command '${config.command.label()}' requires a target host[:port] (or --exec-cmd)")
+    }
+    config
+}
+
+priv fn resolve_secret(source: SecretSource, default_var: str) -> Option<str> needs { std.sys.Env } fails { Error } {
+    match source {
+        .Disabled => .None,
+        .Inline(s) => .Some(s.clone()),
+        .EnvVar(name) => match std.sys.Env.var(name) {
+            .Some(v) => .Some(v),
+            .None => fail .Usage("environment variable '${name}' is unset"),
+        },
+        .DefaultEnv => match std.sys.Env.var(default_var) {
+            .Some(v) if v.len() > 0 => .Some(v),
+            _ => .None,
+        },
+    }
+}
+
+/// Parses `--step <send::expect_regex>` into a `net.cli.InteractStep`.
+pub fn parse_interact_step(spec: str, default_timeout: u32) -> net.cli.InteractStep fails { Error } {
+    let sep: u64 = spec.find("::") catch {
+        NotFound {} => fail .Usage("--step '${spec}' must have form '<send>::<expect_regex>'")
+    }
+    let send: str = spec[0..sep].clone()
+    let expect_pattern: str = spec[sep + 2..spec.len()].clone()
+    if expect_pattern.len() == 0 {
+        fail .Usage("--step '${spec}' has empty expect regex after '::'")
+    }
+    net.cli.InteractStep { send, expect_pattern, send_newline: true, timeout_ms: default_timeout }
+}
+
+priv fn load_commands(config: CliConfig) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..config.commands.len() { out.push(config.commands[i].clone()) }
+    match config.cmd_input {
+        .None => (),
+        .File(path) => {
+            let text: str = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, path: ep } => fail .Io("failed to read '${ep}': ${kind}"),
+                std.Malformed { .. } => fail .Io("command file '${path}' is not valid UTF-8"),
+            }
+            for line in text.lines() {
+                let clean: str = line.trim()
+                if clean.len() == 0 || clean.starts_with("#") || clean.starts_with("!") { continue }
+                out.push(clean)
+            }
+        },
+        .Stdin => {
+            let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1_048_576u64) catch {
+                std.sys.IoError { kind, .. } => fail .Io("failed to read stdin: ${kind}")
+            }
+            let text: str = raw.to_str() catch {
+                std.Malformed { .. } => fail .Io("stdin is not valid UTF-8")
+            }
+            for line in text.lines() {
+                let clean: str = line.trim()
+                if clean.len() == 0 || clean.starts_with("#") || clean.starts_with("!") { continue }
+                out.push(clean)
+            }
+        },
+    }
+    out
+}
+
+/// Builds the full `net.cli.SshOptions` (including custom profile, `--legacy-ssh`, and `-o` options).
+pub fn build_ssh_options(
+    config: CliConfig,
+    password: Option<str>,
+    enable_secret: Option<str>,
+) -> (net.cli.SshOptions, net.cli.PlatformProfile) fails { Error } {
+    let (platform, base_profile) = resolve_platform(config.platform_name)?
+    let profile: net.cli.PlatformProfile = base_profile
+    if config.custom_prompt_regex is .Some(rx) { profile.prompt_pattern = rx.clone() }
+    if config.custom_pager_regex is .Some(rx) { profile.pager_pattern = .Some(rx.clone()) }
+    if config.skip_on_open { profile.on_open_commands = [] }
+
+    let (host, port) = if config.target.len() > 0 {
+        cliutil.split_host_port(config.target, 22u16, config.port_override) catch {
+            cliutil.TargetError.Usage(msg) => fail .Usage(msg),
+            cliutil.TargetError.Resolve { host, detail } => fail .Usage("resolve ${host}: ${detail}"),
+        }
+    } else {
+        ("local", 22u16)
+    }
+
+    let extra: Vec<str> = []
+    if config.legacy_ssh {
+        extra.push("-o")
+        extra.push("KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1")
+        extra.push("-o")
+        extra.push("HostKeyAlgorithms=+ssh-rsa")
+        extra.push("-o")
+        extra.push("PubkeyAcceptedAlgorithms=+ssh-rsa")
+    }
+    for i in 0..config.ssh_options.len() {
+        extra.push("-o")
+        extra.push(config.ssh_options[i].clone())
+    }
+
+    let opts: net.cli.SshOptions = net.cli.SshOptions {
+        host,
+        port,
+        username: config.username.clone(),
+        password: password.clone(),
+        enable_secret: enable_secret.clone(),
+        identity_file: config.identity_file.clone(),
+        proxy_jump: config.proxy_jump.clone(),
+        host_key_policy: config.host_key_policy,
+        platform,
+        custom_profile: .Some(profile.clone()),
+        timeout_ms: config.timeout_ms,
+        connect_timeout_ms: config.connect_timeout_ms,
+        cols: config.cols,
+        rows: config.rows,
+        ssh_binary: config.ssh_binary.clone(),
+        extra_args: extra,
+    }
+    (opts, profile)
+}
+
+/// Builds a [[CommandReport]] from a raw `net.cli.CommandResult`, applying optional table/KV parsing.
+pub fn format_command_report(res: net.cli.CommandResult, config: CliConfig) -> CommandReport {
+    let table_opt: Option<ParsedTable> = if config.parse_table {
+        let t: net.cli.Table = net.cli.parse_whitespace_table(res.output)
+        .Some(ParsedTable { headers: t.headers, rows: t.rows })
+    } else {
+        .None
+    }
+    let kv_list: Vec<KvPair> = match config.parse_kv_delim {
+        .Some(delim) => {
+            let pairs: Vec<(str, str)> = net.cli.parse_kv_lines(res.output, delim)
+            let out: Vec<KvPair> = Vec.with_capacity(pairs.len())
+            for i in 0..pairs.len() {
+                let (k, v) = pairs[i]
+                out.push(KvPair { key: k.clone(), value: v.clone() })
+            }
+            out
+        },
+        .None => [],
+    }
+    CommandReport {
+        command: res.command.clone(),
+        ok: res.is_ok(),
+        prompt: res.prompt.clone(),
+        output: res.output.clone(),
+        raw: if config.show_raw { .Some(res.raw.clone()) } else { .None },
+        failed_marker: res.failed_marker.clone(),
+        table: table_opt,
+        kv: kv_list,
+    }
+}
+
+/// Executes `config` over a live PTY (`ssh` or `--exec-cmd` transport), or previews on `--dry-run`.
+pub fn execute_live(
+    config: CliConfig,
+) -> SessionReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, pty.PtySys, std.os.Libc } fails { Error } {
+    let pw: Option<str> = resolve_secret(config.password_source, "SSH_PASSWORD")?
+    let en: Option<str> = resolve_secret(config.enable_source, "SSH_ENABLE_SECRET")?
+    let (ssh_opts, profile) = build_ssh_options(config, pw, en)?
+    let cmds: Vec<str> = load_commands(config)?
+    if (config.command is .Run | .Config) && cmds.len() == 0 {
+        fail .Usage("${config.command.label()} requires at least one command (positional, -c, -f, or --stdin)")
+    }
+    if config.command is .Interact && config.interact_specs.len() == 0 {
+        fail .Usage("interact requires at least one --step '<send>::<expect_regex>'")
+    }
+
+    let ssh_cmd: Vec<str> = match config.exec_program {
+        .Some(prog) => {
+            let v: Vec<str> = [prog.clone()]
+            for i in 0..config.exec_args.len() { v.push(config.exec_args[i].clone()) }
+            v
+        },
+        .None => {
+            let v: Vec<str> = [ssh_opts.ssh_binary.clone()]
+            let built: Vec<str> = net.cli.build_ssh_args(ssh_opts)
+            for i in 0..built.len() { v.push(built[i].clone()) }
+            v
+        },
+    }
+
+    let target_label: str = if config.target.len() > 0 { config.target.clone() } else { ssh_cmd[0].clone() }
+
+    if config.run_mode is .DryRun {
+        let queued: Vec<str> = if config.command is .Interact { config.interact_specs.clone() } else { cmds }
+        return SessionReport {
+            command: config.command.label(),
+            target: target_label,
+            platform: profile.name,
+            dry_run: true,
+            ok: true,
+            ssh_command: ssh_cmd,
+            queued_commands: queued,
+        }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let sess: net.cli.Session = match config.exec_program {
+        .Some(prog) => {
+            let sopts: net.cli.SessionOptions = net.cli.SessionOptions {
+                timeout_ms: config.timeout_ms,
+                connect_timeout_ms: config.connect_timeout_ms,
+                password: pw,
+                enable_secret: en,
+                cols: config.cols,
+                rows: config.rows,
+                run_on_open: !config.skip_on_open,
+            }
+            net.cli.Session.connect_command(prog, config.exec_args.view_of(), profile, sopts) catch {
+                e => fail .Cli(e)
+            }
+        },
+        .None => net.cli.Session.connect_ssh(ssh_opts) catch { e => fail .Cli(e) },
+    }
+
+    let final_prompt: str = sess.prompt()
+    let results: Vec<CommandReport> = []
+    let all_ok: bool = true
+
+    let run_res: Result<(), Error> = try {
+        match config.command {
+            .Run => {
+                for i in 0..cmds.len() {
+                    let r: net.cli.CommandResult = sess.send_command(cmds[i]) catch { e => fail .Cli(e) }
+                    let cr: CommandReport = format_command_report(r, config)
+                    if !cr.ok {
+                        all_ok = false
+                        results.push(cr)
+                        if !config.ignore_errors { break }
+                    } else {
+                        results.push(cr)
+                    }
+                }
+            },
+            .Config => {
+                let res_list: Vec<net.cli.CommandResult> = sess.send_config_set(cmds.view_of()) catch {
+                    e => fail .Cli(e)
+                }
+                for i in 0..res_list.len() {
+                    let cr: CommandReport = format_command_report(res_list[i], config)
+                    if !cr.ok { all_ok = false }
+                    results.push(cr)
+                }
+            },
+            .Interact => {
+                let steps: Vec<net.cli.InteractStep> = Vec.with_capacity(config.interact_specs.len())
+                for i in 0..config.interact_specs.len() {
+                    steps.push(parse_interact_step(config.interact_specs[i], config.timeout_ms)?)
+                }
+                let r: net.cli.CommandResult = sess.send_interactive(steps.view_of()) catch {
+                    e => fail .Cli(e)
+                }
+                let cr: CommandReport = format_command_report(r, config)
+                if !cr.ok { all_ok = false }
+                results.push(cr)
+            },
+            _ => (),
+        }
+        final_prompt = sess.prompt()
+    }
+
+    let _exit = sess.close()
+    run_res?
+
+    let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+    SessionReport {
+        command: config.command.label(),
+        target: target_label,
+        platform: profile.name,
+        dry_run: false,
+        ok: all_ok,
+        prompt: .Some(final_prompt),
+        rtt_us: .Some(rtt_us),
+        ssh_command: ssh_cmd,
+        results,
+    }
+}

@@ -1,0 +1,744 @@
+/// Unit decode and live TCP loopback BMP v3, BGP-4 FSM, and RPKI-RTR ROV tests for `bgpcli`.
+namespace tool.bgpcli
+
+test "bgpcli decodes hex BGP-4 UPDATE with communities and runs live TCP BMP v3 collector" {
+    let upd: net.bgp.Message = .Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32, 13335u32] }]),
+            .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+            .LocalPref(200u32),
+            .Communities([net.bgp.COMM_BLACKHOLE, net.bgp.Community { asn: 65001u16, value: 100u16 }]),
+        ],
+        nlri: [.V4 { addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 0]), len: 24u8 }],
+    }
+    let upd_wire: Vec<u8> = net.bgp.encode_message(upd, true)?
+    let upd_hex: str = std.enc.hex_str(upd_wire.view_of())
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Offline hex decode
+        provide { std.sys.Stdio.Capture } {
+            let rc_dec: u8 = run_cli(["decode", "--bgp", upd_hex.clone()])
+            assert rc_dec == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("203.0.113.0/24")
+            assert txt.contains("65001 13335")
+            assert txt.contains("BLACKHOLE")
+        }
+
+        // 2. Live TCP loopback BMP v3 collector receiving Initiation + RouteMonitoring
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let init_msg: net.bgp.BmpMessage = .Initiation([net.bgp.BmpTlv { kind: 2u16, value: std.bytes.of_str("asr9k-syd01") }])
+        let peer_hdr: net.bgp.BmpPeerHeader = net.bgp.BmpPeerHeader {
+            peer_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+            peer_asn: 65001u32,
+            peer_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+        }
+        let rmon: net.bgp.BmpMessage = .RouteMonitoring { peer: peer_hdr, bgp_pdu: upd_wire.clone() }
+        let bmp_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+        let init_wire: Vec<u8> = net.bgp.encode_bmp(init_msg)?
+        let rmon_wire: Vec<u8> = net.bgp.encode_bmp(rmon)?
+        bmp_payload.push_bytes(init_wire.view_of())
+        bmp_payload.push_bytes(rmon_wire.view_of())
+        let to_send: Vec<u8> = std.bytes.Bytes.into_vec(move bmp_payload)
+
+        scope {
+            let sender = fork {
+                let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, to_send.view_of())?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig { command: .Bmp, max_messages: 2u64, timeout_ms: 5000u32, output_format: .Json }
+                    let n: u64 = run_bmp_collector(listener, cfg)?
+                    assert n == 2u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("bad utf8") }
+                    assert out.contains("asr9k-syd01")
+                    assert out.contains("203.0.113.0/24")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}
+
+test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities, AS4 merge, and IPv6 global+ll next hop" {
+    provide { std.sys.Host } {
+        // 1. VPNv4 (MpReachRaw SAFI 128) + ExtendedCommunities (RT / RO / Color)
+        let vpn4: Vec<net.bgp.VpnPrefix> = [
+            net.bgp.VpnPrefix {
+                labels: [net.bgp.MplsLabel { label: 100001u32, tc: 0u8, bos: true }],
+                rd: .Type0 { asn: 65001u16, assigned: 100u32 },
+                prefix: net.bgp.Prefix.v4(172u8, 16u8, 10u8, 0u8, 24u8),
+            },
+        ]
+        let vpn_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32] }]),
+                .ExtendedCommunities([
+                    .RouteTarget2As { asn: 65001u16, local: 100u32 },
+                    .RouteOriginIpv4 { addr: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]), local: 42u16 },
+                    .Color { flags: 0u16, color: 500u32 },
+                ]),
+                .MpReachRaw {
+                    afi: .Ipv4,
+                    safi: .MplsVpn,
+                    next_hop: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 198u8, 51u8, 100u8, 1u8],
+                    raw_nlri: net.bgp.encode_vpn_nlri(vpn4, false)?,
+                },
+            ],
+            nlri: [],
+        }
+        let vpn_hex: str = std.enc.hex_str(net.bgp.encode_message(vpn_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--bgp", vpn_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("VPN(65001:100):172.16.10.0/24[label=100001]")
+            assert txt.contains("nh=198.51.100.1")
+            assert txt.contains("RT:65001:100")
+            assert txt.contains("RO:198.51.100.1:42")
+            assert txt.contains("COLOR:500")
+        }
+
+        // 2. Labeled Unicast (SAFI 4) reach + unreach
+        let lu_entries: Vec<net.bgp.LabeledPrefix> = [
+            net.bgp.LabeledPrefix {
+                labels: [net.bgp.MplsLabel { label: 16001u32, tc: 0u8, bos: true }],
+                prefix: net.bgp.Prefix.v4(10u8, 1u8, 0u8, 0u8, 16u8),
+            },
+        ]
+        let lu_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .MpReachRaw {
+                    afi: .Ipv4,
+                    safi: .LabeledUnicast,
+                    next_hop: [198u8, 51u8, 100u8, 5u8],
+                    raw_nlri: net.bgp.encode_labeled_nlri(lu_entries, false)?,
+                },
+                .MpUnreachRaw {
+                    afi: .Ipv4,
+                    safi: .LabeledUnicast,
+                    raw_withdrawn: net.bgp.encode_labeled_nlri(lu_entries, true)?,
+                },
+            ],
+            nlri: [],
+        }
+        let lu_hex: str = std.enc.hex_str(net.bgp.encode_message(lu_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", lu_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("LU:10.1.0.0/16[label=16001]")
+            assert txt.contains("-[LU:10.1.0.0/16]")
+        }
+
+        // 3. EVPN (AFI 25 / SAFI 70) Type-2 MAC/IP + Type-5 IP Prefix
+        let esi: [u8; 10] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+        let rd: net.bgp.RouteDistinguisher = .Type1 { addr: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), assigned: 100u16 }
+        let evpn_routes: Vec<net.bgp.EvpnRoute> = [
+            .MacIpAdvertisement {
+                rd, esi, eth_tag: 200u32,
+                mac: [0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8],
+                ip: .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 10, 10, 5]))),
+                label1: net.bgp.MplsLabel { label: 10010u32, tc: 0u8, bos: true },
+                label2: .None,
+            },
+            .IpPrefix {
+                rd, esi, eth_tag: 0u32,
+                prefix: net.bgp.Prefix.v4(192u8, 168u8, 50u8, 0u8, 24u8),
+                gw_ip: .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 254])),
+                label: net.bgp.MplsLabel { label: 30030u32, tc: 0u8, bos: true },
+            },
+        ]
+        let evpn_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .MpReachRaw {
+                    afi: .L2vpn,
+                    safi: .Evpn,
+                    next_hop: [10u8, 0u8, 0u8, 1u8],
+                    raw_nlri: net.bgp.encode_evpn_nlri(evpn_routes)?,
+                },
+            ],
+            nlri: [],
+        }
+        let evpn_hex: str = std.enc.hex_str(net.bgp.encode_message(evpn_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", evpn_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("EVPN-T2(")
+            assert txt.contains("aa:bb:cc:dd:ee:ff")
+            assert txt.contains("EVPN-T5(")
+            assert txt.contains("192.168.50.0/24")
+        }
+
+        // 4. FlowSpec IPv4 (SAFI 133) + FlowSpec Extended Communities
+        let fs_rules: Vec<net.bgp.FlowSpecRule> = [
+            net.bgp.FlowSpecRule {
+                components: [
+                    .DestPrefix { prefix: net.bgp.Prefix.v4(198u8, 51u8, 100u8, 0u8, 24u8), offset: 0u8 },
+                    .IpProto([net.bgp.FlowSpecTerm { op: 0x81u8, value: 17u64 }]),
+                    .DestPort([net.bgp.FlowSpecTerm { op: 0x91u8, value: 53u64 }]),
+                ],
+            },
+        ]
+        let fs_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .ExtendedCommunities([
+                    .FlowSpecTrafficRateBytes { asn: 0u16, rate_bits: 0u32 },
+                    .FlowSpecTrafficMarking { dscp: 46u8 },
+                ]),
+                .MpReachRaw {
+                    afi: .Ipv4,
+                    safi: .FlowSpec,
+                    next_hop: [],
+                    raw_nlri: net.bgp.encode_flowspec_nlri(fs_rules, false)?,
+                },
+            ],
+            nlri: [],
+        }
+        let fs_hex: str = std.enc.hex_str(net.bgp.encode_message(fs_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", fs_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("FLOWSPEC(dst=198.51.100.0/24,proto=17,dport=53)")
+            assert txt.contains("FS-RATE:0:0")
+            assert txt.contains("FS-DSCP:46")
+        }
+
+        // 5. 2-byte AS_PATH + AS4_PATH merge + AS4_AGGREGATOR + 32-byte IPv6 global+link-local next hop
+        let nh32: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        let nh_g: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::1")?
+        let nh_ll: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("fe80::1")?
+        nh32.push_bytes(nh_g.octets())
+        nh32.push_bytes(nh_ll.octets())
+        let as4_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32, net.bgp.AS_TRANS.to_u32()] }]),
+                .As4Path([net.bgp.AsSegment { kind: .AsSequence, asns: [4_200_000_099u32] }]),
+                .As4Aggregator { asn: 4_200_000_099u32, addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 9]) },
+                .MpReachNlri {
+                    afi: .Ipv6,
+                    safi: .Unicast,
+                    next_hop: std.bytes.Bytes.into_vec(move nh32),
+                    nlri: [.V6 { addr: std.sys.Ipv6Addr.parse("2001:db8:abcd::")?, len: 48u8 }],
+                },
+            ],
+            nlri: [],
+        }
+        let as4_hex: str = std.enc.hex_str(net.bgp.encode_message(as4_upd, false)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--2byte-asn", as4_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("as_path=\"65001 4200000099\"")
+            assert txt.contains("as4_aggregator=AS4200000099:203.0.113.9")
+            assert txt.contains("nh=2001:db8::1,fe80::1")
+            assert txt.contains("2001:db8:abcd::/48")
+        }
+    }
+}
+
+test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsReport/PeerDown/Termination" {
+    provide { std.sys.Host } {
+        // 1. --add-path (IPv4 ADD-PATH + IPv6 MP_REACH ADD-PATH)
+        let v6_ap: Vec<net.bgp.AddPathPrefix> = [
+            net.bgp.AddPathPrefix { path_id: 7u32, prefix: .V6 { addr: std.sys.Ipv6Addr.parse("2001:db8:1::")?, len: 48u8 } },
+        ]
+        let nh_v6: Vec<u8> = []
+        let nh_octs: [u8; 16] = std.sys.Ipv6Addr.parse("2001:db8::fe")?.octets()
+        for i in 0..16u64 { nh_v6.push(nh_octs[i]) }
+        let ap_upd: net.bgp.AddPathUpdate = net.bgp.AddPathUpdate {
+            withdrawn: [net.bgp.AddPathPrefix { path_id: 1u32, prefix: net.bgp.Prefix.v4(192u8, 0u8, 2u8, 0u8, 24u8) }],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+                .MpReachRaw { afi: .Ipv6, safi: .Unicast, next_hop: nh_v6, raw_nlri: net.bgp.encode_add_path_prefixes(v6_ap)? },
+            ],
+            nlri: [
+                net.bgp.AddPathPrefix { path_id: 42u32, prefix: net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8) },
+                net.bgp.AddPathPrefix { path_id: 43u32, prefix: net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8) },
+            ],
+        }
+        let ap_hex: str = std.enc.hex_str(net.bgp.encode_add_path_update(ap_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--add-path", ap_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("203.0.113.0/24[path=42]")
+            assert txt.contains("203.0.113.0/24[path=43]")
+            assert txt.contains("192.0.2.0/24[path=1]")
+            assert txt.contains("2001:db8:1::/48[path=7]")
+        }
+
+        // 2. --rfc7606 TreatAsWithdraw and Attribute Discard
+        let bad_comm_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32] }]),
+                .Unknown { flags: 0xc0u8, code: 8u8, data: [1u8, 2u8, 3u8] },
+            ],
+            nlri: [net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8)],
+        }
+        let taw_hex: str = std.enc.hex_str(net.bgp.encode_message(bad_comm_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--rfc7606", taw_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("TREAT-AS-WITHDRAW")
+            assert txt.contains("203.0.113.0/24")
+            assert txt.contains("rfc7606=treat-as-withdraw")
+        }
+
+        let disc_upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32] }]),
+                .Unknown { flags: 0xc0u8, code: 7u8, data: [1u8, 2u8, 3u8, 4u8, 5u8] },
+            ],
+            nlri: [net.bgp.Prefix.v4(198u8, 51u8, 100u8, 0u8, 24u8)],
+        }
+        let disc_hex: str = std.enc.hex_str(net.bgp.encode_message(disc_upd, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--rfc7606", disc_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("rfc7606=valid")
+            assert txt.contains("discarded_attrs=[7]")
+            assert txt.contains("198.51.100.0/24")
+        }
+
+        // 3. --rtr offline PDU decode (concatenated Ipv4Prefix + EndOfData)
+        let rtr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pfx_wire: Vec<u8> = net.bgp.encode_rtr(.Ipv4Prefix {
+            version: net.bgp.RTR_VERSION_1,
+            announce: true,
+            prefix_len: 20u8,
+            max_len: 24u8,
+            addr: std.sys.Ipv4Addr.from_octets([198, 51, 96, 0]),
+            asn: 65001u32,
+        })?
+        let eod_wire: Vec<u8> = net.bgp.encode_rtr(.EndOfData {
+            version: net.bgp.RTR_VERSION_1,
+            session_id: 42u16,
+            serial: 777u32,
+            refresh_interval: 3600u32,
+            retry_interval: 600u32,
+            expire_interval: 7200u32,
+        })?
+        rtr_buf.push_bytes(pfx_wire.view_of())
+        rtr_buf.push_bytes(eod_wire.view_of())
+        let rtr_hex: str = std.enc.hex_str(rtr_buf.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--rtr", rtr_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("[rtr:IPV4-PREFIX]")
+            assert txt.contains("198.51.96.0/20")
+            assert txt.contains("max_len=/24")
+            assert txt.contains("origin=AS65001")
+            assert txt.contains("[rtr:END-OF-DATA]")
+            assert txt.contains("serial=777")
+            assert txt.contains("refresh=3600s")
+        }
+
+        // 4. Rich BMP v3 StatsReport, PeerDown, Initiation, and Termination
+        let peer: net.bgp.BmpPeerHeader = net.bgp.BmpPeerHeader {
+            peer_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+            peer_asn: 65002u32,
+            peer_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+        }
+        let stats_msg: net.bgp.BmpMessage = .StatisticsReport {
+            peer,
+            stats: [
+                net.bgp.encode_bmp_stat(.PrefixesRejectedByPolicy(12u32)),
+                net.bgp.encode_bmp_stat(.AdjRibInRoutes(940_000u64)),
+                net.bgp.encode_bmp_stat(.PerAfiSafiAdjRibIn { afi: .Ipv6, safi: .Unicast, count: 210_000u64 }),
+                net.bgp.encode_bmp_stat(.AdjRibOutPostPolicyRoutes(45_000u64)),
+            ],
+        }
+        let stats_hex: str = std.enc.hex_str(net.bgp.encode_bmp(stats_msg)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--bmp", stats_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("prefixes_rejected_by_policy=12")
+            assert txt.contains("adj_rib_in_routes=940000")
+            assert txt.contains("adj_rib_in[ipv6/unicast]=210000")
+            assert txt.contains("adj_rib_out_post_policy=45000")
+        }
+
+        let notif_pdu: Vec<u8> = net.bgp.encode_message(.Notification { code: 6u8, subcode: 2u8, data: [] }, true)?
+        let pdown_msg: net.bgp.BmpMessage = .PeerDown { peer, reason: 3u8, data: notif_pdu }
+        let pdown_hex: str = std.enc.hex_str(net.bgp.encode_bmp(pdown_msg)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--bmp", pdown_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("reason=remote-notification(code=6,subcode=2)")
+        }
+
+        let term_msg: net.bgp.BmpMessage = .Termination([
+            net.bgp.BmpTlv { kind: 0u16, value: std.bytes.of_str("planned maintenance") },
+            net.bgp.BmpTlv { kind: 1u16, value: [0x00u8, 0x04u8] },
+        ])
+        let term_hex: str = std.enc.hex_str(net.bgp.encode_bmp(term_msg)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--bmp", term_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("reason=permanently-admin-closed")
+            assert txt.contains("info=planned maintenance")
+        }
+    }
+}
+
+test "live TCP loopback bgpcli rpki fetches IPv4/IPv6 VRPs and validates VALID, INVALID, NOT_FOUND" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Dry-run hex preview (no socket opened)
+        provide { std.sys.Stdio.Capture } {
+            let rc_dry: u8 = run_cli(["rpki", "rpki.example.net", "--dry-run", "--hex"])
+            assert rc_dry == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("DRY-RUN")
+            assert txt.contains("rpki.example.net:3323")
+            assert txt.contains("0102000000000008")
+        }
+
+        // Build mock RPKI-RTR cache response payload: CacheResponse + IPv4 VRP + IPv6 VRP + EndOfData
+        let pdus: Vec<net.bgp.RtrPdu> = [
+            .CacheResponse { version: net.bgp.RTR_VERSION_1, session_id: 99u16 },
+            .Ipv4Prefix {
+                version: net.bgp.RTR_VERSION_1,
+                announce: true,
+                prefix_len: 20u8,
+                max_len: 24u8,
+                addr: std.sys.Ipv4Addr.from_octets([198, 51, 96, 0]),
+                asn: 65001u32,
+            },
+            .Ipv6Prefix {
+                version: net.bgp.RTR_VERSION_1,
+                announce: true,
+                prefix_len: 32u8,
+                max_len: 48u8,
+                addr: std.sys.Ipv6Addr.parse("2001:db8::")?,
+                asn: 65002u32,
+            },
+            .EndOfData {
+                version: net.bgp.RTR_VERSION_1,
+                session_id: 99u16,
+                serial: 1234u32,
+                refresh_interval: 3600u32,
+                retry_interval: 600u32,
+                expire_interval: 7200u32,
+            },
+        ]
+        let payload_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..pdus.len() {
+            payload_buf.push_bytes(net.bgp.encode_rtr(pdus[i])?.view_of())
+        }
+        let server_reply: Vec<u8> = std.bytes.Bytes.into_vec(move payload_buf)
+
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target: str = "127.0.0.1:${port}"
+
+        // Serve 3 sequential client connections:
+        //   (a) Valid IPv4 + Valid IPv6 + NotFound -> EXIT_OK
+        //   (b) Wrong ASN + Exceeds max_len -> EXIT_INVALID
+        //   (c) Summary + VRP listing in JSON -> EXIT_OK
+        scope {
+            let server = fork {
+                for _ in 0..3u64 {
+                    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail Error.Io("${e}") }
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+                    let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 64) catch { e => fail Error.Io("${e}") }
+                    assert n >= 8
+                    let (req, _) = net.bgp.decode_rtr(rx.view_of()) catch { e => fail Error.Bgp(e) }
+                    assert req == net.bgp.RtrPdu.ResetQuery { version: net.bgp.RTR_VERSION_1 }
+                    std.sys.Net.send(conn, server_reply.view_of()) catch { e => fail Error.Io("${e}") }
+                }
+                0u8
+            }
+
+            let client_res = try {
+                // (a) Valid IPv4 + Valid IPv6 + NotFound
+                provide { std.sys.Stdio.Capture } {
+                    let rc_ok: u8 = run_cli([
+                        "rpki", target.clone(),
+                        "--validate", "198.51.100.0/24", "65001",
+                        "--validate", "2001:db8:1::/48", "AS65002",
+                        "--validate", "192.0.2.0/24", "65001",
+                        "--timeout-ms", "5000",
+                    ])
+                    assert rc_ok == EXIT_OK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert txt.contains("ROV VALID  198.51.100.0/24  origin=AS65001")
+                    assert txt.contains("ROV VALID  2001:db8:1::/48  origin=AS65002")
+                    assert txt.contains("ROV NOT_FOUND  192.0.2.0/24  origin=AS65001")
+                    assert txt.contains("serial=1234")
+                }
+
+                // (b) Invalid: wrong ASN and exceeds max_len (/25 > /24)
+                provide { std.sys.Stdio.Capture } {
+                    let rc_inv: u8 = run_cli([
+                        "rpki", target.clone(),
+                        "--validate", "198.51.100.0/24", "65999",
+                        "--validate", "198.51.100.0/25", "65001",
+                        "--timeout-ms", "5000",
+                    ])
+                    assert rc_inv == EXIT_INVALID
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert txt.contains("ROV INVALID  198.51.100.0/24  origin=AS65999")
+                    assert txt.contains("ROV INVALID  198.51.100.0/25  origin=AS65001")
+                }
+
+                // (c) Full VRP dump in JSON mode
+                provide { std.sys.Stdio.Capture } {
+                    let rc_dump: u8 = run_cli(["rpki", target.clone(), "--json", "--timeout-ms", "5000"])
+                    assert rc_dump == EXIT_OK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert txt.contains("\"vrp_count\": 2")
+                    assert txt.contains("198.51.96.0/20")
+                    assert txt.contains("2001:db8::/32")
+                }
+            }
+            let _ = server.join()?
+            client_res?
+        }
+    }
+}
+
+test "live TCP loopback bgpcli listen completes OPEN + KEEPALIVE + UPDATE exchange via net.bgp.Fsm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let peer_open: Vec<u8> = net.bgp.encode_message(.Open {
+            version: 4u8,
+            my_asn: net.bgp.AS_TRANS,
+            hold_time: 60u16,
+            bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+            capabilities: [
+                .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+                .RouteRefresh,
+                .FourOctetAsn(133_350u32),
+            ],
+        }, true)?
+        let peer_ka: Vec<u8> = net.bgp.encode_message(.Keepalive, true)?
+        let peer_upd: Vec<u8> = net.bgp.encode_message(.Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [133_350u32, 65001u32] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+                .LocalPref(150u32),
+                .ExtendedCommunities([.RouteTarget4As { asn: 133_350u32, local: 7u16 }]),
+            ],
+            nlri: [net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8)],
+        }, true)?
+
+        scope {
+            let peer = fork {
+                let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => fail Error.Io("${e}") }
+                defer std.sys.Net.close_quiet(move fd)
+
+                // Send peer OPEN and read listener's FSM-generated OPEN
+                std.sys.Net.send(fd, peer_open.view_of()) catch { e => fail Error.Io("${e}") }
+                let st: net.bgp.Stream = net.bgp.Stream.with_max_buffer(true, 65_536u64)
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+                let got_open: bool = false
+                let got_ka: bool = false
+                while !got_open || !got_ka {
+                    rx.clear()
+                    let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 1024) catch { e => fail Error.Io("${e}") }
+                    assert n > 0
+                    st.push_checked(rx.view_of()) catch { e => fail Error.Bgp(e) }
+                    while (st.next_message() catch { e => fail Error.Bgp(e) }) is .Some(m) {
+                        match m {
+                            .Open { my_asn, .. } => {
+                                assert my_asn == 65000u16
+                                got_open = true
+                            },
+                            .Keepalive => {
+                                got_ka = true
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+                // Complete handshake with KEEPALIVE and announce UPDATE
+                std.sys.Net.send(fd, peer_ka.view_of()) catch { e => fail Error.Io("${e}") }
+                std.sys.Net.send(fd, peer_upd.view_of()) catch { e => fail Error.Io("${e}") }
+                0u8
+            }
+
+            let listen_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig {
+                        command: .Listen,
+                        my_asn: 65000u32,
+                        bgp_id: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]),
+                        hold_time: 90u16,
+                        max_messages: 3u64,
+                        timeout_ms: 5000u32,
+                    }
+                    let count: u64 = run_bgp_listener(listener, cfg)?
+                    assert count == 3u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("[bgp:OPEN]")
+                    assert out.contains("[bgp:KEEPALIVE]")
+                    assert out.contains("[bgp:ESTABLISHED]")
+                    assert out.contains("peer_asn=133350")
+                    assert out.contains("hold=60s")
+                    assert out.contains("keepalive=20s")
+                    assert out.contains("[bgp:UPDATE]")
+                    assert out.contains("203.0.113.0/24")
+                    assert out.contains("RT:133350:7")
+                }
+            }
+            let _ = peer.join()?
+            listen_res?
+        }
+    }
+}
+
+test "bgpcli enforces --max-buffer overflow guard, --max-vrps cap, RTR ErrorReport, and --add-path --rfc7606" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. --add-path + --rfc7606 TreatAsWithdrawAddPath preserves 32-bit Path IDs
+        let bad_ap: net.bgp.AddPathUpdate = net.bgp.AddPathUpdate {
+            withdrawn: [net.bgp.AddPathPrefix { path_id: 7u32, prefix: net.bgp.Prefix.v4(192u8, 0u8, 2u8, 0u8, 24u8) }],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32] }]),
+                .Unknown { flags: 0xc0u8, code: 8u8, data: [1u8, 2u8, 3u8] },
+            ],
+            nlri: [net.bgp.AddPathPrefix { path_id: 42u32, prefix: net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8) }],
+        }
+        let bad_ap_hex: str = std.enc.hex_str(net.bgp.encode_add_path_update(bad_ap, true)?.view_of())
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", "--add-path", "--rfc7606", bad_ap_hex])
+            assert rc == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("rfc7606=treat-as-withdraw-add-path")
+            assert txt.contains("192.0.2.0/24[path=7]")
+            assert txt.contains("203.0.113.0/24[path=42]")
+        }
+
+        // 2. --max-buffer overflow guard in live BMP collector
+        let bmp_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move bmp_listener)
+        let bmp_port: u16 = std.sys.Net.local_port(bmp_listener)?
+        let init_wire: Vec<u8> = net.bgp.encode_bmp(.Initiation([
+            net.bgp.BmpTlv { kind: 1u16, value: std.bytes.of_str("very-long-bmp-system-description-exceeding-buffer") },
+        ]))?
+        scope {
+            let sender = fork {
+                let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(bmp_port), .None) catch { e => fail Error.Io("${e}") }
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, init_wire.view_of()) catch { e => fail Error.Io("${e}") }
+                0u8
+            }
+            provide { std.sys.Stdio.Capture } {
+                let cfg: CliConfig = CliConfig { command: .Bmp, max_messages: 1u64, max_buffer: 16u64, timeout_ms: 5000u32 }
+                let r = try run_bmp_collector(bmp_listener, cfg)
+                assert r is .Err(.Bgp(.BufferOverflow))
+            }
+            let _ = sender.join()?
+        }
+
+        // 3. RPKI ErrorReport returns EXIT_NETWORK & --max-vrps truncates cleanly
+        let err_wire: Vec<u8> = net.bgp.encode_rtr(.ErrorReport {
+            version: net.bgp.RTR_VERSION_1,
+            error_code: 2u16,
+            erroneous_pdu: [],
+            error_text: "cache warming up",
+        })?
+        let two_vrp_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        two_vrp_buf.push_bytes(net.bgp.encode_rtr(.CacheResponse { version: net.bgp.RTR_VERSION_1, session_id: 7u16 })?.view_of())
+        two_vrp_buf.push_bytes(net.bgp.encode_rtr(.Ipv4Prefix {
+            version: net.bgp.RTR_VERSION_1, announce: true, prefix_len: 24u8, max_len: 24u8,
+            addr: std.sys.Ipv4Addr.from_octets([198, 51, 100, 0]), asn: 65001u32,
+        })?.view_of())
+        two_vrp_buf.push_bytes(net.bgp.encode_rtr(.Ipv4Prefix {
+            version: net.bgp.RTR_VERSION_1, announce: true, prefix_len: 24u8, max_len: 24u8,
+            addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 0]), asn: 65002u32,
+        })?.view_of())
+        two_vrp_buf.push_bytes(net.bgp.encode_rtr(.EndOfData {
+            version: net.bgp.RTR_VERSION_1, session_id: 7u16, serial: 5u32,
+            refresh_interval: 3600u32, retry_interval: 600u32, expire_interval: 7200u32,
+        })?.view_of())
+        let two_vrp_wire: Vec<u8> = std.bytes.Bytes.into_vec(move two_vrp_buf)
+
+        let rtr_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move rtr_listener)
+        let rtr_port: u16 = std.sys.Net.local_port(rtr_listener)?
+        let rtr_target: str = "127.0.0.1:${rtr_port}"
+
+        scope {
+            let server = fork {
+                // Conn 1: ErrorReport
+                {
+                    let c1: std.os.Fd = std.sys.Net.accept(rtr_listener) catch { e => fail Error.Io("${e}") }
+                    defer std.sys.Net.close_quiet(move c1)
+                    let rx1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+                    let _ = std.sys.Net.recv_upto(c1, mut rx1, 64) catch { e => fail Error.Io("${e}") }
+                    std.sys.Net.send(c1, err_wire.view_of()) catch { e => fail Error.Io("${e}") }
+                }
+
+                // Conn 2: 2 VRPs (client caps at --max-vrps 1)
+                {
+                    let c2: std.os.Fd = std.sys.Net.accept(rtr_listener) catch { e => fail Error.Io("${e}") }
+                    defer std.sys.Net.close_quiet(move c2)
+                    let rx2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+                    let _ = std.sys.Net.recv_upto(c2, mut rx2, 64) catch { e => fail Error.Io("${e}") }
+                    std.sys.Net.send(c2, two_vrp_wire.view_of()) catch { e => fail Error.Io("${e}") }
+                }
+                0u8
+            }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let rc_err: u8 = run_cli(["rpki", rtr_target.clone(), "--timeout-ms", "5000"])
+                    assert rc_err == EXIT_NETWORK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert txt.contains("Error-Report: code=2 (no-data-available): cache warming up")
+                }
+                provide { std.sys.Stdio.Capture } {
+                    let rc_cap: u8 = run_cli(["rpki", rtr_target.clone(), "--max-vrps", "1", "--timeout-ms", "5000"])
+                    assert rc_cap == EXIT_OK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert txt.contains("vrps=1")
+                    assert txt.contains("[truncated]")
+                    assert txt.contains("198.51.100.0/24")
+                }
+            }
+            let _ = server.join()?
+            client_res?
+        }
+    }
+}

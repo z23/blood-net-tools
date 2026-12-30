@@ -3,17 +3,7 @@ Package {
     entry: "bgpcli.main"
     src: "."
     caps: [.Stdio, .Env, .Net, .Clock]
-    test_caps: [.Stdio, .Env, .Net, .Clock, .Scheduler]
     deps: [
-        Dep {
-            name: "net.bgp"
-            source: .Git {
-                url: "https://github.com/z23/blood-net.git"
-                tag: "v0.6.0"
-                path: "pkg/bgp"
-            }
-            caps: []
-        }
-        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+        Dep { name: "tool.bgpcli", source: .Path { path: "../../pkg/bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock] }
     ]
 }

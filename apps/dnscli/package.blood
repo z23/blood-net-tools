@@ -3,17 +3,7 @@ Package {
     entry: "dnscli.main"
     src: "."
     caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
-    test_caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Scheduler]
     deps: [
-        Dep {
-            name: "net.dns"
-            source: .Git {
-                url: "https://github.com/z23/blood-net.git"
-                tag: "v0.6.0"
-                path: "pkg/dns"
-            }
-            caps: [.Net, .Random]
-        }
-        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+        Dep { name: "tool.dnscli", source: .Path { path: "../../pkg/dnscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
     ]
 }

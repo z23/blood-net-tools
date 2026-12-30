@@ -1,0 +1,228 @@
+/// Live UDP and RFC 6587 TCP Syslog collectors with `net.syslog.Filter` matching.
+namespace tool.syslogcli
+
+/// Builds a `net.syslog.Filter` from CLI filter options.
+pub fn build_filter(config: CliConfig) -> net.syslog.Filter {
+    let facilities: Vec<net.syslog.Facility> = config.filter_facilities.clone()
+    if config.filter_facility is .Some(fac) {
+        let present: bool = for i in 0..facilities.len() {
+            if facilities[i] == fac { break true }
+        } else {
+            false
+        }
+        if !present { facilities.push(fac) }
+    }
+    net.syslog.Filter {
+        max_severity: config.min_severity,
+        facilities,
+        hostname_contains: config.filter_host.clone(),
+        app_name: config.filter_app.clone(),
+        msg_contains: config.contains_filter.clone(),
+    }
+}
+
+/// Evaluates `net.syslog.Filter.matches` plus optional `--sd-id` structured-data matching.
+pub fn matches_filters(config: CliConfig, filter: net.syslog.Filter, msg: net.syslog.Message) -> bool {
+    if !filter.matches(msg) { return false }
+    if config.filter_sd_id is .Some(sd_id) {
+        if msg.find_sd_element(sd_id) is .None { return false }
+    }
+    true
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io("poll: ${e}") }
+    let reg = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg is .Err(e) {
+        let _c = try std.sys.Poll.close(mut poller)
+        fail .Io("poll reg: ${e}")
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let timeout_opt: Option<u64> = if timeout_ms > 0u32 { .Some(timeout_ms.to_u64() * 1_000_000) } else { .None }
+    let w = try std.sys.Poll.wait(mut poller, mut evs, timeout_opt)
+    std.sys.Poll.close(mut poller) catch { e => fail .Io("poll close: ${e}") }
+    match w { .Ok(n) => n > 0, .Err(e) => fail .Io("poll wait: ${e}") }
+}
+
+/// Receives and filters Syslog datagrams on an already-bound UDP socket.
+pub fn run_syslog_collector(
+    fd: std.os.Fd,
+    config: CliConfig,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io("nonblock: ${e}") }
+    let filter: net.syslog.Filter = build_filter(config)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let handled: u64 = 0
+    while config.max_messages == 0u64 || handled < config.max_messages {
+        if !wait_readable(fd.borrow(), config.timeout_ms)? { break }
+        rx.clear()
+        let info_opt: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut rx, 65535)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => fail .Io("recv: ${e}"),
+        }
+        let .Some(info) = info_opt else { continue }
+        let line: str = std.text.from_utf8_slice(rx.view_of()) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("warn: non-UTF-8 syslog datagram from ${info.addr.text()}")
+                continue
+            }
+        }
+        let trimmed: str = line.trim_end()
+        let msg: net.syslog.Message = net.syslog.decode_auto(trimmed) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: malformed syslog from ${info.addr.text()}: ${e}")
+                continue
+            }
+        }
+        if !matches_filters(config, filter, msg) { continue }
+
+        let wire_raw: [u8] = trimmed
+        let ev: SyslogEventOut = message_to_event("recv", info.addr.text(), msg, wire_raw, config)
+        emit_event(ev, config.output_format)
+        handled += 1
+    }
+    handled
+}
+
+priv fn wire_bytes_for_tcp_display(
+    msg: net.syslog.Message,
+    config: CliConfig,
+) -> Vec<u8> needs { std.sys.Stdio } {
+    if !config.show_hex { return [] }
+    let s: str = if msg.version == 0u8 {
+        net.syslog.encode_rfc3164(msg) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: could not re-encode RFC 3164 wire hex: ${e}")
+                net.syslog.encode_rfc5424(msg)
+            }
+        }
+    } else {
+        net.syslog.encode_rfc5424(msg)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out.into_vec()
+}
+
+@derive(Copy)
+priv struct TcpConnResult {
+    handled: u64,
+    timed_out: bool,
+}
+
+priv fn handle_tcp_connection(
+    move conn: std.os.Fd,
+    conn_id: u64,
+    config: CliConfig,
+    filter: net.syslog.Filter,
+    already_handled: u64,
+) -> TcpConnResult needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.set_nonblocking(conn, true) catch { e => fail .Io("tcp nonblock: ${e}") }
+
+    let stream: net.syslog.Stream = net.syslog.Stream.with_limits(config.max_frame, config.max_buffer) catch {
+        e => fail .Syslog(e)
+    }
+    let peer: str = "tcp#${conn_id}"
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let handled: u64 = already_handled
+    let timed_out: bool = false
+
+    while config.max_messages == 0u64 || handled < config.max_messages {
+        let avail: u64 = stream.remaining_capacity()
+        if avail == 0u64 {
+            std.sys.Stdio.eprintln("warn: tcp syslog buffer overflow from ${peer}")
+            break
+        }
+        if !wait_readable(conn.borrow(), config.timeout_ms)? {
+            timed_out = true
+            break
+        }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        rx.clear()
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(conn, mut rx, want)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => {
+                std.sys.Stdio.eprintln("warn: tcp recv failed from ${peer}: ${e}")
+                return TcpConnResult { handled, timed_out: false }
+            },
+        }
+        let .Some(n) = n_opt else { continue }
+        if n == 0u64 {
+            if stream.buffered_len() > 0u64 {
+                std.sys.Stdio.eprintln("warn: truncated syslog frame on EOF from ${peer}")
+            }
+            break
+        }
+        let push_res = try stream.push_checked(rx.view_of())
+        if push_res is .Err(e) {
+            std.sys.Stdio.eprintln("warn: tcp syslog stream error from ${peer}: ${e}")
+            break
+        }
+        let stream_failed: bool = false
+        while config.max_messages == 0u64 || handled < config.max_messages {
+            let msg_opt: Option<net.syslog.Message> = stream.next_message() catch {
+                e => {
+                    std.sys.Stdio.eprintln("warn: malformed tcp syslog frame from ${peer}: ${e}")
+                    stream_failed = true
+                    break
+                }
+            }
+            let .Some(msg) = msg_opt else { break }
+            if !matches_filters(config, filter, msg) { continue }
+            let wire: Vec<u8> = wire_bytes_for_tcp_display(msg, config)
+            let ev: SyslogEventOut = message_to_event("recv", peer, msg, wire.view_of(), config)
+            emit_event(ev, config.output_format)
+            handled += 1
+        }
+        if stream_failed { break }
+    }
+    TcpConnResult { handled, timed_out }
+}
+
+/// Accepts RFC 6587 TCP Syslog connections on `listener`, streams framed messages through
+/// `net.syslog.Stream.with_limits`, applies `net.syslog.Filter`, and emits text or NDJSON.
+pub fn run_syslog_tcp_collector(
+    listener: std.os.Fd,
+    config: CliConfig,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error } {
+    let _check: net.syslog.Stream = net.syslog.Stream.with_limits(config.max_frame, config.max_buffer) catch {
+        e => fail .Syslog(e)
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail .Io("tcp listen nonblock: ${e}") }
+
+    let tcp_cfg: CliConfig = config
+    tcp_cfg.transport = .Tcp
+    let filter: net.syslog.Filter = build_filter(tcp_cfg)
+    let handled: u64 = 0
+    let conn_id: u64 = 0
+
+    while tcp_cfg.max_messages == 0u64 || handled < tcp_cfg.max_messages {
+        if !wait_readable(listener.borrow(), tcp_cfg.timeout_ms)? { break }
+        let conn_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => fail .Io("accept: ${e}"),
+        }
+        match move conn_opt {
+            .Some(conn) => {
+                conn_id += 1
+                let res: TcpConnResult = handle_tcp_connection(move conn, conn_id, tcp_cfg, filter, handled)?
+                handled = res.handled
+                if res.timed_out { break }
+            },
+            .None => continue,
+        }
+    }
+    handled
+}

@@ -4,28 +4,28 @@ Lock {
       name: "grpc"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:768081c0e7d50554f80a72715875301cf0bf069ff87eeabae34341aa5988ab47"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:ddb8b5f62445924084818baf150685163cdc772eada8e84ae10a8cdfbbe15606"
       path: "pkg/grpc"
-      deps: ["http", "proto"]
+      deps: ["http", "proto", "tls"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7b44134901587554e30a2448af4589fe8e8bf7d1c7ee732c5e4f19dc48d4404c"
       path: "pkg/html"
     }
     LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:3b9ff866b1360c009a7e267d965ff1ec76434ab76fa3a07d026cbb3b4ef9ee95"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f5ffc6d8b65db77945d09d02f06f6831aa0c194062d2b468979c3ae94b0bf827"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -34,8 +34,8 @@ Lock {
       name: "net.bfd"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
       hash: "blake3:95e77aa3a811255f1fcbdf18312e5e70bd58665085a8fc4a870b8cc53a5a2167"
       path: "pkg/bfd"
       caps: [.Net]
@@ -44,18 +44,18 @@ Lock {
       name: "net.bgp"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:0983f176615ae79ebc3b80c2d7495009149cd882da1df405f41546706b3ecc95"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:210c5367abc109f7b9a22604a8b40d235b47c541974327b2aac0210ba3abc910"
       path: "pkg/bgp"
     }
     LockedDep {
       name: "net.cli"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:94f2ea0f6c5f995deca33447bd608098db83d292a1f4d322b3f40b27eff0fc89"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:923591ce66d7c838bb4f46fe094526b4afc56c3918a5acd6f5c1302953b0d1ca"
       path: "pkg/cli"
       deps: ["pty", "regex"]
       caps: [.Clock]
@@ -65,9 +65,9 @@ Lock {
       name: "net.dhcp"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:0b1076ce274c340f1d6025ab46162e8e5b9933531d2323fd660034a338039f8a"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:dcf28298961551f063cf9c204afd864a10554b57020286d126bffed1f0abb180"
       path: "pkg/dhcp"
       caps: [.Net, .Random]
     }
@@ -75,9 +75,9 @@ Lock {
       name: "net.dns"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:c13cd71c469f0d646b34cfe66d4d7a0dbd50a158a4fde9a1b6053635784b1b4e"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:a34d116e15bec4722c42c0d655956800ef642ad2e24b1c84f153d51b68e31b1a"
       path: "pkg/dns"
       caps: [.Net, .Random]
     }
@@ -85,29 +85,29 @@ Lock {
       name: "net.gnmi"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:686ed15cec95554c4367d58fbe94154eb8f0ad82a6007f196c26886ac0b5ae48"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:78cb1d99c8f8bc172ffc5042a970734d857d374f721d50ce678a65240ce5d69f"
       path: "pkg/gnmi"
-      deps: ["grpc", "proto"]
+      deps: ["grpc", "proto", "tls"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
       name: "net.ipfix"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:7edaae78de8e056b5ec2dfb69cff473146a377e41032de5cd46db020eba39fa5"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:93415fbbd72529fad556d5865a8cf30e8e1b2b0876a49e3dcbc078578325caa5"
       path: "pkg/ipfix"
     }
     LockedDep {
       name: "net.netconf"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:019eebdf0d5eed84a42e3f9ede9c8af0d1472b025463dcfecfe5c2b1d12a63b0"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:2b220a791fb5d31f22bd6ba5f510341ba076b28dd19c977cd4c46d9e6fb8f175"
       path: "pkg/netconf"
       deps: ["xml"]
       caps: [.Process]
@@ -116,8 +116,8 @@ Lock {
       name: "net.netlink"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
       hash: "blake3:e66bf91f4fde3f350578635715b47a7d14196019b2b70e989746d29e35a74de2"
       path: "pkg/netlink"
       allow_ffi: true
@@ -126,8 +126,8 @@ Lock {
       name: "net.radius"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
       hash: "blake3:914b2be136e2c16372ba22986582122041ec431644dedc27839ec71ff2b78cd8"
       path: "pkg/radius"
       caps: [.Net, .Random]
@@ -136,9 +136,9 @@ Lock {
       name: "net.restconf"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:5640cddc22d6e892dc59d46713daf63ecc49b1f36b77258dbad2b339f2495d2b"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:19850eab229b59a039a14ab8520f67a334ce0f1adcab31ee585ab1a20cca7e73"
       path: "pkg/restconf"
       deps: ["http", "xml"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -147,8 +147,8 @@ Lock {
       name: "net.sflow"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
       hash: "blake3:fffbb482be23eedcb7270195645f0583b16476a082c1cf55989d80304572f653"
       path: "pkg/sflow"
     }
@@ -156,8 +156,8 @@ Lock {
       name: "net.snmp"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
       hash: "blake3:99647e5eb2be316349f8496744cf323deadf43222d68c8daf1f370f7788a84d0"
       path: "pkg/snmp"
       caps: [.Net, .Random]
@@ -166,9 +166,9 @@ Lock {
       name: "net.syslog"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:9a2796e590cf9f923a0758228b0db44c0758e15962ca02f791fc43ed52335db7"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:0daa9bfac92006a22a9dd778c2d03837476a803fe1409902679e5553fa17a450"
       path: "pkg/syslog"
       caps: [.Net]
     }
@@ -176,9 +176,9 @@ Lock {
       name: "net.tacacs"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.6.0"
-      commit: "a3af93cca2a6b2c2597bee7ce343439f12be232d"
-      hash: "blake3:c2beb8f0de2587afb3ffdc433deb084b7da926796c9a74dd72378ed0560ba66f"
+      ref: "refs/tags/v0.8.0"
+      commit: "835bc1cbb126d92183c61a129241337784fdfecd"
+      hash: "blake3:41241035b7654a6cccca01ae08e20234c78efac81435980310ec15bb61e20f11"
       path: "pkg/tacacs"
       caps: [.Net, .Random]
     }
@@ -186,18 +186,18 @@ Lock {
       name: "proto"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:ec061b2fa95699e662451259f0102f0d1554c05b6800c08de4d7a5ea1469e0d4"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:67f43365fab57ade6b299b227febc6d7e7e2b46dcf515e442e8980c88d8162cd"
       path: "pkg/proto"
     }
     LockedDep {
       name: "pty"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:27e90d5392c16b1be589dd2ece2f2ae52931b243b557d86c0d66fafeb83fca25"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f3591d5776612f440566680ff7c0b8040a167819b6704875838a60a6f6ab90dd"
       path: "pkg/pty"
       allow_ffi: true
     }
@@ -205,17 +205,17 @@ Lock {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e403bb44039226f861fe18384b2f20dc3f049853fe9547b1a1c4ae54596886c"
       path: "pkg/regex"
     }
     LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54"
       path: "pkg/schedule"
       caps: [.Clock]
     }
@@ -223,18 +223,30 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.awslc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:98b8932e6a95c2ff68dc594a4225324963a6cd4fb8377d0703b2c62691bff8a5"
+      path: "pkg/tls/awslc"
+      deps: ["tls"]
+      caps: [.Fs, .Random]
+      allow_ffi: true
     }
     LockedDep {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
@@ -243,9 +255,9 @@ Lock {
       name: "xml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:d58d0c2b36e1df8e3498c151b0ec8464c39fba5f8e1ee25e1fbb2860a5a1f815"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:3b506fbfcd628df1b25dc3dc103d4e9fce9713cfde75a7734928b69f1f9c1637"
       path: "pkg/xml"
     }
   ]

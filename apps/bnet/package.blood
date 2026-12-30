@@ -6,25 +6,27 @@ Package {
     caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler]
     test_caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler]
     deps: [
-        Dep { name: "radcli", source: .Path { path: "../radcli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
-        Dep { name: "dhcpcli", source: .Path { path: "../dhcpcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
-        Dep { name: "taccli", source: .Path { path: "../taccli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
-        Dep { name: "sshcli", source: .Path { path: "../sshcli" }, caps: [.Stdio, .Env, .Fs, .Clock], allow_ffi: true }
-        Dep { name: "nccli", source: .Path { path: "../nccli" }, caps: [.Stdio, .Env, .Fs, .Process, .Clock] }
-        Dep { name: "rccli", source: .Path { path: "../rccli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler] }
-        Dep { name: "gnmicli", source: .Path { path: "../gnmicli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler] }
-        Dep { name: "snmpcli", source: .Path { path: "../snmpcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
-        Dep { name: "dnscli", source: .Path { path: "../dnscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
-        Dep { name: "bgpcli", source: .Path { path: "../bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock] }
-        Dep { name: "bfdcli", source: .Path { path: "../bfdcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
-        Dep { name: "flowcli", source: .Path { path: "../flowcli" }, caps: [.Stdio, .Net, .Env, .Clock, .Random] }
-        Dep { name: "sflowcli", source: .Path { path: "../sflowcli" }, caps: [.Stdio, .Net, .Env] }
-        Dep { name: "syslogcli", source: .Path { path: "../syslogcli" }, caps: [.Stdio, .Net, .Env] }
-        Dep { name: "nlcli", source: .Path { path: "../nlcli" }, caps: [.Stdio, .Env], allow_ffi: true }
+        Dep { name: "tool.radcli", source: .Path { path: "../../pkg/radcli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
+        Dep { name: "tool.dhcpcli", source: .Path { path: "../../pkg/dhcpcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.taccli", source: .Path { path: "../../pkg/taccli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.sshcli", source: .Path { path: "../../pkg/sshcli" }, caps: [.Stdio, .Env, .Fs, .Clock], allow_ffi: true }
+        Dep { name: "tool.nccli", source: .Path { path: "../../pkg/nccli" }, caps: [.Stdio, .Env, .Fs, .Process, .Clock] }
+        Dep { name: "tool.rccli", source: .Path { path: "../../pkg/rccli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler] }
+        Dep { name: "tool.gnmicli", source: .Path { path: "../../pkg/gnmicli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler] }
+        Dep { name: "tool.snmpcli", source: .Path { path: "../../pkg/snmpcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.dnscli", source: .Path { path: "../../pkg/dnscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
+        Dep { name: "tool.bgpcli", source: .Path { path: "../../pkg/bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock] }
+        Dep { name: "tool.bfdcli", source: .Path { path: "../../pkg/bfdcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.flowcli", source: .Path { path: "../../pkg/flowcli" }, caps: [.Stdio, .Net, .Env, .Clock, .Random] }
+        Dep { name: "tool.sflowcli", source: .Path { path: "../../pkg/sflowcli" }, caps: [.Stdio, .Net, .Env] }
+        Dep { name: "tool.syslogcli", source: .Path { path: "../../pkg/syslogcli" }, caps: [.Stdio, .Net, .Env] }
+        Dep { name: "tool.nlcli", source: .Path { path: "../../pkg/nlcli" }, caps: [.Stdio, .Env], allow_ffi: true }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep {
             name: "net.netlink"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.6.0", path: "pkg/netlink" }
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.8.0", path: "pkg/netlink" }
             allow_ffi: true
         }
     ]

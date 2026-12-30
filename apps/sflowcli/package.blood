@@ -1,14 +1,9 @@
-/// sFlow v5 UDP collector and datagram decoder CLI (`sflowcli`).
 Package {
     name: "sflowcli"
+    entry: "sflowcli.main"
     src: "."
-    entry: "main.blood"
     caps: [.Stdio, .Net, .Env]
-    test_caps: [.Stdio, .Net, .Env, .Scheduler]
     deps: [
-        Dep {
-            name: "net.sflow"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.6.0", path: "pkg/sflow" }
-        },
+        Dep { name: "tool.sflowcli", source: .Path { path: "../../pkg/sflowcli" }, caps: [.Stdio, .Net, .Env] }
     ]
 }

@@ -1,6 +1,6 @@
 # blood-net-tools
 
-ISP & network operations CLI suite built in [Blood](https://github.com/anomalyco/blood) on top of [`z23/blood-net@v0.6.0`](https://github.com/z23/blood-net) ([docs](https://net-tools.bloodpkgs.org/) &middot; [libraries](https://net.bloodpkgs.org/)).
+ISP & network operations CLI suite built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`) on top of [`z23/blood-net@v0.8.0`](https://github.com/z23/blood-net) ([docs](https://net-tools.bloodpkgs.org/) &middot; [libraries](https://net.bloodpkgs.org/)).
 
 Designed for network engineers who want crisp one-liners for day-to-day triage alongside deep wire-level visibility (`--dry-run`, `--hex`, `--json`, raw protocol overrides, env-var secrets, built-in reference catalogs, and script-friendly exit codes).
 
@@ -56,7 +56,7 @@ bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434
 - **Safe previewing:** Active/mutating tools support `--dry-run` (build/encode/sign and inspect the exact frame or command without touching live gear).
 - **Wire-level inspection:** `--hex` prints raw wire bytes and `--json` emits clean JSON / NDJSON for `jq` pipelines.
 - **Built-in reference catalogs:** `radcli dict [--dict <file>]`, `dhcpcli options`, `snmpcli mibs`, `sshcli profiles`, `flowcli fields` (all accept an optional substring filter).
-- **Zero `std.Unsafe` & strict lint:** Every app passes `blood check`, `blood lint` (`0 findings`), and `blood test` (84/84 tests) across Linux and macOS.
+- **Zero `std.Unsafe` & strict lint:** Every app passes `blood check`, `blood lint --dead` (`0 findings`), and `blood test` (94/94 tests) across Linux and macOS. `rccli`, `gnmicli`, and `bnet` wire pinned AWS-LC TLS 1.3 (`tls.awslc.Live`) at their binary roots while their `pkg/*` tool libraries stay pure Blood over `tls.Tls`.
 
 ## Building & Installing
 

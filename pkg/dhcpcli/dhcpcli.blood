@@ -1,0 +1,61 @@
+/// Entrypoint for `dhcpcli`: wires `std.sys.Host` and `net.dhcp.Dhcp.Live` around `run_cli`.
+namespace tool.dhcpcli
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => fail .Io("stdout write failed: ${kind}")
+    }
+}
+
+/// Testable CLI driver accepting explicit `args` and returning the process exit code.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, net.dhcp.Dhcp } {
+    let config: CliConfig = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln(format_error(e))
+            return error_exit_code(e)
+        }
+    }
+
+    if config.command is .Help {
+        write_stdout(render_help()) catch {
+            e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE }
+        }
+        return EXIT_OK
+    }
+
+    if config.command is .Options {
+        write_stdout(render_options_catalog(config.options_filter)) catch {
+            e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE }
+        }
+        return EXIT_OK
+    }
+
+    let report: ExchangeReport = execute(config) catch {
+        e => {
+            std.sys.Stdio.eprintln(format_error(e))
+            return error_exit_code(e)
+        }
+    }
+
+    let rendered: str = match config.output_format {
+        .Text => render_report_text(report, config.show_request),
+        .Json => render_report_json(report),
+    }
+
+    write_stdout(rendered) catch {
+        e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE }
+    }
+
+    if report.ok { EXIT_OK } else { EXIT_NEGATIVE }
+}
+
+/// Live entrypoint wiring `net.dhcp.Dhcp.Live` around [[run_cli]] (used by `main` and `bnet`).
+pub fn run_live(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    provide { net.dhcp.Dhcp.Live } {
+        run_cli(args)
+    }
+}
