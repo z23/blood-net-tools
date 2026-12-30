@@ -2,7 +2,7 @@
 namespace bnet
 
 test "bnet prints help, version, and JSON tool catalog covering all 15 tools" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.Disabled, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
         provide { std.sys.Stdio.Capture } {
             assert run_cli(["--help"]) == EXIT_OK
             let help_txt: str = std.sys.Stdio.Capture.stdout_text()?
@@ -27,7 +27,7 @@ test "bnet prints help, version, and JSON tool catalog covering all 15 tools" {
 }
 
 test "bnet dispatches across all 15 protocol tools, aliases, and shortcut subcommands" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.Disabled, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
         provide { std.sys.Stdio.Capture } {
         // AAA & Access
         assert run_cli(["rad", "coa", "198.51.100.1:1700", "--session-id", "00001234", "--preset", "asr9k-logoff", "--dry-run"]) == 0
@@ -111,7 +111,7 @@ test "every tool_catalog command and alias appears in render_help and dispatches
     let seen_cmds: Vec<str> = []
     let seen_bins: Vec<str> = []
 
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.Disabled, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
         provide { std.sys.Stdio.Capture } {
             for i in 0..tools.len() {
                 let t: ToolInfo = tools[i]

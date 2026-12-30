@@ -1,0 +1,726 @@
+/// Unit, dry-run, offline wire decode, resolv.conf, AXFR/IXFR, and live UDP/TCP TSIG integration tests for `dnscli`.
+namespace tool.dnscli
+
+priv fn serve_fake_dns(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..2u64 {
+        buf.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buf, 4096) catch { e => fail .Io("${e}") }
+        let req: net.dns.Message = net.dns.decode_message(buf.view_of()) catch { e => fail .Dns(e) }
+        let q: net.dns.Question = req.questions[0]
+        let answers: Vec<net.dns.Record> = match q.qtype {
+            .A => [net.dns.Record { name: q.name.clone(), rtype: .A, ttl: 300u32, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])) }],
+            .Ptr => [net.dns.Record { name: q.name.clone(), rtype: .Ptr, ttl: 600u32, rdata: .Ptr("bng-syd01.isp.example") }],
+            _ => [],
+        }
+        let resp: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, recursion_desired: true, recursion_available: true, rcode: .NoError },
+            questions: req.questions,
+            answers,
+        }
+        let wire: Vec<u8> = net.dns.encode_message(resp) catch { e => fail .Dns(e) }
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("${e}") }
+    }
+    0u8
+}
+
+test "dnscli handles dry-run hex, offline wire decode, live A query, and live IPv4 PTR" {
+    provide { std.sys.Host, net.dns.Dns.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+        let srv_arg: str = "@127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_fake_dns(fd)? }
+            let client_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    // 1. Live A query (--short)
+                    let rc1: u8 = run_cli([srv_arg.clone(), "bng-syd01.isp.example", "A", "--short"])
+                    assert rc1 == EXIT_OK
+                    assert std.sys.Stdio.Capture.stdout_text()? == "198.51.100.10\n"
+
+                    // 2. Live PTR auto-reversal + JSON
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc2: u8 = run_cli(["ptr", srv_arg.clone(), "198.51.100.10", "--json"])
+                    assert rc2 == EXIT_OK
+                    let ptr_txt: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert ptr_txt.contains("10.100.51.198.in-addr.arpa")
+                    assert ptr_txt.contains("bng-syd01.isp.example")
+
+                    // 3. Dry-run hex -> offline decode roundtrip
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc3: u8 = run_cli(["@1.1.1.1", "example.com", "AAAA", "--dry-run", "--hex", "--json"])
+                    assert rc3 == EXIT_OK
+                    let dry_txt: str = std.sys.Stdio.Capture.stdout_text()?
+                    let dec_res = try std.json.decode<DnsReport>(dry_txt)
+                    assert dec_res is .Ok(rep) && rep.request_hex is .Some(_)
+                }
+            }
+            let _ = srv.join()?
+            client_res?
+        }
+    }
+}
+
+priv fn serve_one_udp_a(fd: std.os.Fd, ip: std.sys.Ipv4Addr) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buf, 4096) catch { e => fail .Io("${e}") }
+    let req: net.dns.Message = net.dns.decode_message(buf.view_of()) catch { e => fail .Dns(e) }
+    let q: net.dns.Question = req.questions[0]
+    let resp: net.dns.Message = net.dns.Message {
+        header: net.dns.Header { id: req.header.id, is_response: true, recursion_desired: true, recursion_available: true, rcode: .NoError },
+        questions: req.questions,
+        answers: [net.dns.Record { name: q.name.clone(), rtype: .A, ttl: 120u32, rdata: .A(ip) }],
+    }
+    let wire: Vec<u8> = net.dns.encode_message(resp) catch { e => fail .Dns(e) }
+    let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io("${e}") }
+    0u8
+}
+
+test "resolv.conf default resolver picks first nameserver when @server is omitted and falls back to 1.1.1.1" {
+    provide { std.sys.Host, net.dns.Dns.Live, std.tasks.PoolTasks } {
+        // Pure MemFs tests for default /etc/resolv.conf, --resolv-conf IPv4/IPv6, fallback, and explicit override.
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.create_dir("/etc")?
+            std.sys.Fs.create_dir("/custom")?
+            std.sys.write_text("/etc/resolv.conf", "# system resolv\nnameserver 9.9.9.9 # primary\nnameserver 8.8.8.8\n")?
+            let rc1: u8 = run_cli(["example.com", "AAAA", "--dry-run", "--json"])
+            assert rc1 == EXIT_OK
+            let rep1: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep1.server == "9.9.9.9:53"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.write_text("/custom/resolv.conf", "; comment\nnameserver 2606:4700:4700::1111\nnameserver 1.0.0.1\n")?
+            let rc2: u8 = run_cli(["ptr", "--resolv-conf", "/custom/resolv.conf", "1.1.1.1", "--dry-run", "--json"])
+            assert rc2 == EXIT_OK
+            let rep2: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep2.server == "[2606:4700:4700::1111]:53"
+            assert rep2.qname == "1.1.1.1.in-addr.arpa"
+
+            // Missing resolv.conf falls back to 1.1.1.1:53
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc3: u8 = run_cli(["--resolv-conf", "/does/not/exist.conf", "example.com", "A", "--dry-run", "--json"])
+            assert rc3 == EXIT_OK
+            let rep3: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep3.server == "1.1.1.1:53"
+
+            // Empty/comments-only resolv.conf falls back to 1.1.1.1:53
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.write_text("/custom/empty.conf", "# no nameservers here\nsearch example.net\n")?
+            let rc4: u8 = run_cli(["--resolv-conf", "/custom/empty.conf", "example.com", "A", "--dry-run", "--json"])
+            assert rc4 == EXIT_OK
+            let rep4: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep4.server == "1.1.1.1:53"
+
+            // Explicit @server overrides --resolv-conf
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc5: u8 = run_cli(["@8.8.4.4", "--resolv-conf", "/custom/resolv.conf", "example.com", "A", "--dry-run", "--json"])
+            assert rc5 == EXIT_OK
+            let rep5: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep5.server == "8.8.4.4:53"
+        }
+
+        // Live loopback UDP query driven solely by --resolv-conf + --port (no @server!)
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+
+        scope {
+            let srv = fork { serve_one_udp_a(fd, std.sys.Ipv4Addr.from_octets([203, 0, 113, 99]))? }
+            let cli_res = try {
+                provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                    std.sys.Fs.create_dir("/loopback") catch { e => fail Error.Io("${e}") }
+                    std.sys.write_text("/loopback/resolv.conf", "nameserver 127.0.0.1\n") catch { e => fail Error.Io("${e}") }
+                    let rc: u8 = run_cli([
+                        "--resolv-conf", "/loopback/resolv.conf",
+                        "--port", "${port}",
+                        "auto.isp.example", "A", "--short",
+                    ])
+                    assert rc == EXIT_OK
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    assert out == "203.0.113.99\n"
+                }
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+    }
+}
+
+test "decode formats v0.6.0 RR types, DNSKEY key_tag, SVCB/HTTPS params, EDNS0 OPT options, and extended RCODEs" {
+    // Verify parsing & labeling of all v0.6.0 RecordTypes and RCODEs
+    assert parse_rtype("NAPTR")? == net.dns.RecordType.Naptr && rtype_label(.Naptr) == "NAPTR"
+    assert parse_rtype("SSHFP")? == net.dns.RecordType.Sshfp && rtype_label(.Sshfp) == "SSHFP"
+    assert parse_rtype("NSEC3")? == net.dns.RecordType.Nsec3 && rtype_label(.Nsec3) == "NSEC3"
+    assert parse_rtype("NSEC3PARAM")? == net.dns.RecordType.Nsec3Param && rtype_label(.Nsec3Param) == "NSEC3PARAM"
+    assert parse_rtype("TLSA")? == net.dns.RecordType.Tlsa && rtype_label(.Tlsa) == "TLSA"
+    assert parse_rtype("SVCB")? == net.dns.RecordType.Svcb && rtype_label(.Svcb) == "SVCB"
+    assert parse_rtype("HTTPS")? == net.dns.RecordType.Https && rtype_label(.Https) == "HTTPS"
+    assert parse_rtype("TSIG")? == net.dns.RecordType.Tsig && rtype_label(.Tsig) == "TSIG"
+    assert parse_rtype("IXFR")? == net.dns.RecordType.Ixfr && rtype_label(.Ixfr) == "IXFR"
+    assert parse_rtype("AXFR")? == net.dns.RecordType.Axfr && rtype_label(.Axfr) == "AXFR"
+    assert parse_rtype("CAA")? == net.dns.RecordType.Caa && rtype_label(.Caa) == "CAA"
+
+    assert rcode_label(.BadVers) == "BADVERS"
+    assert rcode_label(.BadKey) == "BADKEY"
+    assert rcode_label(.BadTime) == "BADTIME"
+    assert rcode_label(.BadMode) == "BADMODE"
+    assert rcode_label(.BadName) == "BADNAME"
+    assert rcode_label(.BadAlg) == "BADALG"
+    assert rcode_label(.BadTrunc) == "BADTRUNC"
+    assert rcode_label(.BadCookie) == "BADCOOKIE"
+
+    let key_bytes: Vec<u8> = [0x01, 0x03, 0x01, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]
+    let expected_tag: u16 = net.dns.dnskey_key_tag(257u16, 3u8, 13u8, key_bytes.view_of())
+
+    let edns_data: Vec<u8> = net.dns.encode_edns_options([
+        .ClientSubnet { family: 1, source_prefix_len: 24, scope_prefix_len: 0, address: [198, 51, 100] },
+        .Cookie { client: [1, 2, 3, 4, 5, 6, 7, 8], server: [9, 10, 11, 12, 13, 14, 15, 16] },
+        .TcpKeepalive { timeout_ds: .Some(300) },
+        .Padding(16),
+        .ExtendedError { info_code: 18, extra_text: "prohibited by policy" },
+    ])?
+
+    let v6_hint: [u8; 16] = std.sys.Ipv6Addr.parse("2001:db8::1")?.octets()
+    let v6_vec: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { v6_vec.push(v6_hint[i]) }
+
+    let msg: net.dns.Message = net.dns.Message {
+        header: net.dns.Header { id: 0x4242, is_response: true, authoritative: true, authentic_data: true },
+        questions: [net.dns.Question { name: "example.net", qtype: .Any }],
+        answers: [
+            net.dns.Record {
+                name: "example.net", rtype: .Dnskey, ttl: 3600,
+                rdata: .Dnskey { flags: 257, protocol: 3, algorithm: 13, public_key: key_bytes },
+            },
+            net.dns.Record {
+                name: "example.net", rtype: .Ds, ttl: 3600,
+                rdata: .Ds { key_tag: expected_tag, algorithm: 13, digest_type: 2, digest: [0xde, 0xad, 0xbe, 0xef] },
+            },
+            net.dns.Record {
+                name: "example.net", rtype: .Rrsig, ttl: 3600,
+                rdata: .Rrsig {
+                    type_covered: .A, algorithm: 13, labels: 2, original_ttl: 300,
+                    sig_expiration: 1_800_000_000, sig_inception: 1_760_000_000,
+                    key_tag: expected_tag, signer_name: "example.net", signature: [1, 2, 3, 4, 5, 6],
+                },
+            },
+            net.dns.Record {
+                name: "example.net", rtype: .Nsec, ttl: 300,
+                rdata: .Nsec { next_domain: "www.example.net", types: [.A, .Aaaa, .Rrsig, .Https] },
+            },
+            net.dns.Record {
+                name: "abc.example.net", rtype: .Nsec3, ttl: 300,
+                rdata: .Nsec3 {
+                    hash_alg: 1, flags: 0, iterations: 0,
+                    salt: [0xab, 0xcd], next_hashed: [1, 2, 3, 4, 5, 6, 7, 8],
+                    types: [.A, .Rrsig],
+                },
+            },
+            net.dns.Record {
+                name: "example.net", rtype: .Https, ttl: 300,
+                rdata: .Svcb {
+                    priority: 1, target: ".",
+                    params: [
+                        net.dns.SvcbParam { key: net.dns.SVCB_PARAM_MANDATORY, value: [0, 1, 0, 3] },
+                        net.dns.SvcbParam { key: net.dns.SVCB_PARAM_ALPN, value: [2, 'h', '2', 2, 'h', '3'] },
+                        net.dns.SvcbParam { key: net.dns.SVCB_PARAM_NO_DEFAULT_ALPN, value: [] },
+                        net.dns.SvcbParam { key: net.dns.SVCB_PARAM_PORT, value: [0x01, 0xbb] },
+                        net.dns.SvcbParam { key: net.dns.SVCB_PARAM_IPV4HINT, value: [198, 51, 100, 1] },
+                        net.dns.SvcbParam { key: net.dns.SVCB_PARAM_IPV6HINT, value: v6_vec },
+                    ],
+                },
+            },
+            net.dns.Record {
+                name: "_443._tcp.example.net", rtype: .Tlsa, ttl: 300,
+                rdata: .Tlsa { usage: 3, selector: 1, matching_type: 1, cert_data: [0x11, 0x22, 0x33, 0x44] },
+            },
+            net.dns.Record {
+                name: "bastion.example.net", rtype: .Sshfp, ttl: 300,
+                rdata: .Sshfp { algorithm: 4, fp_type: 2, fingerprint: [0xaa, 0xbb, 0xcc, 0xdd] },
+            },
+            net.dns.Record {
+                name: "sip.example.net", rtype: .Naptr, ttl: 300,
+                rdata: .Naptr {
+                    order: 100, preference: 10, flags: "s", service: "SIP+D2T",
+                    regexp: "", replacement: "_sip._tcp.example.net",
+                },
+            },
+        ],
+        additionals: [
+            net.dns.Record {
+                name: ".", rtype: .Opt, rclass: 1232, ttl: 0,
+                rdata: .Opt { udp_payload_size: 1232, ext_rcode: 0, version: 0, dnssec_ok: true, data: edns_data },
+            },
+        ],
+    }
+
+    let wire: Vec<u8> = net.dns.encode_message(msg)?
+    let wire_hex: str = std.enc.hex_str(wire.view_of())
+
+    provide { std.sys.Host, net.dns.Dns.Live } {
+        provide { std.sys.Stdio.Capture } {
+            let rc: u8 = run_cli(["decode", wire_hex, "--json"])
+            assert rc == EXIT_OK
+            let rep: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep.ok && rep.answers.len() == 9 && rep.additionals.len() == 1
+
+            // DNSKEY includes computed RFC 4034 key tag
+            assert rep.answers[0].rtype == "DNSKEY"
+            assert rep.answers[0].rdata.contains("KSK key_tag=${expected_tag}")
+            // DS
+            assert rep.answers[1].rtype == "DS"
+            assert rep.answers[1].rdata == "${expected_tag} 13 2 DEADBEEF"
+            // RRSIG
+            assert rep.answers[2].rtype == "RRSIG"
+            assert rep.answers[2].rdata.starts_with("A 13 2 300 1800000000 1760000000 ${expected_tag} example.net ")
+            // NSEC
+            assert rep.answers[3].rtype == "NSEC"
+            assert rep.answers[3].rdata == "www.example.net A AAAA RRSIG HTTPS"
+            // NSEC3
+            assert rep.answers[4].rtype == "NSEC3"
+            assert rep.answers[4].rdata.starts_with("1 0 0 ABCD ")
+            assert rep.answers[4].rdata.ends_with(" A RRSIG")
+            // HTTPS / SVCB decoded params
+            assert rep.answers[5].rtype == "HTTPS"
+            assert rep.answers[5].rdata.contains("mandatory=alpn,port")
+            assert rep.answers[5].rdata.contains("alpn=\"h2,h3\"")
+            assert rep.answers[5].rdata.contains("no-default-alpn")
+            assert rep.answers[5].rdata.contains("port=443")
+            assert rep.answers[5].rdata.contains("ipv4hint=198.51.100.1")
+            assert rep.answers[5].rdata.contains("ipv6hint=2001:db8::1")
+            // TLSA
+            assert rep.answers[6].rtype == "TLSA"
+            assert rep.answers[6].rdata == "3 1 1 11223344"
+            // SSHFP
+            assert rep.answers[7].rtype == "SSHFP"
+            assert rep.answers[7].rdata == "4 2 AABBCCDD"
+            // NAPTR
+            assert rep.answers[8].rtype == "NAPTR"
+            assert rep.answers[8].rdata == "100 10 \"s\" \"SIP+D2T\" \"\" _sip._tcp.example.net"
+            // EDNS0 OPT decoded options
+            let opt_s: str = rep.additionals[0].rdata
+            assert opt_s.contains("EDNS0 udp=1232 ver=0 ext_rcode=0 do")
+            assert opt_s.contains("ecs=198.51.100.0/24/0")
+            assert opt_s.contains("cookie=0102030405060708:090a0b0c0d0e0f10")
+            assert opt_s.contains("tcp-keepalive=30.0s")
+            assert opt_s.contains("padding=16")
+            assert opt_s.contains("ede=18(\"prohibited by policy\")")
+
+            // Extended 12-bit RCODE (BADCOOKIE) decodes with non-zero EXIT_RCODE
+            std.sys.Stdio.Capture.clear_stdout()
+            let bc_wire: Vec<u8> = net.dns.encode_message(net.dns.Message {
+                header: net.dns.Header { id: 0x9999, is_response: true, rcode: .BadCookie },
+                questions: [net.dns.Question { name: "cookie.example", qtype: .A }],
+            })?
+            let bc_rc: u8 = run_cli(["decode", std.enc.hex_str(bc_wire.view_of()), "--json"])
+            assert bc_rc == EXIT_RCODE
+            let bc_rep: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert !bc_rep.ok && bc_rep.rcode == .Some("BADCOOKIE")
+        }
+    }
+}
+
+priv fn read_one_tcp_frame(conn: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { Error } {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    while hdr.len() < 2 {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut hdr, 2 - hdr.len()) catch { e => fail .Io("${e}") }
+        if n == 0 { fail .Dns(.ConnectionClosed) }
+    }
+    let qlen: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
+    let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(qlen)
+    while qbuf.len() < qlen {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut qbuf, qlen - qbuf.len()) catch { e => fail .Io("${e}") }
+        if n == 0 { fail .Dns(.ConnectionClosed) }
+    }
+    std.bytes.Bytes.into_vec(move qbuf)
+}
+
+priv fn make_soa(zone: str, serial: u32) -> net.dns.Record {
+    net.dns.Record {
+        name: zone.clone(),
+        rtype: .Soa,
+        ttl: 3600,
+        rdata: .Soa {
+            mname: "ns1.zone.example",
+            rname: "ops.zone.example",
+            serial,
+            refresh: 3600,
+            retry: 600,
+            expire: 86400,
+            minimum: 300,
+        },
+    }
+}
+
+priv fn serve_tcp_axfr_and_ixfr(listener: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    // Connection 1: two-chunk AXFR returning opening SOA + A + AAAA + closing SOA
+    {
+        let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("${e}") }
+        defer std.sys.Net.close_quiet(move conn)
+        let qraw: Vec<u8> = read_one_tcp_frame(conn)?
+        let req: net.dns.Message = net.dns.decode_message(qraw.view_of()) catch { e => fail .Dns(e) }
+        assert req.questions.len() == 1 && (req.questions[0].qtype is .Axfr)
+        let soa: net.dns.Record = make_soa("zone.example", 2026122701u32)
+        let m1: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            questions: req.questions,
+            answers: [
+                soa.clone(),
+                net.dns.Record {
+                    name: "www.zone.example", rtype: .A, ttl: 300,
+                    rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])),
+                },
+            ],
+        }
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::10") catch { _ => fail .Io("bad v6") }
+        let m2: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            answers: [
+                net.dns.Record {
+                    name: "www.zone.example", rtype: .Aaaa, ttl: 300,
+                    rdata: .Aaaa(v6),
+                },
+                soa,
+            ],
+        }
+        let w1: Vec<u8> = net.dns.encode_message(m1) catch { e => fail .Dns(e) }
+        let w2: Vec<u8> = net.dns.encode_message(m2) catch { e => fail .Dns(e) }
+        let f1: Vec<u8> = net.dns.frame_tcp_message(w1.view_of()) catch { e => fail .Dns(e) }
+        let f2: Vec<u8> = net.dns.frame_tcp_message(w2.view_of()) catch { e => fail .Dns(e) }
+        std.sys.Net.send(conn, f1.view_of()) catch { e => fail .Io("${e}") }
+        std.sys.Net.send(conn, f2.view_of()) catch { e => fail .Io("${e}") }
+    }
+
+    // Connection 2: incremental IXFR diff (serial 1 -> 3)
+    {
+        let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("${e}") }
+        defer std.sys.Net.close_quiet(move conn)
+        let qraw: Vec<u8> = read_one_tcp_frame(conn)?
+        let req: net.dns.Message = net.dns.decode_message(qraw.view_of()) catch { e => fail .Dns(e) }
+        assert req.questions.len() == 1 && (req.questions[0].qtype is .Ixfr)
+        assert req.authorities.len() == 1 && (req.authorities[0].rdata is .Soa { serial: 1u32, .. })
+        let resp: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            questions: req.questions,
+            answers: [
+                make_soa("zone.example", 3u32),
+                make_soa("zone.example", 1u32),
+                net.dns.Record {
+                    name: "old.zone.example", rtype: .A, ttl: 60,
+                    rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+                },
+                make_soa("zone.example", 3u32),
+                net.dns.Record {
+                    name: "new.zone.example", rtype: .A, ttl: 60,
+                    rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+                },
+                make_soa("zone.example", 3u32),
+            ],
+        }
+        let rw: Vec<u8> = net.dns.encode_message(resp) catch { e => fail .Dns(e) }
+        let framed: Vec<u8> = net.dns.frame_tcp_message(rw.view_of()) catch { e => fail .Dns(e) }
+        std.sys.Net.send(conn, framed.view_of()) catch { e => fail .Io("${e}") }
+    }
+    0u8
+}
+
+test "live TCP loopback AXFR returns SOA + A + AAAA + closing SOA, IXFR streams diff, and dry-run previews framed queries" {
+    provide { std.sys.Host, net.dns.Dns.Live, std.tasks.PoolTasks } {
+        // 1. Dry-run framed query preview for AXFR and IXFR, plus --serial required check
+        provide { std.sys.Stdio.Capture } {
+            let rc_axfr_dry: u8 = run_cli(["axfr", "@127.0.0.1", "zone.example", "--dry-run", "--hex", "--json"])
+            assert rc_axfr_dry == EXIT_OK
+            let rep_axfr_dry: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_axfr_dry.dry_run && rep_axfr_dry.command == "axfr"
+            let .Some(axfr_hex) = rep_axfr_dry.request_hex else { assert false; return }
+            let axfr_stream: net.dns.TcpStream = net.dns.TcpStream.new()
+            axfr_stream.push(hex_decode(axfr_hex)?.view_of())?
+            let .Some(axfr_msg) = axfr_stream.next_message()? else { assert false; return }
+            assert axfr_msg.questions.len() == 1 && (axfr_msg.questions[0].qtype is .Axfr)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_ixfr_dry: u8 = run_cli(["ixfr", "@127.0.0.1", "zone.example", "--serial", "2026010101", "--dry-run", "--hex", "--json"])
+            assert rc_ixfr_dry == EXIT_OK
+            let rep_ixfr_dry: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_ixfr_dry.dry_run && rep_ixfr_dry.command == "ixfr"
+            let .Some(ixfr_hex) = rep_ixfr_dry.request_hex else { assert false; return }
+            let ixfr_stream: net.dns.TcpStream = net.dns.TcpStream.new()
+            ixfr_stream.push(hex_decode(ixfr_hex)?.view_of())?
+            let .Some(ixfr_msg) = ixfr_stream.next_message()? else { assert false; return }
+            assert ixfr_msg.questions.len() == 1 && (ixfr_msg.questions[0].qtype is .Ixfr)
+            assert ixfr_msg.authorities.len() == 1 && (ixfr_msg.authorities[0].rdata is .Soa { serial: 2026010101u32, .. })
+
+            // ixfr without --serial fails with EXIT_USAGE
+            assert run_cli(["ixfr", "@127.0.0.1", "zone.example"]) == EXIT_USAGE
+        }
+
+        // 2. Live TCP loopback AXFR & IXFR
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let srv_arg: str = "@127.0.0.1:${port}"
+
+        scope {
+            let srv = fork { serve_tcp_axfr_and_ixfr(listener)? }
+            let cli_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let rc1: u8 = run_cli(["axfr", srv_arg.clone(), "zone.example", "--json"])
+                    assert rc1 == EXIT_OK
+                    let axfr_txt: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    let axfr_rep: DnsReport = std.json.decode<DnsReport>(axfr_txt) catch { e => fail Error.Io("${e}") }
+                    assert axfr_rep.ok && axfr_rep.command == "axfr"
+                    assert axfr_rep.answers.len() == 4
+                    assert axfr_rep.answers[0].rtype == "SOA"
+                    assert axfr_rep.answers[1].rtype == "A" && axfr_rep.answers[1].rdata == "198.51.100.10"
+                    assert axfr_rep.answers[2].rtype == "AAAA" && axfr_rep.answers[2].rdata == "2001:db8::10"
+                    assert axfr_rep.answers[3].rtype == "SOA"
+
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc2: u8 = run_cli(["ixfr", srv_arg.clone(), "zone.example", "--serial", "1", "--json"])
+                    assert rc2 == EXIT_OK
+                    let ixfr_txt: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    let ixfr_rep: DnsReport = std.json.decode<DnsReport>(ixfr_txt) catch { e => fail Error.Io("${e}") }
+                    assert ixfr_rep.ok && ixfr_rep.command == "ixfr"
+                    assert ixfr_rep.answers.len() == 6
+                    assert ixfr_rep.answers[2].name == "old.zone.example"
+                    assert ixfr_rep.answers[4].name == "new.zone.example"
+                }
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+    }
+}
+
+priv fn serve_udp_tsig_pair(
+    fd: std.os.Fd,
+    key: net.dns.TsigKey,
+) -> u8 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    for round in 0..2u64 {
+        buf.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut buf, 4096) catch { e => fail .Io("${e}") }
+        let now: u64 = now_unix_secs()
+        let (req, req_mac) = net.dns.verify_tsig_message(buf.view_of(), key, now, .None) catch { e => fail .Dns(e) }
+        let q: net.dns.Question = req.questions[0]
+        let resp: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true, rcode: .NoError },
+            questions: req.questions,
+            answers: [net.dns.Record {
+                name: q.name.clone(), rtype: .A, ttl: 300,
+                rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 55])),
+            }],
+        }
+        let (signed_resp, _) = net.dns.sign_tsig_message(resp, key, now, 300u16, .Some(req_mac)) catch { e => fail .Dns(e) }
+        if round == 1u64 {
+            // Tamper with a MAC byte inside the trailing TSIG RR (8 bytes before end of packet:
+            // original_id(2) + error(2) + other_len(2) = 6 bytes after MAC).
+            let tamper_idx: u64 = signed_resp.len() - 8u64
+            signed_resp[tamper_idx] = signed_resp[tamper_idx] ^ 0xffu8
+        }
+        let _ = std.sys.Net.send_to(fd, info.addr, signed_resp.view_of()) catch { e => fail .Io("${e}") }
+    }
+    0u8
+}
+
+priv fn serve_tcp_tsig_suite(
+    listener: std.os.Fd,
+    key: net.dns.TsigKey,
+) -> u8 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    // 1. Valid TCP TSIG query
+    {
+        let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("${e}") }
+        defer std.sys.Net.close_quiet(move conn)
+        let qraw: Vec<u8> = read_one_tcp_frame(conn)?
+        let now: u64 = now_unix_secs()
+        let (req, req_mac) = net.dns.verify_tsig_message(qraw.view_of(), key, now, .None) catch { e => fail .Dns(e) }
+        let resp: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            questions: req.questions,
+            answers: [net.dns.Record {
+                name: req.questions[0].name.clone(), rtype: .A, ttl: 60,
+                rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 77])),
+            }],
+        }
+        let (sw, _) = net.dns.sign_tsig_message(resp, key, now, 300u16, .Some(req_mac)) catch { e => fail .Dns(e) }
+        let framed: Vec<u8> = net.dns.frame_tcp_message(sw.view_of()) catch { e => fail .Dns(e) }
+        std.sys.Net.send(conn, framed.view_of()) catch { e => fail .Io("${e}") }
+    }
+
+    // 2. Tampered TCP TSIG response
+    {
+        let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("${e}") }
+        defer std.sys.Net.close_quiet(move conn)
+        let qraw: Vec<u8> = read_one_tcp_frame(conn)?
+        let now: u64 = now_unix_secs()
+        let (req, req_mac) = net.dns.verify_tsig_message(qraw.view_of(), key, now, .None) catch { e => fail .Dns(e) }
+        let resp: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            questions: req.questions,
+            answers: [net.dns.Record {
+                name: req.questions[0].name.clone(), rtype: .A, ttl: 60,
+                rdata: .A(std.sys.Ipv4Addr.from_octets([6, 6, 6, 6])),
+            }],
+        }
+        let (sw, _) = net.dns.sign_tsig_message(resp, key, now, 300u16, .Some(req_mac)) catch { e => fail .Dns(e) }
+        let tamper_idx: u64 = sw.len() - 8u64
+        sw[tamper_idx] = sw[tamper_idx] ^ 0xffu8
+        let framed: Vec<u8> = net.dns.frame_tcp_message(sw.view_of()) catch { e => fail .Dns(e) }
+        std.sys.Net.send(conn, framed.view_of()) catch { e => fail .Io("${e}") }
+    }
+
+    // 3. Valid multi-message chained TSIG-signed AXFR
+    {
+        let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io("${e}") }
+        defer std.sys.Net.close_quiet(move conn)
+        let qraw: Vec<u8> = read_one_tcp_frame(conn)?
+        let now: u64 = now_unix_secs()
+        let (req, req_mac) = net.dns.verify_tsig_message(qraw.view_of(), key, now, .None) catch { e => fail .Dns(e) }
+        let soa: net.dns.Record = make_soa("signed.example", 2026122709u32)
+        let m1: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            questions: req.questions,
+            answers: [
+                soa.clone(),
+                net.dns.Record {
+                    name: "ns1.signed.example", rtype: .A, ttl: 300,
+                    rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 10])),
+                },
+            ],
+        }
+        let (sw1, mac1) = net.dns.sign_tsig_message(m1, key, now, 300u16, .Some(req_mac)) catch { e => fail .Dns(e) }
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::53") catch { _ => fail .Io("bad v6") }
+        let m2: net.dns.Message = net.dns.Message {
+            header: net.dns.Header { id: req.header.id, is_response: true, authoritative: true },
+            answers: [
+                net.dns.Record {
+                    name: "ns1.signed.example", rtype: .Aaaa, ttl: 300,
+                    rdata: .Aaaa(v6),
+                },
+                soa,
+            ],
+        }
+        let (sw2, _) = net.dns.sign_tsig_message(m2, key, now, 300u16, .Some(mac1)) catch { e => fail .Dns(e) }
+        let f1: Vec<u8> = net.dns.frame_tcp_message(sw1.view_of()) catch { e => fail .Dns(e) }
+        let f2: Vec<u8> = net.dns.frame_tcp_message(sw2.view_of()) catch { e => fail .Dns(e) }
+        std.sys.Net.send(conn, f1.view_of()) catch { e => fail .Io("${e}") }
+        std.sys.Net.send(conn, f2.view_of()) catch { e => fail .Io("${e}") }
+    }
+    0u8
+}
+
+test "live UDP and TCP TSIG queries sign/verify responses, load key from env, reject tampered MAC, and verify TSIG AXFR" {
+    let secret_bytes: Vec<u8> = std.bytes.of_str("super-secret-tsig-key-material-32b")
+    let secret_b64: str = std.enc.base64_str(secret_bytes.view_of(), .Standard)
+    let key: net.dns.TsigKey = net.dns.TsigKey {
+        name: "axfr-key.isp.example",
+        algorithm: .HmacSha256,
+        secret: secret_bytes,
+    }
+    let tsig_spec: str = "axfr-key.isp.example:hmac-sha256:${secret_b64}"
+
+    provide { std.sys.Host, net.dns.Dns.Live, std.tasks.PoolTasks } {
+        // 1. Live UDP TSIG: valid signed query/response + tampered MAC rejection
+        let udp_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp_fd)
+        let udp_port: u16 = std.sys.Net.local_port(udp_fd)?
+        let udp_srv: str = "@127.0.0.1:${udp_port}"
+
+        scope {
+            let srv = fork { serve_udp_tsig_pair(udp_fd, key.clone())? }
+            let cli_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    // Valid UDP TSIG (--tsig <name>:<alg>:<b64>)
+                    let rc1: u8 = run_cli([udp_srv.clone(), "tsig.isp.example", "A", "--tsig", tsig_spec.clone(), "--json"])
+                    assert rc1 == EXIT_OK
+                    let out1: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    let rep1: DnsReport = std.json.decode<DnsReport>(out1) catch { e => fail Error.Io("${e}") }
+                    assert rep1.ok && rep1.tsig_verified == .Some(true)
+                    assert rep1.answers.len() == 1 && rep1.answers[0].rdata == "198.51.100.55"
+
+                    // Tampered UDP TSIG response rejected with EXIT_RCODE & tsig_verified=false
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc2: u8 = run_cli([udp_srv.clone(), "tsig.isp.example", "A", "--tsig", tsig_spec.clone(), "--json"])
+                    assert rc2 == EXIT_RCODE
+                    let out2: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    assert out2.contains("\"tsig_verified\": false")
+                    let rep2: DnsReport = std.json.decode<DnsReport>(out2) catch { e => fail Error.Io("${e}") }
+                    assert !rep2.ok && rep2.tsig_verified == .Some(false)
+                    assert rep2.tsig_error == .Some("BadTsig")
+                    assert rep2.answers.len() == 0
+                }
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+
+        // 2. Live TCP TSIG: env-var key (DNS_TSIG_KEY), tampered MAC rejection in text output, and chained TSIG AXFR
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let tcp_port: u16 = std.sys.Net.local_port(tcp_l)?
+        let tcp_srv: str = "@127.0.0.1:${tcp_port}"
+
+        scope {
+            let srv = fork { serve_tcp_tsig_suite(tcp_l, key)? }
+            let cli_res = try {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Env.Test.set("DNS_TSIG_KEY", secret_b64)
+
+                    // Valid TCP TSIG loading secret from default DNS_TSIG_KEY env var
+                    let rc1: u8 = run_cli([
+                        tcp_srv.clone(), "tcp-tsig.isp.example", "A", "--tcp",
+                        "--tsig-name", "axfr-key.isp.example",
+                        "--tsig-alg", "hmac-sha256",
+                    ])
+                    assert rc1 == EXIT_OK
+                    let txt1: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    assert txt1.contains("tsig=OK")
+                    assert txt1.contains("198.51.100.77")
+
+                    // Tampered TCP TSIG response rejected in text output with tsig=FAILED(BadTsig)
+                    std.sys.Stdio.Capture.clear_stdout()
+                    std.sys.Env.Test.set("MY_CUSTOM_TSIG", secret_b64)
+                    let rc2: u8 = run_cli([
+                        tcp_srv.clone(), "tcp-tsig.isp.example", "A", "--tcp",
+                        "--tsig-name", "axfr-key.isp.example",
+                        "--tsig-key-env", "MY_CUSTOM_TSIG",
+                    ])
+                    assert rc2 == EXIT_RCODE
+                    let txt2: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    assert txt2.contains("tsig=FAILED(BadTsig)")
+                    assert !txt2.contains("6.6.6.6")
+
+                    // Multi-message TSIG-signed AXFR verifies chained MACs
+                    std.sys.Stdio.Capture.clear_stdout()
+                    let rc3: u8 = run_cli([
+                        "axfr", tcp_srv.clone(), "signed.example",
+                        "--tsig", tsig_spec, "--json",
+                    ])
+                    assert rc3 == EXIT_OK
+                    let out3: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    let rep3: DnsReport = std.json.decode<DnsReport>(out3) catch { e => fail Error.Io("${e}") }
+                    assert rep3.ok && rep3.tsig_verified == .Some(true)
+                    assert rep3.answers.len() == 4
+                    assert rep3.answers[0].rtype == "SOA"
+                    assert rep3.answers[1].rdata == "203.0.113.10"
+                    assert rep3.answers[2].rdata == "2001:db8::53"
+                    assert rep3.answers[3].rtype == "SOA"
+                }
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+    }
+}
+
+test "dnscli rejects malformed server targets via cliutil" {
+    provide { std.sys.Host, net.dns.Dns.Live } {
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["@[::1]garbage", "example.com", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["@:53", "example.com", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["@1.1.1.1:0", "example.com", "--dry-run"]) == EXIT_USAGE
+        }
+    }
+}

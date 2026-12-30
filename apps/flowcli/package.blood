@@ -1,14 +1,9 @@
-/// IPFIX (RFC 7011), NetFlow v9, and NetFlow v5 CLI collector and decoder (`flowcli`).
 Package {
     name: "flowcli"
+    entry: "flowcli.main"
     src: "."
-    entry: "main.blood"
     caps: [.Stdio, .Net, .Env, .Clock, .Random]
-    test_caps: [.Stdio, .Net, .Env, .Clock, .Random, .Scheduler]
     deps: [
-        Dep {
-            name: "net.ipfix"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.6.0", path: "pkg/ipfix" }
-        },
+        Dep { name: "tool.flowcli", source: .Path { path: "../../pkg/flowcli" }, caps: [.Stdio, .Net, .Env, .Clock, .Random] }
     ]
 }

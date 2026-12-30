@@ -1,0 +1,14 @@
+/// Linux NETLINK_ROUTE kernel network inspector CLI (`nlcli`).
+Package {
+    name: "tool.nlcli"
+    src: "."
+    caps: [.Stdio, .Env]
+    test_caps: [.Stdio, .Env]
+    deps: [
+        Dep {
+            name: "net.netlink"
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.8.0", path: "pkg/netlink" }
+            allow_ffi: true
+        },
+    ]
+}

@@ -1,0 +1,128 @@
+/// Output rendering (text, JSON, NDJSON SSE events, and CLI help) for `rccli`.
+namespace tool.rccli
+
+priv fn format_rtt(rtt_us: u64) -> str {
+    let whole: u64 = rtt_us / 1000u64
+    let frac: u64 = (rtt_us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+pub fn render_report_text(report: ExchangeReport) -> str {
+    let out: str = ""
+    if report.dry_run {
+        out.push("DRY-RUN ${report.method} ${report.url} (not transmitted)\n")
+        if report.datastore is .Some(ds) {
+            out.push("  Datastore: ${ds}\n")
+        }
+        if report.media_type == net.restconf.MEDIA_EVENT_STREAM {
+            out.push("  Accept: ${report.media_type}\n")
+        } else {
+            out.push("  Accept/Content-Type: ${report.media_type}\n")
+        }
+        if report.last_event_id is .Some(lid) {
+            out.push("  Last-Event-ID: ${lid}\n")
+        }
+        if report.request_body is .Some(b) {
+            out.push("  Body:\n${b}\n")
+        }
+        return out
+    }
+    let st: u16 = report.status ?? 0u16
+    let rtt: str = match report.rtt_us { .Some(us) => format_rtt(us), .None => "n/a" }
+    let tag: str = if report.ok { "OK" } else { "ERROR" }
+    out.push("RESULT ${tag}  ${report.method} ${report.url}  status=${st}  rtt=${rtt}\n")
+    if report.datastore is .Some(ds) { out.push("  Datastore: ${ds}\n") }
+    if report.etag is .Some(e) { out.push("  ETag: ${e}\n") }
+    if report.last_modified is .Some(lm) { out.push("  Last-Modified: ${lm}\n") }
+    if report.content_type is .Some(ct) { out.push("  Content-Type: ${ct}\n") }
+    if report.allow is .Some(al) { out.push("  Allow: ${al}\n") }
+    if report.location is .Some(l) { out.push("  Location: ${l}\n") }
+    for i in 0..report.errors.len() {
+        let e: RestconfErrorRow = report.errors[i]
+        out.push("  RESTCONF-ERROR [${e.error_type}/${e.error_tag}")
+        if e.error_app_tag is .Some(app) { out.push(" app-tag=${app}") }
+        out.push("]")
+        if e.error_path is .Some(p) { out.push(" (${p})") }
+        if e.error_message is .Some(msg) { out.push(": ${msg}") }
+        out.push("\n")
+    }
+    if report.body is .Some(b) { out.push("${b}\n") }
+    out
+}
+
+pub fn render_report_json(report: ExchangeReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+    "${text}\n"
+}
+
+pub fn sse_event_row(ev: net.restconf.SseEvent) -> SseEventRow {
+    SseEventRow {
+        id: ev.id.clone(),
+        event: ev.event.clone(),
+        data: ev.data.clone(),
+        retry_ms: ev.retry_ms,
+    }
+}
+
+pub fn render_sse_event_text(seq: u64, ev: net.restconf.SseEvent, pretty_body: bool) -> str {
+    let out: str = "EVENT #${seq}"
+    if ev.event is .Some(name) { out.push("  event=${name}") }
+    if ev.id is .Some(eid) { out.push("  id=${eid}") }
+    if ev.retry_ms is .Some(ms) { out.push("  retry=${ms}ms") }
+    out.push("\n")
+    let data_str: str = if pretty_body && ev.data.len() > 0 && !ev.data.trim().starts_with("<") {
+        std.json.format_pretty(ev.data) catch { std.json.Bad { .. } => ev.data.clone() }
+    } else {
+        ev.data.clone()
+    }
+    if data_str.len() > 0 {
+        out.push("${data_str}\n")
+    }
+    out
+}
+
+pub fn render_sse_event_ndjson(ev: net.restconf.SseEvent) -> str {
+    let row: SseEventRow = sse_event_row(ev)
+    let encoded: str = std.json.encode(row)
+    "${encoded}\n"
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("rccli — RFC 8040 RESTCONF, RFC 8072 YANG Patch, RFC 8527 NMDA & SSE client\n\n")
+    out.push("USAGE:\n")
+    out.push("  rccli <command> <base-url> [yang-path|stream-path] [options...]\n")
+    out.push("  rccli encode-key <value>\n\n")
+    out.push("COMMANDS:\n")
+    out.push("  discover         Discover RESTCONF root via /.well-known/host-meta\n")
+    out.push("  yang-lib         GET {root}/yang-library-version\n")
+    out.push("  get              GET {root}/data/{path} (or /ds/<ds>/{path} with --datastore/--ds)\n")
+    out.push("  head             HEAD {root}/data/{path} (--content, --depth, --fields, --with-defaults)\n")
+    out.push("  options (opt)    OPTIONS {root}/data/{path} (inspect Allow header)\n")
+    out.push("  create (post)    POST {root}/data/{path} (-d|-f|--stdin, --datastore, --insert, --point)\n")
+    out.push("  replace (put)    PUT {root}/data/{path} (-d|-f|--stdin, --if-match, --datastore, --insert, --point)\n")
+    out.push("  merge (patch)    PATCH {root}/data/{path} (-d|-f|--stdin, --if-match, --datastore)\n")
+    out.push("  yang-patch       RFC 8072 atomic YANG Patch (--edit '<op>:<target>[:<json|xml>]', supports --xml)\n")
+    out.push("  delete           DELETE {root}/data/{path} (--if-match, --datastore)\n")
+    out.push("  rpc              POST {root}/operations/{rpc-path} (optional -d|-f|--stdin)\n")
+    out.push("  subscribe (sub)  RFC 8040 §6.3 SSE notification stream (--filter, --start-time, --stop-time, --last-event-id, --count)\n")
+    out.push("  encode-key       Percent-encode a YANG list key (e.g. GigabitEthernet0/0/1)\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -u, --user <name>        Basic auth username (password via -p, --password-env, or RESTCONF_PASSWORD)\n")
+    out.push("  --token / --token-env    Bearer token (or RESTCONF_TOKEN env var)\n")
+    out.push("  --root <path>            RESTCONF root path (default: /restconf)\n")
+    out.push("  --datastore, --ds <ds>   RFC 8527 NMDA datastore (running|candidate|startup|intended|operational)\n")
+    out.push("  --insert <mode>          RFC 8040 ordered list insert mode (first|last|before|after)\n")
+    out.push("  --point <path>           RFC 8040 insertion point path (with --insert before|after)\n")
+    out.push("  --xml                    Use XML media types (application/yang-data+xml, application/yang-patch+xml)\n")
+    out.push("  --filter <xpath>         SSE notification XPath filter (subscribe)\n")
+    out.push("  --start-time <rfc3339>   SSE replay start-time (subscribe)\n")
+    out.push("  --stop-time <rfc3339>    SSE replay stop-time (subscribe)\n")
+    out.push("  --last-event-id <id>     SSE Last-Event-ID resume header (subscribe)\n")
+    out.push("  --count <n>              Stop subscribe after receiving <n> events (0 = until EOF)\n")
+    out.push("  --pretty / --dry-run / --json / --timeout-ms <u32>\n")
+    out
+}

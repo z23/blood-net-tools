@@ -3,17 +3,7 @@ Package {
     entry: "nccli.main"
     src: "."
     caps: [.Stdio, .Env, .Fs, .Process, .Clock]
-    test_caps: [.Stdio, .Env, .Fs, .Process, .Clock]
     deps: [
-        Dep {
-            name: "net.netconf"
-            source: .Git {
-                url: "https://github.com/z23/blood-net.git"
-                tag: "v0.6.0"
-                path: "pkg/netconf"
-            }
-            caps: [.Process]
-        }
-        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+        Dep { name: "tool.nccli", source: .Path { path: "../../pkg/nccli" }, caps: [.Stdio, .Env, .Fs, .Process, .Clock] }
     ]
 }

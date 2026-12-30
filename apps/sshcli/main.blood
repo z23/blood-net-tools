@@ -1,50 +1,8 @@
-/// Entrypoint for `sshcli`: wires `std.sys.Host`, `pty.PtySys`, and `std.os.Libc`.
+/// Standalone `sshcli` binary entrypoint.
 namespace sshcli
 
-priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
-    std.sys.Stdio.write_out(text) catch {
-        std.sys.IoError { kind, .. } => fail .Io("stdout write failed: ${kind}")
-    }
-}
-
-priv fn emit_report(report: SessionReport, format: OutputFormat) -> u8 needs { std.sys.Stdio } {
-    let rendered: str = match format {
-        .Text => render_report_text(report),
-        .Json => render_report_json(report),
-    }
-    write_stdout(rendered) catch {
-        e => {
-            std.sys.Stdio.eprintln(format_error(e))
-            return EXIT_USAGE
-        }
-    }
-    if report.ok { EXIT_OK } else { EXIT_DEVICE_ERR }
-}
-
-/// Live PTY/SSH CLI driver (also handles `--dry-run`, `profiles`, and `help` without opening a PTY).
-pub fn run_cli(
-    args: Vec<str>,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc } {
-    let config: CliConfig = parse_args(args) catch {
-        e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
-    }
-    if config.command is .Help {
-        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
-        return EXIT_OK
-    }
-    if config.command is .Profiles {
-        write_stdout(render_profiles(config.profiles_filter)) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
-        return EXIT_OK
-    }
-    let report: SessionReport = execute_live(config) catch {
-        e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
-    }
-    emit_report(report, config.output_format)
-}
-
-/// Process entrypoint for the `sshcli` binary.
 pub fn main() -> u8 {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
-        run_cli(std.os.args())
+        tool.sshcli.run_cli(std.os.args())
     }
 }

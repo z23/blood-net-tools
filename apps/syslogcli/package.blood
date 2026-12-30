@@ -1,16 +1,9 @@
-/// RFC 5424 & RFC 3164 Syslog sender, live UDP tailer, and parser CLI (`syslogcli`).
 Package {
     name: "syslogcli"
+    entry: "syslogcli.main"
     src: "."
-    entry: "main.blood"
     caps: [.Stdio, .Net, .Env]
-    test_caps: [.Stdio, .Net, .Env, .Scheduler]
     deps: [
-        Dep {
-            name: "net.syslog"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.6.0", path: "pkg/syslog" }
-            caps: [.Net]
-        },
-        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] },
+        Dep { name: "tool.syslogcli", source: .Path { path: "../../pkg/syslogcli" }, caps: [.Stdio, .Net, .Env] }
     ]
 }

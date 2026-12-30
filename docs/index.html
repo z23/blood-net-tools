@@ -27,7 +27,7 @@
             <a href="#conventions">Conventions</a>
             <a href="https://net.bloodpkgs.org/">blood-net</a>
             <a href="https://github.com/z23/blood-net-tools">GitHub</a>
-            <span class="version-pill">v0.5.0 &middot; blood-net v0.6.0 &middot; blood 0.0.24</span>
+            <span class="version-pill">v0.5.0 &middot; blood-net v0.8.0 &middot; blood 0.0.28</span>
           </nav>
         </div>
 
@@ -40,7 +40,7 @@
 
         <div class="hero-stats">
           <div class="stat"><b>bnet</b> + <b>15</b> standalone CLIs</div>
-          <div class="stat"><b>84</b> passing tests</div>
+          <div class="stat"><b>94</b> passing tests</div>
           <div class="stat"><b>0</b> <code>std.Unsafe</code></div>
           <div class="stat"><b>0</b> lint findings</div>
           <div class="stat">CI: <b>Linux &amp; macOS</b></div>
@@ -133,9 +133,10 @@
           <div class="trust-card">
             <h3>Auditable Capabilities</h3>
             <p>
-              Built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net@v0.6.0</code></a> with zero <code>std.Unsafe</code>
-              and 0 <code>blood lint</code> findings. Only <code>sshcli</code> (<code>pkg/pty</code>) and <code>nlcli</code>
-              (Linux <code>NETLINK_ROUTE</code> C11 shim) request <code>allow_ffi</code>; the other 13 binaries are 100% pure Blood.
+              Built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net@v0.8.0</code></a> with zero <code>std.Unsafe</code>
+              and 0 <code>blood lint</code> findings. Only <code>sshcli</code> (<code>pkg/pty</code>), <code>nlcli</code>
+              (Linux <code>NETLINK_ROUTE</code> C11 shim), and TLS-enabled <code>rccli</code> / <code>gnmicli</code>
+              (pinned AWS-LC <code>tls.awslc</code>) request <code>allow_ffi</code>; the other 11 standalone binaries are 100% pure Blood.
             </p>
           </div>
         </div>

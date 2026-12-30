@@ -1,0 +1,43 @@
+/// Entrypoint for `nccli`.
+namespace tool.nccli
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => fail .Io("stdout write failed: ${kind}")
+    }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    if config.command is .Subscribe && config.run_mode is .Live {
+        let report: SessionReport = execute_subscribe(config, true) catch {
+            e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
+        }
+        if !report.ok {
+            let rendered: str = match config.output_format {
+                .Text => render_report_text(report),
+                .Json => render_report_json(report),
+            }
+            write_stdout(rendered) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
+            return EXIT_RPC_ERR
+        }
+        return EXIT_OK
+    }
+    let report: SessionReport = execute(config) catch {
+        e => { std.sys.Stdio.eprintln(format_error(e)); return error_exit_code(e) }
+    }
+    let rendered: str = match config.output_format {
+        .Text => render_report_text(report),
+        .Json => render_report_json(report),
+    }
+    write_stdout(rendered) catch { e => { std.sys.Stdio.eprintln(format_error(e)); return EXIT_USAGE } }
+    if report.ok { EXIT_OK } else { EXIT_RPC_ERR }
+}

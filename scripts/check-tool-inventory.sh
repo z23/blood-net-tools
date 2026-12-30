@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Verifies that the standalone CLI inventory is 1-to-1 in sync across:
-#   1. apps/* (excluding bnet)           — workspace packages on disk
-#   2. apps/bnet/package.blood           — bnet path dependencies
-#   3. apps/bnet/main.blood              — tool_catalog() binary entries
-#   4. docs/app.js                       — TOOLS catalog entries
-#   5. .github/workflows/ci.yml          — standalone binary smoke tests
+#   1. apps/* (excluding bnet)           — standalone binary packages on disk
+#   2. pkg/* (excluding cliutil)         — shared tool library packages on disk
+#   3. apps/bnet/package.blood           — bnet path dependencies
+#   4. apps/bnet/main.blood              — tool_catalog() binary entries
+#   5. docs/app.js                       — TOOLS catalog entries
+#   6. .github/workflows/ci.yml          — standalone binary smoke tests
 set -euo pipefail
 
 fail=0
@@ -39,8 +40,18 @@ check_list() {
     fi
 }
 
+pkg_tools="$(
+    for d in pkg/*; do
+        [[ -d "$d" && -f "$d/package.blood" ]] || continue
+        name="$(basename "$d")"
+        [[ "$name" == "cliutil" ]] && continue
+        echo "$name"
+    done | LC_ALL=C sort -u
+)"
+check_list "pkg/* (tool library packages)" "$pkg_tools"
+
 bnet_deps="$(
-    sed -nE 's|.*source: \.Path \{ path: "\.\./([^"/]+)" \}.*|\1|p' apps/bnet/package.blood \
+    sed -nE 's|.*source: \.Path \{ path: "\.\./\.\./pkg/([^"/]+)" \}.*|\1|p' apps/bnet/package.blood \
         | LC_ALL=C sort -u
 )"
 check_list "apps/bnet/package.blood (workspace path deps)" "$bnet_deps"
@@ -69,4 +80,4 @@ if [[ "$fail" -ne 0 ]]; then
 fi
 
 count="$(printf '%s\n' "$disk_tools" | wc -l | tr -d ' ')"
-echo "ok: tool inventory in sync across apps/*, bnet, docs/app.js, and CI (${count} tools)"
+echo "ok: tool inventory in sync across apps/*, pkg/*, bnet, docs/app.js, and CI (${count} tools)"

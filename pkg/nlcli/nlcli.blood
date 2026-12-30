@@ -1,0 +1,590 @@
+/// `nlcli` — Linux `NETLINK_ROUTE` inspector for links, addresses, FIB routes, policy lookups, and neighbors.
+namespace tool.nlcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_NET: u8 = 2
+pub const EXIT_USAGE: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Summary,
+    Links,
+    Addrs,
+    Routes,
+    RouteGet,
+    Neigh,
+    Help,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+pub struct CliConfig {
+    pub command: Command = .Summary,
+    pub family: net.netlink.Family = .Unspec,
+    pub dev_filter: Option<str> = .None,
+    pub table_filter: Option<u32> = .None,
+    pub up_only: bool = false,
+    pub show_stats: bool = false,
+    pub reachable_only: bool = false,
+    pub dst_ip: str = "",
+    pub dscp: u8 = 0,
+    pub ip_proto: u8 = 0,
+    pub dst_port: u16 = 0,
+    pub fwmark: u32 = 0,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Show)
+pub enum Error {
+    Usage(str),
+    Netlink(net.netlink.Error),
+}
+
+@derive(std.Json)
+pub struct LinkOut {
+    pub index: u32,
+    pub name: str,
+    pub oper_state: str,
+    pub mtu: u32,
+    pub flags: str,
+    pub mac: Option<str> = .None,
+    pub master: Option<str> = .None,
+    pub rx_bytes: u64 = 0,
+    pub tx_bytes: u64 = 0,
+    pub rx_packets: u64 = 0,
+    pub tx_packets: u64 = 0,
+    pub rx_errors: u64 = 0,
+    pub tx_errors: u64 = 0,
+    pub rx_dropped: u64 = 0,
+    pub tx_dropped: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct AddrOut {
+    pub if_index: u32,
+    pub dev: str,
+    pub cidr: str,
+    pub scope: str,
+}
+
+@derive(std.Json)
+pub struct RouteOut {
+    pub family: str,
+    pub dst: str,
+    pub gateway: Option<str> = .None,
+    pub pref_src: Option<str> = .None,
+    pub dev: str,
+    pub oif_index: u32,
+    pub table: str,
+    pub priority: u32,
+    pub mtu: u32,
+    pub protocol: str,
+    pub kind: str,
+}
+
+@derive(std.Json)
+pub struct NeighOut {
+    pub if_index: u32,
+    pub dev: str,
+    pub dst: str,
+    pub mac: Option<str> = .None,
+    pub state: str,
+    pub router: bool = false,
+    pub proxy: bool = false,
+}
+
+@derive(std.Json)
+pub struct SummaryOut {
+    pub links_total: u64,
+    pub links_up: u64,
+    pub addrs_v4: u64,
+    pub addrs_v6: u64,
+    pub routes_total: u64,
+    pub neighbors_total: u64,
+    pub default_routes: Vec<RouteOut> = [],
+    pub links: Vec<LinkOut> = [],
+}
+
+priv fn oper_label(s: net.netlink.OperState) -> str {
+    match s {
+        .Up => "UP",
+        .Down => "DOWN",
+        .LowerLayerDown => "LOWERLAYERDOWN",
+        .Testing => "TESTING",
+        .Dormant => "DORMANT",
+        .NotPresent => "NOTPRESENT",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+priv fn family_label(f: net.netlink.Family) -> str {
+    match f {
+        .Ipv4 => "ipv4",
+        .Ipv6 => "ipv6",
+        .Unspec => "unspec",
+    }
+}
+
+priv fn link_flags_label(flags: u32) -> str {
+    let parts: Vec<str> = []
+    if (flags & net.netlink.IFF_UP) != 0u32 { parts.push("UP") }
+    if (flags & net.netlink.IFF_LOWER_UP) != 0u32 { parts.push("LOWER_UP") }
+    if (flags & net.netlink.IFF_RUNNING) != 0u32 { parts.push("RUNNING") }
+    if (flags & net.netlink.IFF_LOOPBACK) != 0u32 { parts.push("LOOPBACK") }
+    if (flags & net.netlink.IFF_BROADCAST) != 0u32 { parts.push("BROADCAST") }
+    if (flags & net.netlink.IFF_POINTOPOINT) != 0u32 { parts.push("POINTOPOINT") }
+    if (flags & net.netlink.IFF_MULTICAST) != 0u32 { parts.push("MULTICAST") }
+    if (flags & net.netlink.IFF_PROMISC) != 0u32 { parts.push("PROMISC") }
+    if (flags & net.netlink.IFF_NOARP) != 0u32 { parts.push("NOARP") }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(",") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn table_label(t: u32) -> str {
+    if t == net.netlink.RT_TABLE_MAIN { return "main" }
+    if t == net.netlink.RT_TABLE_LOCAL { return "local" }
+    if t == net.netlink.RT_TABLE_DEFAULT { return "default" }
+    "${t}"
+}
+
+priv fn rtprot_label(p: u8) -> str {
+    if p == 0u8 { return "unspec" }
+    if p == net.netlink.RTPROT_KERNEL { return "kernel" }
+    if p == net.netlink.RTPROT_BOOT { return "boot" }
+    if p == net.netlink.RTPROT_STATIC { return "static" }
+    if p == 9u8 { return "ra" }
+    if p == net.netlink.RTPROT_DHCP { return "dhcp" }
+    if p == net.netlink.RTPROT_BGP { return "bgp" }
+    if p == net.netlink.RTPROT_ISIS { return "isis" }
+    if p == net.netlink.RTPROT_OSPF { return "ospf" }
+    "proto(${p})"
+}
+
+priv fn rtn_label(k: u8) -> str {
+    if k == net.netlink.RTN_UNICAST { return "unicast" }
+    if k == net.netlink.RTN_LOCAL { return "local" }
+    if k == net.netlink.RTN_BROADCAST { return "broadcast" }
+    if k == net.netlink.RTN_BLACKHOLE { return "blackhole" }
+    if k == net.netlink.RTN_UNREACHABLE { return "unreachable" }
+    if k == net.netlink.RTN_PROHIBIT { return "prohibit" }
+    "type(${k})"
+}
+
+priv fn scope_label(s: u8) -> str {
+    match s {
+        0u8 => "global",
+        200u8 => "site",
+        253u8 => "link",
+        254u8 => "host",
+        255u8 => "nowhere",
+        _ => "scope(${s})",
+    }
+}
+
+priv fn nud_label(st: u16) -> str {
+    if (st & net.netlink.NUD_REACHABLE) != 0u16 { return "REACHABLE" }
+    if (st & net.netlink.NUD_STALE) != 0u16 { return "STALE" }
+    if (st & net.netlink.NUD_DELAY) != 0u16 { return "DELAY" }
+    if (st & net.netlink.NUD_PROBE) != 0u16 { return "PROBE" }
+    if (st & net.netlink.NUD_INCOMPLETE) != 0u16 { return "INCOMPLETE" }
+    if (st & net.netlink.NUD_FAILED) != 0u16 { return "FAILED" }
+    if (st & net.netlink.NUD_PERMANENT) != 0u16 { return "PERMANENT" }
+    if (st & net.netlink.NUD_NOARP) != 0u16 { return "NOARP" }
+    "NONE"
+}
+
+priv fn find_link_name(links: Vec<net.netlink.Link>, idx: u32) -> str {
+    for i in 0..links.len() {
+        if links[i].index == idx { return links[i].name.clone() }
+    }
+    "if${idx}"
+}
+
+priv fn link_to_out(l: net.netlink.Link, links: Vec<net.netlink.Link>) -> LinkOut {
+    let master: Option<str> = if l.master_index != 0u32 { .Some(find_link_name(links, l.master_index)) } else { .None }
+    let mac: Option<str> = match l.mac { .Some(m) => .Some(net.netlink.format_mac(m)), .None => .None }
+    LinkOut {
+        index: l.index,
+        name: l.name.clone(),
+        oper_state: oper_label(l.oper_state),
+        mtu: l.mtu,
+        flags: link_flags_label(l.flags),
+        mac,
+        master,
+        rx_bytes: l.stats.rx_bytes,
+        tx_bytes: l.stats.tx_bytes,
+        rx_packets: l.stats.rx_packets,
+        tx_packets: l.stats.tx_packets,
+        rx_errors: l.stats.rx_errors,
+        tx_errors: l.stats.tx_errors,
+        rx_dropped: l.stats.rx_dropped,
+        tx_dropped: l.stats.tx_dropped,
+    }
+}
+
+priv fn route_to_out(r: net.netlink.Route) -> RouteOut {
+    let dst_s: str = match r.dst {
+        .Some(ip) => "${ip.text()}/${r.dst_len}",
+        .None => if r.dst_len == 0u8 { "default" } else { "0.0.0.0/${r.dst_len}" },
+    }
+    let dev: str = if r.oif_name.len() > 0 { r.oif_name.clone() } else if r.oif_index != 0u32 { "if${r.oif_index}" } else { "-" }
+    RouteOut {
+        family: family_label(r.family),
+        dst: dst_s,
+        gateway: match r.gateway { .Some(g) => .Some(g.text()), .None => .None },
+        pref_src: match r.pref_src { .Some(s) => .Some(s.text()), .None => .None },
+        dev,
+        oif_index: r.oif_index,
+        table: table_label(r.table),
+        priority: r.priority,
+        mtu: r.mtu,
+        protocol: rtprot_label(r.protocol),
+        kind: rtn_label(r.kind),
+    }
+}
+
+priv fn format_route_line(r: RouteOut) -> str {
+    let out: str = ""
+    if r.kind != "unicast" { out.push("${r.kind} ") }
+    out.push(r.dst)
+    if r.gateway is .Some(gw) { out.push(" via ${gw}") }
+    if r.dev != "-" { out.push(" dev ${r.dev}") }
+    out.push(" proto ${r.protocol}")
+    if r.pref_src is .Some(src) { out.push(" src ${src}") }
+    if r.priority != 0u32 { out.push(" metric ${r.priority}") }
+    if r.mtu != 0u32 { out.push(" mtu ${r.mtu}") }
+    if r.table != "main" { out.push(" table ${r.table}") }
+    out
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("missing value for ${flag}") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    std.num.parse_u32(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer '${raw}' for ${flag}")
+    }
+}
+
+priv fn parse_family(raw: str) -> net.netlink.Family fails { Error } {
+    match raw.lower() {
+        "v4" | "4" | "ipv4" => .Ipv4,
+        "v6" | "6" | "ipv6" => .Ipv6,
+        "all" | "any" | "unspec" => .Unspec,
+        _ => fail .Usage("unknown --family '${raw}' (expected v4, v6, or all)"),
+    }
+}
+
+priv fn parse_table(raw: str) -> Option<u32> fails { Error } {
+    match raw.lower() {
+        "all" => .None,
+        "main" => .Some(net.netlink.RT_TABLE_MAIN),
+        "local" => .Some(net.netlink.RT_TABLE_LOCAL),
+        "default" => .Some(net.netlink.RT_TABLE_DEFAULT),
+        _ => .Some(parse_u32_flag(raw, "--table")?),
+    }
+}
+
+priv fn parse_proto(raw: str) -> u8 fails { Error } {
+    match raw.lower() {
+        "icmp" => net.netlink.IPPROTO_ICMP,
+        "tcp" => net.netlink.IPPROTO_TCP,
+        "udp" => net.netlink.IPPROTO_UDP,
+        "icmpv6" => net.netlink.IPPROTO_ICMPV6,
+        _ => {
+            let n: u32 = parse_u32_flag(raw, "--proto")?
+            if n > 255u32 { fail .Usage("--proto must be 0..255") }
+            n.to_u8()
+        },
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.len() == 0 { return CliConfig { command: .Summary } }
+    let first: str = args[0]
+    if first == "-h" || first == "--help" || first == "help" { return CliConfig { command: .Help } }
+
+    let command: Command = match first {
+        "summary" => .Summary,
+        "links" | "link" => .Links,
+        "addrs" | "addr" => .Addrs,
+        "routes" => .Routes,
+        "route" | "get" => .RouteGet,
+        "neigh" | "neighbors" | "arp" => .Neigh,
+        _ => fail .Usage("unknown command '${first}' (expected: summary, links, addrs, routes, route, neigh)"),
+    }
+    let config: CliConfig = CliConfig { command }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" { return CliConfig { command: .Help } }
+        else if tok == "-4" { config.family = .Ipv4; i += 1 }
+        else if tok == "-6" { config.family = .Ipv6; i += 1 }
+        else if tok == "--family" { config.family = parse_family(take_val(args, i, tok)?)?; i += 2 }
+        else if tok == "--dev" { config.dev_filter = .Some(take_val(args, i, tok)?); i += 2 }
+        else if tok == "--table" { config.table_filter = parse_table(take_val(args, i, tok)?)?; i += 2 }
+        else if tok == "--up-only" { config.up_only = true; i += 1 }
+        else if tok == "--stats" { config.show_stats = true; i += 1 }
+        else if tok == "--reachable-only" { config.reachable_only = true; i += 1 }
+        else if tok == "--dscp" {
+            let d: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if d > 63u32 { fail .Usage("--dscp must be 0..63") }
+            config.dscp = d.to_u8(); i += 2
+        }
+        else if tok == "--proto" { config.ip_proto = parse_proto(take_val(args, i, tok)?)?; i += 2 }
+        else if tok == "--dport" {
+            let p: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if p > 65535u32 { fail .Usage("--dport must be 0..65535") }
+            config.dst_port = p.to_u16(); i += 2
+        }
+        else if tok == "--mark" { config.fwmark = parse_u32_flag(take_val(args, i, tok)?, tok)?; i += 2 }
+        else if tok == "--json" { config.output_format = .Json; i += 1 }
+        else if tok.starts_with("-") { fail .Usage("unknown flag '${tok}'") }
+        else if command is .RouteGet && config.dst_ip.len() == 0 { config.dst_ip = tok.clone(); i += 1 }
+        else { fail .Usage("unexpected argument '${tok}'") }
+    }
+    if command is .RouteGet && config.dst_ip.len() == 0 {
+        fail .Usage("route requires a destination IP address (e.g. nlcli route 1.1.1.1)")
+    }
+    config
+}
+
+priv fn json_pretty<T: std.Json>(val: T) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(val, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let txt: str = out.to_str() catch { std.Malformed { .. } => "{\"error\":\"json utf8\"}" }
+    txt.push("\n")
+    txt
+}
+
+priv fn run_links(config: CliConfig) -> str needs { net.netlink.Netlink } fails { Error } {
+    let links: Vec<net.netlink.Link> = net.netlink.Netlink.list_links() catch { e => fail .Netlink(e) }
+    let items: Vec<LinkOut> = []
+    for i in 0..links.len() {
+        let l: net.netlink.Link = links[i]
+        if config.up_only && !l.is_up() { continue }
+        if config.dev_filter is .Some(want) && l.name != want { continue }
+        items.push(link_to_out(l, links))
+    }
+    if config.output_format is .Json { return json_pretty(items) }
+    let out: str = ""
+    for i in 0..items.len() {
+        let it: LinkOut = items[i]
+        out.push("${it.index}: ${it.name} state=${it.oper_state} mtu=${it.mtu} <${it.flags}>")
+        if it.mac is .Some(m) { out.push(" mac=${m}") }
+        if it.master is .Some(ms) { out.push(" master=${ms}") }
+        out.push("\n")
+        if config.show_stats {
+            out.push("    rx: bytes=${it.rx_bytes} pkts=${it.rx_packets} err=${it.rx_errors} drop=${it.rx_dropped}\n")
+            out.push("    tx: bytes=${it.tx_bytes} pkts=${it.tx_packets} err=${it.tx_errors} drop=${it.tx_dropped}\n")
+        }
+    }
+    out
+}
+
+priv fn run_addrs(config: CliConfig) -> str needs { net.netlink.Netlink } fails { Error } {
+    let links: Vec<net.netlink.Link> = net.netlink.Netlink.list_links() catch { e => fail .Netlink(e) }
+    let addrs: Vec<net.netlink.InterfaceAddr> = net.netlink.Netlink.list_addrs(config.family) catch { e => fail .Netlink(e) }
+    let items: Vec<AddrOut> = []
+    for i in 0..addrs.len() {
+        let a: net.netlink.InterfaceAddr = addrs[i]
+        let dev: str = find_link_name(links, a.if_index)
+        if config.dev_filter is .Some(want) && dev != want { continue }
+        items.push(AddrOut {
+            if_index: a.if_index, dev,
+            cidr: "${a.addr.text()}/${a.prefix_len}",
+            scope: scope_label(a.scope),
+        })
+    }
+    if config.output_format is .Json { return json_pretty(items) }
+    let out: str = ""
+    for i in 0..items.len() {
+        out.push("${items[i].dev}\t${items[i].cidr}\tscope ${items[i].scope}\n")
+    }
+    out
+}
+
+priv fn run_routes(config: CliConfig) -> str needs { net.netlink.Netlink } fails { Error } {
+    let routes: Vec<net.netlink.Route> = net.netlink.Netlink.list_routes(config.family) catch { e => fail .Netlink(e) }
+    let items: Vec<RouteOut> = []
+    for i in 0..routes.len() {
+        let r: net.netlink.Route = routes[i]
+        if config.table_filter is .Some(t) && r.table != t { continue }
+        let ro: RouteOut = route_to_out(r)
+        if config.dev_filter is .Some(want) && ro.dev != want { continue }
+        items.push(ro)
+    }
+    if config.output_format is .Json { return json_pretty(items) }
+    let out: str = ""
+    for i in 0..items.len() {
+        out.push(format_route_line(items[i]))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn run_route_get(config: CliConfig) -> str needs { net.netlink.Netlink } fails { Error } {
+    let dst: std.sys.IpAddr = std.sys.IpAddr.parse(config.dst_ip) catch {
+        std.Malformed { .. } => fail .Usage("invalid IP address '${config.dst_ip}'")
+    }
+    let oif: u32 = match config.dev_filter {
+        .Some(name) => net.netlink.Netlink.if_index(name) catch { e => fail .Netlink(e) },
+        .None => 0u32,
+    }
+    let query: net.netlink.RouteQuery = net.netlink.RouteQuery {
+        dst,
+        dscp: config.dscp,
+        oif_index: oif,
+        ip_proto: config.ip_proto,
+        dst_port: config.dst_port,
+        mark: config.fwmark,
+    }
+    let r: net.netlink.Route = net.netlink.Netlink.route_lookup(query) catch { e => fail .Netlink(e) }
+    let ro: RouteOut = route_to_out(r)
+    if config.output_format is .Json { return json_pretty(ro) }
+    "${format_route_line(ro)}\n"
+}
+
+priv fn run_neigh(config: CliConfig) -> str needs { net.netlink.Netlink } fails { Error } {
+    let links: Vec<net.netlink.Link> = net.netlink.Netlink.list_links() catch { e => fail .Netlink(e) }
+    let neighs: Vec<net.netlink.Neighbor> = net.netlink.Netlink.list_neighbors(config.family) catch { e => fail .Netlink(e) }
+    let items: Vec<NeighOut> = []
+    for i in 0..neighs.len() {
+        let n: net.netlink.Neighbor = neighs[i]
+        if config.reachable_only && !n.is_reachable() { continue }
+        let dev: str = find_link_name(links, n.if_index)
+        if config.dev_filter is .Some(want) && dev != want { continue }
+        items.push(NeighOut {
+            if_index: n.if_index,
+            dev,
+            dst: n.dst.text(),
+            mac: match n.mac { .Some(m) => .Some(net.netlink.format_mac(m)), .None => .None },
+            state: nud_label(n.state),
+            router: n.is_router(),
+            proxy: (n.flags & net.netlink.NTF_PROXY) != 0u8,
+        })
+    }
+    if config.output_format is .Json { return json_pretty(items) }
+    let out: str = ""
+    for i in 0..items.len() {
+        let it: NeighOut = items[i]
+        out.push("${it.dst} dev ${it.dev}")
+        if it.mac is .Some(m) { out.push(" lladdr ${m}") }
+        if it.router { out.push(" router") }
+        if it.proxy { out.push(" proxy") }
+        out.push(" ${it.state}\n")
+    }
+    out
+}
+
+priv fn run_summary(config: CliConfig) -> str needs { net.netlink.Netlink } fails { Error } {
+    let links: Vec<net.netlink.Link> = net.netlink.Netlink.list_links() catch { e => fail .Netlink(e) }
+    let addrs: Vec<net.netlink.InterfaceAddr> = net.netlink.Netlink.list_addrs(.Unspec) catch { e => fail .Netlink(e) }
+    let routes: Vec<net.netlink.Route> = net.netlink.Netlink.list_routes(.Unspec) catch { e => fail .Netlink(e) }
+    let neighs: Vec<net.netlink.Neighbor> = net.netlink.Netlink.list_neighbors(.Unspec) catch { e => fail .Netlink(e) }
+
+    let up_count: u64 = 0
+    let link_outs: Vec<LinkOut> = []
+    for i in 0..links.len() {
+        if links[i].is_up() { up_count += 1 }
+        link_outs.push(link_to_out(links[i], links))
+    }
+    let v4_cnt: u64 = 0
+    let v6_cnt: u64 = 0
+    for i in 0..addrs.len() {
+        match addrs[i].addr { .V4(_) => v4_cnt += 1, .V6(_) => v6_cnt += 1 }
+    }
+    let defs: Vec<RouteOut> = []
+    for i in 0..routes.len() {
+        if routes[i].dst_len == 0u8 && routes[i].table == net.netlink.RT_TABLE_MAIN {
+            defs.push(route_to_out(routes[i]))
+        }
+    }
+    let sum: SummaryOut = SummaryOut {
+        links_total: links.len(),
+        links_up: up_count,
+        addrs_v4: v4_cnt,
+        addrs_v6: v6_cnt,
+        routes_total: routes.len(),
+        neighbors_total: neighs.len(),
+        default_routes: defs,
+        links: link_outs,
+    }
+    if config.output_format is .Json { return json_pretty(sum) }
+    let out: str = "LINKS: ${sum.links_up}/${sum.links_total} UP | ADDRS: ${sum.addrs_v4} v4, ${sum.addrs_v6} v6 | ROUTES: ${sum.routes_total} | NEIGHBORS: ${sum.neighbors_total}\n"
+    for i in 0..sum.default_routes.len() {
+        out.push("  default(${sum.default_routes[i].family}): ${format_route_line(sum.default_routes[i])}\n")
+    }
+    for i in 0..sum.links.len() {
+        let l: LinkOut = sum.links[i]
+        out.push("  ${l.index}: ${l.name} (${l.oper_state}, mtu ${l.mtu})")
+        if l.mac is .Some(m) { out.push(" ${m}") }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn usage_text() -> str {
+    "nlcli — Linux NETLINK_ROUTE kernel network inspector\n\nUSAGE:\n  nlcli summary [--json]\n  nlcli links [--dev <name>] [--up-only] [--stats] [--json]\n  nlcli addrs [-4|-6|--family v4|v6|all] [--dev <name>] [--json]\n  nlcli routes [-4|-6|--family v4|v6|all] [--table main|local|default|<id>] [--dev <name>] [--json]\n  nlcli route <dst-ip> [--dev <name>] [--dscp <0..63>] [--proto icmp|tcp|udp|icmpv6|<n>] [--dport <p>] [--mark <u32>] [--json]\n  nlcli neigh [-4|-6|--family v4|v6|all] [--dev <name>] [--reachable-only] [--json]\n"
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, net.netlink.Netlink } {
+    let config: CliConfig = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return EXIT_USAGE
+        }
+    }
+    if config.command is .Help {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+        return EXIT_OK
+    }
+    let res = try {
+        match config.command {
+            .Summary => run_summary(config)?,
+            .Links => run_links(config)?,
+            .Addrs => run_addrs(config)?,
+            .Routes => run_routes(config)?,
+            .RouteGet => run_route_get(config)?,
+            .Neigh => run_neigh(config)?,
+            .Help => usage_text(),
+        }
+    }
+    match res {
+        .Ok(txt) => {
+            std.sys.Stdio.write_out(txt) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout: ${kind}") }
+            EXIT_OK
+        },
+        .Err(e) => {
+            match e {
+                .Netlink(.Unsupported) => {
+                    std.sys.Stdio.eprintln("error: NETLINK_ROUTE is only supported on Linux hosts")
+                    EXIT_NET
+                },
+                .Netlink(.NotFound) => {
+                    std.sys.Stdio.eprintln("error: not found")
+                    EXIT_ERROR
+                },
+                .Usage(msg) => {
+                    std.sys.Stdio.eprintln("error: ${msg}")
+                    EXIT_USAGE
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("error: ${e}")
+                    EXIT_NET
+                },
+            }
+        },
+    }
+}

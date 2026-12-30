@@ -275,28 +275,29 @@ priv fn dispatch_tool(
     std.sys.TlsRoots,
     pty.PtySys,
     std.os.Libc,
-    taccli.TacacsSession,
+    tls.Tls,
+    tool.taccli.TacacsSession,
     net.netlink.Netlink,
 } {
     match cmd.lower() {
-        "rad" | "radius" | "radcli" => .Some(radcli.run_live(sub_args)),
-        "dhcp" | "dhcpcli" => .Some(dhcpcli.run_live(sub_args)),
-        "tac" | "tacacs" | "taccli" => .Some(taccli.run_cli(sub_args)),
-        "ssh" | "cli" | "sshcli" => .Some(sshcli.run_cli(sub_args)),
-        "nc" | "netconf" | "nccli" => .Some(nccli.run_cli(sub_args)),
-        "rc" | "restconf" | "rccli" => .Some(rccli.run_live(sub_args)),
-        "gnmi" | "gnmicli" => .Some(gnmicli.run_live(sub_args)),
-        "snmp" | "snmpcli" => .Some(snmpcli.run_live(sub_args)),
-        "dns" | "dnscli" => .Some(dnscli.run_live(sub_args)),
-        "bgp" | "bgpcli" => .Some(bgpcli.run_cli(sub_args)),
-        "bmp" => .Some(bgpcli.run_cli(prepend_arg("bmp", sub_args))),
-        "rpki" => .Some(bgpcli.run_cli(prepend_arg("rpki", sub_args))),
-        "bfd" | "bfdcli" => .Some(bfdcli.run_cli(sub_args)),
-        "sbfd" => .Some(bfdcli.run_cli(prepend_arg("sbfd", sub_args))),
-        "flow" | "ipfix" | "netflow" | "flowcli" => .Some(flowcli.run_cli(sub_args)),
-        "sflow" | "sflowcli" => .Some(sflowcli.run_cli(sub_args)),
-        "syslog" | "log" | "syslogcli" => .Some(syslogcli.run_live(sub_args)),
-        "nl" | "netlink" | "nlcli" => .Some(nlcli.run_cli(sub_args)),
+        "rad" | "radius" | "radcli" => .Some(tool.radcli.run_live(sub_args)),
+        "dhcp" | "dhcpcli" => .Some(tool.dhcpcli.run_live(sub_args)),
+        "tac" | "tacacs" | "taccli" => .Some(tool.taccli.run_cli(sub_args)),
+        "ssh" | "cli" | "sshcli" => .Some(tool.sshcli.run_cli(sub_args)),
+        "nc" | "netconf" | "nccli" => .Some(tool.nccli.run_cli(sub_args)),
+        "rc" | "restconf" | "rccli" => .Some(tool.rccli.run_live(sub_args)),
+        "gnmi" | "gnmicli" => .Some(tool.gnmicli.run_live(sub_args)),
+        "snmp" | "snmpcli" => .Some(tool.snmpcli.run_live(sub_args)),
+        "dns" | "dnscli" => .Some(tool.dnscli.run_live(sub_args)),
+        "bgp" | "bgpcli" => .Some(tool.bgpcli.run_cli(sub_args)),
+        "bmp" => .Some(tool.bgpcli.run_cli(prepend_arg("bmp", sub_args))),
+        "rpki" => .Some(tool.bgpcli.run_cli(prepend_arg("rpki", sub_args))),
+        "bfd" | "bfdcli" => .Some(tool.bfdcli.run_cli(sub_args)),
+        "sbfd" => .Some(tool.bfdcli.run_cli(prepend_arg("sbfd", sub_args))),
+        "flow" | "ipfix" | "netflow" | "flowcli" => .Some(tool.flowcli.run_cli(sub_args)),
+        "sflow" | "sflowcli" => .Some(tool.sflowcli.run_cli(sub_args)),
+        "syslog" | "log" | "syslogcli" => .Some(tool.syslogcli.run_live(sub_args)),
+        "nl" | "netlink" | "nlcli" => .Some(tool.nlcli.run_cli(sub_args)),
         _ => .None,
     }
 }
@@ -317,7 +318,8 @@ pub fn run_cli(
     std.sys.TlsRoots,
     pty.PtySys,
     std.os.Libc,
-    taccli.TacacsSession,
+    tls.Tls,
+    tool.taccli.TacacsSession,
     net.netlink.Netlink,
 } {
     if args.len() == 0 {
@@ -331,7 +333,7 @@ pub fn run_cli(
         return EXIT_OK
     }
     if first == "-v" || first == "-V" || first == "--version" || first == "version" {
-        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.6.0 · ${tool_catalog().len()} tools)\n")
+        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.8.0 · ${tool_catalog().len()} tools)\n")
         return EXIT_OK
     }
     if first == "list" || first == "tools" {
@@ -375,7 +377,7 @@ pub fn run_cli(
 
 /// Process entrypoint for the `bnet` unified binary.
 pub fn main() -> u8 {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.awslc.Sys, tls.awslc.Live, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
         run_cli(std.os.args())
     }
 }

@@ -1,0 +1,597 @@
+/// Unit decode and live UDP loopback sFlow v5 collector tests for `sflowcli`.
+namespace tool.sflowcli
+
+priv fn build_sample_eth_ipv4_tcp() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Dst MAC (6) + Src MAC (6)
+    b.push_bytes([0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55])
+    b.push_bytes([0x66u8, 0x77, 0x88, 0x99, 0xaa, 0xbb])
+    // 802.1Q VLAN 100 + Ethertype IPv4 (0x0800)
+    b.push_u16_be(0x8100u16)
+    b.push_u16_be(100u16)
+    b.push_u16_be(0x0800u16)
+    // IPv4 header (20 bytes): ver=4/ihl=5, len=40, proto=6 (TCP), src=198.51.100.1, dst=203.0.113.8
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x28, 0x00, 0x01, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00])
+    b.push_bytes([198u8, 51, 100, 1])
+    b.push_bytes([203u8, 0, 113, 8])
+    // TCP header (20 bytes): sport=51234, dport=443, flags=0x10 (ACK)
+    b.push_u16_be(51234u16)
+    b.push_u16_be(443u16)
+    b.push_u32_be(1u32)
+    b.push_u32_be(1u32)
+    b.push_bytes([0x50u8, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00])
+    b.into_vec()
+}
+
+test "sflowcli decodes sampled Ethernet/IPv4/TCP headers, BGP gateway, and interface counters over live UDP" {
+    let dg: net.sflow.Datagram = net.sflow.Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])),
+        sub_agent_id: 0u32,
+        sequence_number: 7u32,
+        uptime_ms: 900_000u32,
+        samples: [
+            .Flow {
+                sequence_number: 1u32, source_id_type: 0u32, source_id_index: 10u32,
+                sampling_rate: 1000u32, sample_pool: 1000u32, drops: 0u32,
+                input_if: 10u32, output_if: 20u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
+                        frame_length: 1500u32, stripped: 4u32,
+                        header: build_sample_eth_ipv4_tcp(),
+                    },
+                    .ExtendedGateway {
+                        next_hop: .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 254])),
+                        my_as: 65001u32, src_as: 65001u32, src_peer_as: 65002u32,
+                        dst_as_path: [65002u32, 13335u32],
+                        communities: [(65001u32 << 16) | 100u32],
+                        local_pref: 150u32,
+                    },
+                ],
+            },
+            .Counter {
+                sequence_number: 2u32, source_id_type: 0u32, source_id_index: 10u32,
+                records: [
+                    .GenericInterface(net.sflow.InterfaceCounters {
+                        if_index: 10u32, if_speed: 100_000_000_000u64, if_status: 3u32,
+                        in_octets: 987654321u64, out_octets: 123456789u64,
+                    }),
+                ],
+            },
+        ],
+    }
+    let wire: Vec<u8> = net.sflow.encode_datagram(dg)
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Offline hex decode
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", std.enc.hex_str(wire.view_of())]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("vlan=100 198.51.100.1:51234 -> 203.0.113.8:443 TCP(6)")
+            assert txt.contains("as_path=[65002 13335]")
+            assert txt.contains("comm=65001:100")
+            assert txt.contains("speed=100G status=up/up")
+        }
+
+        // 2. Live UDP loopback collector
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx_fd)
+        let port: u16 = std.sys.Net.local_port(rx_fd)?
+
+        scope {
+            let sender = fork {
+                let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move tx_fd)
+                std.sys.Net.send_to(tx_fd, std.sys.SocketAddr.localhost(port), wire.view_of())?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig { command: .Listen, max_datagrams: 1u64, timeout_ms: 5000u32, output_format: .Json }
+                    let n: u64 = run_sflow_collector(rx_fd, cfg)?
+                    assert n == 1u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    assert out.contains("192.0.2.1")
+                    assert out.contains("198.51.100.1:51234 -> 203.0.113.8:443")
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}
+
+priv fn build_qinq_mpls_vxlan_udp() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Dst MAC de:ad:be:ef:00:01 + Src MAC de:ad:be:ef:00:02
+    b.push_bytes([0xdeu8, 0xad, 0xbe, 0xef, 0x00, 0x01])
+    b.push_bytes([0xdeu8, 0xad, 0xbe, 0xef, 0x00, 0x02])
+    // QinQ: S-TAG 100 (0x88a8) + C-TAG 200 (0x8100) + MPLS (0x8847)
+    b.push_u16_be(0x88a8u16); b.push_u16_be(100u16)
+    b.push_u16_be(0x8100u16); b.push_u16_be(200u16)
+    b.push_u16_be(0x8847u16)
+    // MPLS stack: 16001 (BoS=0), 24002 (BoS=1)
+    b.push_u32_be((16001u32 << 12u32) | 0x0000_0040u32)
+    b.push_u32_be((24002u32 << 12u32) | 0x0000_0140u32)
+    // Outer IPv4: DSCP=46 (0xb8), TTL=64, proto=17 (UDP), 198.51.100.10 -> 203.0.113.20
+    b.push_bytes([0x45u8, 0xb8, 0x00, 0x5c, 0x00, 0x01, 0x00, 0x00, 64, 17, 0x00, 0x00])
+    b.push_bytes([198u8, 51, 100, 10])
+    b.push_bytes([203u8, 0, 113, 20])
+    // Outer UDP: 55555 -> 4789 (VXLAN)
+    b.push_u16_be(55555u16); b.push_u16_be(4789u16); b.push_u16_be(72u16); b.push_u16_be(0u16)
+    // VXLAN: flags=0x08, VNI=5000 (0x001388)
+    b.push_bytes([0x08u8, 0, 0, 0, 0x00, 0x13, 0x88, 0x00])
+    // Inner Ethernet (14B, ethertype IPv4)
+    b.push_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x08, 0x00])
+    // Inner IPv4: proto=17 (UDP), 10.0.0.1 -> 10.0.0.2
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x20, 0x00, 0x02, 0x00, 0x00, 64, 17, 0x00, 0x00])
+    b.push_bytes([10u8, 0, 0, 1])
+    b.push_bytes([10u8, 0, 0, 2])
+    // Inner UDP: 1234 -> 8080
+    b.push_u16_be(1234u16); b.push_u16_be(8080u16); b.push_u16_be(12u16); b.push_u16_be(0u16)
+    b.into_vec()
+}
+
+priv fn build_gre_ipv4_tcp() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Outer IPv4: proto=47 (GRE), 198.51.100.1 -> 198.51.100.2
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x44, 0x00, 0x03, 0x00, 0x00, 64, 47, 0x00, 0x00])
+    b.push_bytes([198u8, 51, 100, 1])
+    b.push_bytes([198u8, 51, 100, 2])
+    // GRE with Key flag: proto=0x0800 (IPv4), key=42
+    b.push_u16_be(0x2000u16); b.push_u16_be(0x0800u16); b.push_u32_be(42u32)
+    // Inner IPv4: proto=6 (TCP), 172.16.1.1 -> 172.16.2.2
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x28, 0x00, 0x04, 0x00, 0x00, 64, 6, 0x00, 0x00])
+    b.push_bytes([172u8, 16, 1, 1])
+    b.push_bytes([172u8, 16, 2, 2])
+    // Inner TCP ports: 5000 -> 80
+    b.push_u16_be(5000u16); b.push_u16_be(80u16)
+    b.into_vec()
+}
+
+priv fn build_geneve_ipv4_udp() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Outer IPv4: proto=17 (UDP), 10.1.0.1 -> 10.1.0.2
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x60, 0x00, 0x05, 0x00, 0x00, 64, 17, 0x00, 0x00])
+    b.push_bytes([10u8, 1, 0, 1])
+    b.push_bytes([10u8, 1, 0, 2])
+    // Outer UDP: 60000 -> 6081 (Geneve)
+    b.push_u16_be(60000u16); b.push_u16_be(6081u16); b.push_u16_be(68u16); b.push_u16_be(0u16)
+    // Geneve (8B + 4B option): ver=0, opt_len=1, proto=0x6558 (TEB), VNI=7777 (0x001e61)
+    b.push_bytes([0x01u8, 0x00, 0x65, 0x58, 0x00, 0x1e, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00])
+    // Inner Ethernet + IPv4/UDP: 192.0.2.10:1111 -> 192.0.2.20:2222
+    b.push_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x08, 0x00])
+    b.push_bytes([0x45u8, 0x00, 0x00, 0x20, 0x00, 0x06, 0x00, 0x00, 64, 17, 0x00, 0x00])
+    b.push_bytes([192u8, 0, 2, 10])
+    b.push_bytes([192u8, 0, 2, 20])
+    b.push_u16_be(1111u16); b.push_u16_be(2222u16)
+    b.into_vec()
+}
+
+priv fn build_ipv4_icmp_echo() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // IPv4: DSCP=8 (0x20), TTL=55, proto=1 (ICMP), 198.51.100.1 -> 203.0.113.8
+    b.push_bytes([0x45u8, 0x20, 0x00, 0x1c, 0x00, 0x07, 0x00, 0x00, 55, 1, 0x00, 0x00])
+    b.push_bytes([198u8, 51, 100, 1])
+    b.push_bytes([203u8, 0, 113, 8])
+    // ICMP Echo Request: type=8, code=0
+    b.push_bytes([8u8, 0, 0, 0, 0, 1, 0, 1])
+    b.into_vec()
+}
+
+priv fn build_extended_flows_datagram() -> net.sflow.Datagram {
+    net.sflow.Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])),
+        sub_agent_id: 2u32,
+        sequence_number: 55u32,
+        uptime_ms: 123_456u32,
+        samples: [
+            .Flow {
+                sequence_number: 10u32, source_id_type: 0u32, source_id_index: 12u32,
+                sampling_rate: 512u32, sample_pool: 512u32, drops: 0u32,
+                input_if: 12u32, output_if: 24u32,
+                records: [
+                    .SampledEthernet {
+                        length: 1500u32,
+                        src_mac: [0xaau8, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+                        dst_mac: [0xaau8, 0xbb, 0xcc, 0xdd, 0xee, 0x02],
+                        ethertype: 0x0800u32,
+                    },
+                    .SampledIpv4 {
+                        length: 60u32, protocol: 6u32,
+                        src_ip: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]),
+                        dst_ip: std.sys.Ipv4Addr.from_octets([203, 0, 113, 2]),
+                        src_port: 54321u32, dst_port: 443u32, tcp_flags: 0x18u32, tos: 0xb8u32,
+                    },
+                    .SampledIpv6 {
+                        length: 80u32, protocol: 17u32,
+                        src_ip: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                        dst_ip: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                        src_port: 53000u32, dst_port: 53u32, tcp_flags: 0u32, priority: 4u32,
+                    },
+                    .ExtendedMpls {
+                        next_hop: .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 1, 1, 2]))),
+                        in_stack: [16001u32, 24002u32],
+                        out_stack: [16009u32],
+                    },
+                    .ExtendedMplsTunnel { name: "lsp-syd-mel", tunnel_id: 42u32, cos_value: 5u32 },
+                    .ExtendedMplsVc { instance_name: "vrf-corp", vc_id: 900u32, label_cos: 3u32 },
+                    .ExtendedNat {
+                        src_addr: .Some(.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 10]))),
+                        dst_addr: .None,
+                    },
+                    .ExtendedNatPort { src_port: 40001u32, dst_port: 443u32 },
+                    .ExtendedTcpInfo {
+                        dir: 1u32, snd_mss: 1448u32, rcv_mss: 1448u32, unacked: 4u32, lost: 1u32,
+                        retrans: 2u32, pmtu: 1500u32, rtt_us: 12_500u32, rttvar_us: 500u32,
+                        snd_cwnd: 20u32, reordering: 3u32, min_rtt_us: 10_000u32,
+                    },
+                    .ExtendedUser {
+                        src_charset: 4u32, src_user: [0x63u8, 0x61, 0x66, 0xe9],
+                        dst_charset: 106u32, dst_user: std.bytes.of_str("bob"),
+                    },
+                    .ExtendedUrl { direction: 1u32, url: "/v1/health", host: "api.isp.example" },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn build_extended_counters_datagram() -> net.sflow.Datagram {
+    net.sflow.Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])),
+        sub_agent_id: 0u32,
+        sequence_number: 88u32,
+        uptime_ms: 600_000u32,
+        samples: [
+            .Counter {
+                sequence_number: 20u32, source_id_type: 0u32, source_id_index: 5u32,
+                records: [
+                    .EthernetInterface(net.sflow.EthernetCounters {
+                        alignment_errors: 3u32, fcs_errors: 7u32, frame_too_longs: 1u32,
+                        symbol_errors: 2u32, internal_mac_rx_errors: 4u32, internal_mac_tx_errors: 5u32,
+                    }),
+                    .Vlan(net.sflow.VlanCounters {
+                        vlan_id: 400u32, octets: 55_000_000u64, ucast_pkts: 40_000u32,
+                        mcast_pkts: 120u32, bcast_pkts: 15u32, discards: 2u32,
+                    }),
+                    .LagPort(net.sflow.LagPortStats {
+                        actor_system_id: [1u8, 2, 3, 4, 5, 6],
+                        partner_oper_system_id: [6u8, 5, 4, 3, 2, 1],
+                        attached_agg_id: 99u32,
+                        actor_admin_state: 0x3du8,
+                        actor_oper_state: 0x3du8,
+                        partner_admin_state: 0x3cu8,
+                        partner_oper_state: 0x3du8,
+                        lacpdus_rx: 500u32,
+                        lacpdus_tx: 501u32,
+                    }),
+                    .Processor(net.sflow.ProcessorCounters {
+                        cpu_5s: 12u32, cpu_1m: 15u32, cpu_5m: 14u32,
+                        total_memory: 16_000_000_000u64, free_memory: 8_000_000_000u64,
+                    }),
+                    .HostCpu(net.sflow.HostCpuCounters {
+                        load_1m_bits: std.f32.to_bits(1.5f32),
+                        load_5m_bits: std.f32.to_bits(1.25f32),
+                        load_15m_bits: std.f32.to_bits(0.5f32),
+                        proc_run: 3u32, proc_total: 240u32,
+                        cpu_num: 16u32, cpu_speed: 3200u32, uptime: 86_400u32,
+                        cpu_user: 1200u32, cpu_system: 300u32, cpu_idle: 8000u32, cpu_wio: 50u32,
+                    }),
+                    .HostMemory(net.sflow.HostMemoryCounters {
+                        mem_total: 32_000_000_000u64, mem_free: 12_000_000_000u64,
+                        mem_buffers: 500_000_000u64, mem_cached: 4_000_000_000u64,
+                        swap_total: 8_000_000_000u64, swap_free: 7_500_000_000u64,
+                    }),
+                    .HostNet(net.sflow.HostNetCounters {
+                        bytes_in: 9_000_000u64, pkts_in: 8000u32, errs_in: 1u32, drops_in: 2u32,
+                        bytes_out: 4_000_000u64, pkts_out: 4000u32, errs_out: 3u32, drops_out: 4u32,
+                    }),
+                ],
+            },
+        ],
+    }
+}
+
+test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICMP, MAC)" {
+    let dg: net.sflow.Datagram = net.sflow.Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 10])),
+        sequence_number: 11u32,
+        uptime_ms: 42_000u32,
+        samples: [
+            .Flow {
+                sequence_number: 1u32, source_id_type: 0u32, source_id_index: 1u32,
+                sampling_rate: 100u32, sample_pool: 100u32, drops: 0u32, input_if: 1u32, output_if: 2u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
+                        frame_length: 160u32, stripped: 4u32,
+                        header: build_qinq_mpls_vxlan_udp(),
+                    },
+                ],
+            },
+            .Flow {
+                sequence_number: 2u32, source_id_type: 0u32, source_id_index: 2u32,
+                sampling_rate: 100u32, sample_pool: 200u32, drops: 0u32, input_if: 2u32, output_if: 3u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_IPV4,
+                        frame_length: 120u32, stripped: 0u32,
+                        header: build_gre_ipv4_tcp(),
+                    },
+                ],
+            },
+            .Flow {
+                sequence_number: 3u32, source_id_type: 0u32, source_id_index: 3u32,
+                sampling_rate: 100u32, sample_pool: 300u32, drops: 0u32, input_if: 3u32, output_if: 4u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_IPV4,
+                        frame_length: 140u32, stripped: 0u32,
+                        header: build_geneve_ipv4_udp(),
+                    },
+                ],
+            },
+            .Flow {
+                sequence_number: 4u32, source_id_type: 0u32, source_id_index: 4u32,
+                sampling_rate: 100u32, sample_pool: 400u32, drops: 0u32, input_if: 4u32, output_if: 5u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_IPV4,
+                        frame_length: 84u32, stripped: 0u32,
+                        header: build_ipv4_icmp_echo(),
+                    },
+                ],
+            },
+        ],
+    }
+    let hex_dg: str = std.enc.hex_str(net.sflow.encode_datagram(dg).view_of())
+
+    provide { std.sys.Host } {
+        // Text mode with --show-mac
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_dg.clone(), "--show-mac"]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("mac=de:ad:be:ef:00:02->de:ad:be:ef:00:01 qinq=100.200 mpls=[16001,24002]")
+            assert txt.contains("198.51.100.10:55555 -> 203.0.113.20:4789 UDP(17) dscp=46 ttl=64 vxlan=5000 inner=[10.0.0.1:1234 -> 10.0.0.2:8080 UDP(17)]")
+            assert txt.contains("198.51.100.1 -> 198.51.100.2 GRE(47) dscp=0 ttl=64 gre=0x0800 inner=[172.16.1.1:5000 -> 172.16.2.2:80 TCP(6)]")
+            assert txt.contains("10.1.0.1:60000 -> 10.1.0.2:6081 UDP(17) dscp=0 ttl=64 geneve=7777 inner=[192.0.2.10:1111 -> 192.0.2.20:2222 UDP(17)]")
+            assert txt.contains("198.51.100.1 -> 203.0.113.8 ICMP(1) icmp=8/0 dscp=8 ttl=55")
+        }
+
+        // JSON mode with structured HeaderOut verification
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_dg, "--json"]) == EXIT_OK
+            let raw_json: str = std.sys.Stdio.Capture.stdout_text()?
+            let parsed: DatagramOut = std.json.decode<DatagramOut>(raw_json.trim())?
+            assert parsed.sample_count == 4u64
+            let .Some(h0) = parsed.samples[0].header else { assert false; return }
+            assert h0.src_mac == .Some("de:ad:be:ef:00:02")
+            assert h0.dst_mac == .Some("de:ad:be:ef:00:01")
+            assert h0.outer_vlan_id == .Some(100u16)
+            assert h0.vlan_id == .Some(200u16)
+            assert h0.mpls_labels == [16001u32, 24002u32]
+            assert h0.dscp == .Some(46u8) && h0.ttl == .Some(64u8)
+            assert h0.vxlan_vni == .Some(5000u32)
+            assert h0.inner_src_ip == .Some("10.0.0.1") && h0.inner_dst_ip == .Some("10.0.0.2")
+            assert h0.inner_ip_proto == .Some(17u8)
+            assert h0.inner_src_port == .Some(1234u16) && h0.inner_dst_port == .Some(8080u16)
+
+            let .Some(h1) = parsed.samples[1].header else { assert false; return }
+            assert h1.gre_protocol == .Some("0x0800")
+            assert h1.inner_src_ip == .Some("172.16.1.1") && h1.inner_dst_port == .Some(80u16)
+
+            let .Some(h2) = parsed.samples[2].header else { assert false; return }
+            assert h2.geneve_vni == .Some(7777u32)
+            assert h2.inner_dst_port == .Some(2222u16)
+
+            let .Some(h3) = parsed.samples[3].header else { assert false; return }
+            assert h3.icmp_type == .Some(8u8) && h3.icmp_code == .Some(0u8)
+            assert h3.dscp == .Some(8u8) && h3.ttl == .Some(55u8)
+        }
+    }
+}
+
+test "sflowcli decodes all v0.6.0 extended flow records in text and JSON" {
+    let hex_dg: str = std.enc.hex_str(net.sflow.encode_datagram(build_extended_flows_datagram()).view_of())
+
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_dg.clone()]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("eth len=1500 aa:bb:cc:dd:ee:01 -> aa:bb:cc:dd:ee:02 ethertype=0x0800")
+            assert txt.contains("ipv4 len=60 198.51.100.1:54321 -> 203.0.113.2:443 TCP(6) tcp_flags=0x18 tos=0xb8")
+            assert txt.contains("ipv6 len=80 [2001:db8::1]:53000 -> [2001:db8::2]:53 UDP(17) priority=4")
+            assert txt.contains("mpls nh=10.1.1.2 in=[16001,24002] out=[16009]")
+            assert txt.contains("mpls_tunnel name=lsp-syd-mel id=42 cos=5")
+            assert txt.contains("mpls_vc instance=vrf-corp vc_id=900 cos=3")
+            assert txt.contains("nat src=100.64.0.10 dst=-")
+            assert txt.contains("nat_port src_port=40001 dst_port=443")
+            assert txt.contains("tcp_info dir=rx(1) snd_mss=1448 rcv_mss=1448 pmtu=1500 cwnd=20 unacked=4 lost=1 retrans=2 reordering=3 rtt=12500us rttvar=500us min_rtt=10000us")
+            assert txt.contains("user src=0x636166e9(charset=latin1(4)) dst=bob(charset=utf8(106))")
+            assert txt.contains("url dir=src host=api.isp.example url=/v1/health")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_dg, "--json"]) == EXIT_OK
+            let parsed: DatagramOut = std.json.decode<DatagramOut>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+            assert parsed.agent == "10.0.0.1"
+            assert parsed.sample_count == 1u64
+            assert parsed.samples[0].kind == "flow"
+            assert parsed.samples[0].details.len() == 11u64
+        }
+    }
+}
+
+test "sflowcli decodes all v0.6.0 switch and host counter records in text and JSON" {
+    let hex_dg: str = std.enc.hex_str(net.sflow.encode_datagram(build_extended_counters_datagram()).view_of())
+
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_dg.clone(), "--counters-only"]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("eth align=3 fcs=7 frame_too_long=1 symbol=2 mac_rx_err=4 mac_tx_err=5")
+            assert txt.contains("vlan id=400 octets=55000000 ucast=40000 mcast=120 bcast=15 discards=2")
+            assert txt.contains("lag agg=99 actor=01:02:03:04:05:06(admin=0x3d,oper=0x3d) partner=06:05:04:03:02:01(admin=0x3c,oper=0x3d) lacp_rx=500 lacp_tx=501")
+            assert txt.contains("processor cpu_5s=12% cpu_1m=15% cpu_5m=14% mem_total=16000000000 mem_free=8000000000")
+            assert txt.contains("host_cpu cpus=16 speed=3200MHz uptime=86400s load=1.50/1.25/0.50 procs=3/240 user=1200 sys=300 idle=8000 wio=50")
+            assert txt.contains("host_mem total=32000000000 free=12000000000 cached=4000000000 buffers=500000000 swap_free=7500000000/8000000000")
+            assert txt.contains("host_net in_bytes=9000000 in_pkts=8000 in_err=1 in_drop=2 out_bytes=4000000 out_pkts=4000 out_err=3 out_drop=4")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["decode", hex_dg, "--json"]) == EXIT_OK
+            let raw_json: str = std.sys.Stdio.Capture.stdout_text()?
+            assert raw_json.contains("host_cpu cpus=16")
+            assert raw_json.contains("host_mem total=32000000000")
+            assert raw_json.contains("host_net in_bytes=9000000")
+            let parsed: DatagramOut = std.json.decode<DatagramOut>(raw_json.trim())?
+            assert parsed.agent == "10.0.0.2"
+            assert parsed.sample_count == 1u64
+            assert parsed.samples[0].kind == "counter"
+            assert parsed.samples[0].summary.contains("eth align=3 fcs=7")
+            assert parsed.samples[0].details.len() == 6u64
+        }
+    }
+}
+
+test "sflowcli live UDP loopback streams tunnel flows, extended flows, and host counters" {
+    let tunnel_dg: net.sflow.Datagram = net.sflow.Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 9])),
+        sequence_number: 1u32,
+        uptime_ms: 10_000u32,
+        samples: [
+            .Flow {
+                sequence_number: 1u32, source_id_type: 0u32, source_id_index: 1u32,
+                sampling_rate: 256u32, sample_pool: 256u32, drops: 0u32, input_if: 1u32, output_if: 2u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
+                        frame_length: 160u32, stripped: 4u32,
+                        header: build_qinq_mpls_vxlan_udp(),
+                    },
+                ],
+            },
+        ],
+    }
+    let w1: Vec<u8> = net.sflow.encode_datagram(tunnel_dg)
+    let w2: Vec<u8> = net.sflow.encode_datagram(build_extended_flows_datagram())
+    let w3: Vec<u8> = net.sflow.encode_datagram(build_extended_counters_datagram())
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx_fd)
+        let port: u16 = std.sys.Net.local_port(rx_fd)?
+
+        scope {
+            let sender = fork {
+                let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move tx_fd)
+                std.sys.Net.send_to(tx_fd, std.sys.SocketAddr.localhost(port), w1.view_of())?
+                std.sys.Net.send_to(tx_fd, std.sys.SocketAddr.localhost(port), w2.view_of())?
+                std.sys.Net.send_to(tx_fd, std.sys.SocketAddr.localhost(port), w3.view_of())?
+                0u8
+            }
+            let coll_res = try {
+                provide { std.sys.Stdio.Capture } {
+                    let cfg: CliConfig = CliConfig {
+                        command: .Listen,
+                        max_datagrams: 3u64,
+                        timeout_ms: 5000u32,
+                        show_mac: true,
+                        output_format: .Json,
+                    }
+                    let n: u64 = run_sflow_collector(rx_fd, cfg)?
+                    assert n == 3u64
+                    let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                    let lines: Vec<str> = out.trim().lines()
+                    assert lines.len() == 3u64
+                    let saw_tunnel: bool = false
+                    let saw_flows: bool = false
+                    let saw_counters: bool = false
+                    for i in 0..lines.len() {
+                        let d: DatagramOut = std.json.decode<DatagramOut>(lines[i]) catch { _ => fail Error.Io("json") }
+                        if d.agent == "10.0.0.9" {
+                            assert d.samples[0].summary.contains("mac=de:ad:be:ef:00:02->de:ad:be:ef:00:01 qinq=100.200 mpls=[16001,24002]")
+                            assert d.samples[0].summary.contains("vxlan=5000 inner=[10.0.0.1:1234 -> 10.0.0.2:8080 UDP(17)]")
+                            saw_tunnel = true
+                        } else if d.agent == "10.0.0.1" {
+                            assert d.samples[0].details.len() == 11u64
+                            saw_flows = true
+                        } else if d.agent == "10.0.0.2" {
+                            assert d.samples[0].summary.contains("eth align=3 fcs=7")
+                            assert d.samples[0].details.len() == 6u64
+                            saw_counters = true
+                        }
+                    }
+                    assert saw_tunnel && saw_flows && saw_counters
+                }
+            }
+            let _ = sender.join()?
+            coll_res?
+        }
+    }
+}
+
+test "sflowcli parses CLI flags including --show-mac and handles MPLS-in-GRE and edge-case fields" {
+    let cfg1: CliConfig = parse_args([
+        "listen", "--listen", "127.0.0.1", "--port", "6344", "--agent", "10.0.0.1",
+        "--flows-only", "--count", "5", "--timeout-ms", "2000", "--show-mac", "--hex", "--json",
+    ])?
+    assert cfg1.command is .Listen
+    assert cfg1.listen_ip == "127.0.0.1" && cfg1.port == 6344u16
+    assert cfg1.agent_filter == .Some("10.0.0.1")
+    assert cfg1.sample_filter is .FlowsOnly
+    assert cfg1.max_datagrams == 5u64 && cfg1.timeout_ms == 2000u32
+    assert cfg1.show_mac && cfg1.show_hex && cfg1.output_format is .Json
+
+    let cfg2: CliConfig = parse_args(["decode", "deadbeef", "--counters-only", "--show-mac"])?
+    assert cfg2.command is .Decode && cfg2.decode_hex == "deadbeef"
+    assert cfg2.sample_filter is .CountersOnly && cfg2.show_mac
+
+    // MPLS-in-GRE (GRE proto 0x8847 -> MPLS label 30001 -> inner IPv4/TCP) + ExtendedMpls with next_hop=.None
+    let mgre: std.bytes.Bytes = std.bytes.Bytes.new()
+    mgre.push_bytes([0x45u8, 0x00, 0x00, 0x40, 0, 5, 0, 0, 64, 47, 0, 0, 198, 51, 100, 1, 198, 51, 100, 2])
+    mgre.push_u16_be(0x0000u16); mgre.push_u16_be(0x8847u16)
+    mgre.push_u32_be((30001u32 << 12u32) | 0x0000_0140u32)
+    mgre.push_bytes([0x45u8, 0x00, 0x00, 0x28, 0, 6, 0, 0, 64, 6, 0, 0, 10, 10, 1, 1, 10, 10, 2, 2])
+    mgre.push_u16_be(33333u16); mgre.push_u16_be(179u16)
+
+    let dg: net.sflow.Datagram = net.sflow.Datagram {
+        agent_addr: .V6(std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9])),
+        sequence_number: 99u32,
+        samples: [
+            .Flow {
+                sequence_number: 1u32, source_id_type: 0u32, source_id_index: 1u32,
+                sampling_rate: 100u32, sample_pool: 100u32, drops: 0u32, input_if: 1u32, output_if: 2u32,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_IPV4,
+                        frame_length: 96u32, stripped: 0u32,
+                        header: mgre.into_vec(),
+                    },
+                    .ExtendedMpls { next_hop: .None, in_stack: [100u32], out_stack: [200u32] },
+                ],
+            },
+            .Counter {
+                sequence_number: 2u32, source_id_type: 0u32, source_id_index: 1u32,
+                records: [
+                    .HostCpu(net.sflow.HostCpuCounters {
+                        load_1m_bits: std.f32.to_bits(std.f32.NAN),
+                        load_5m_bits: std.f32.to_bits(std.f32.INFINITY),
+                        load_15m_bits: std.f32.to_bits(0.05f32),
+                        cpu_num: 4u32, uptime: 120u32,
+                        cpu_nice: 10u32, cpu_intr: 2u32, cpu_sintr: 1u32,
+                        interrupts: 500u32, contexts: 900u32,
+                    }),
+                ],
+            },
+        ],
+    }
+    let out: DatagramOut = decode_datagram_out(net.sflow.encode_datagram(dg).view_of(), DecodeOptions {})?
+    assert out.agent == "2001:db8::9"
+    assert out.samples[0].summary.contains("mpls=[30001] 198.51.100.1 -> 198.51.100.2 GRE(47) dscp=0 ttl=64 gre=0x8847 inner=[10.10.1.1:33333 -> 10.10.2.2:179 TCP(6)]")
+    assert out.samples[0].details[0] == "mpls in=[100] out=[200]"
+    assert out.samples[1].summary.contains("load=nan/inf/0.05")
+    assert out.samples[1].summary.contains("nice=10 intr=2 sintr=1 irqs=500 ctx=900")
+}

@@ -1,0 +1,18 @@
+Package {
+    name: "tool.bfdcli"
+    src: "."
+    caps: [.Stdio, .Env, .Net, .Random, .Clock]
+    test_caps: [.Stdio, .Env, .Net, .Random, .Clock, .Scheduler]
+    deps: [
+        Dep {
+            name: "net.bfd"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.8.0"
+                path: "pkg/bfd"
+            }
+            caps: [.Net]
+        }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+    ]
+}

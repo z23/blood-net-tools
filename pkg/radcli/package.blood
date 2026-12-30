@@ -1,0 +1,18 @@
+Package {
+    name: "tool.radcli"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
+    test_caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Scheduler]
+    deps: [
+        Dep {
+            name: "net.radius"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.8.0"
+                path: "pkg/radius"
+            }
+            caps: [.Net, .Random]
+        }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+    ]
+}
