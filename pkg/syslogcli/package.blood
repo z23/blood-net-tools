@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep {
             name: "net.syslog"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.0", path: "pkg/syslog" }
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.1", path: "pkg/syslog" }
             caps: [.Clock, .Fs, .Net, .Random]
         },
         Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] },

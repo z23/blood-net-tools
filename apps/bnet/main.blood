@@ -333,7 +333,7 @@ pub fn run_cli(
         return EXIT_OK
     }
     if first == "-v" || first == "-V" || first == "--version" || first == "version" {
-        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.9.0 · ${tool_catalog().len()} tools)\n")
+        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.9.1 · ${tool_catalog().len()} tools)\n")
         return EXIT_OK
     }
     if first == "list" || first == "tools" {
