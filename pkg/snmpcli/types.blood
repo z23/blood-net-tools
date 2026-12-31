@@ -54,7 +54,7 @@ pub enum SecretSource {
     Inline(str),
 }
 
-pub impl std.Show for SecretSource {
+impl std.Show for SecretSource {
     fn show(s: SecretSource, mut out: str) {
         match s {
             .DefaultEnv => out.push("DefaultEnv"),
