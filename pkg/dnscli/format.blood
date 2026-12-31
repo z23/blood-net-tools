@@ -341,6 +341,10 @@ pub fn format_rdata(rd: net.dns.Rdata) -> str {
                 "${hash_alg} ${flags} ${iterations} ${salt_str} ${next_b32}"
             }
         },
+        .Nsec3Param { hash_alg, flags, iterations, salt } => {
+            let salt_str: str = if salt.len() == 0 { "-" } else { hex_encode_upper(salt.view_of()) }
+            "${hash_alg} ${flags} ${iterations} ${salt_str}"
+        },
         .Tlsa { usage, selector, matching_type, cert_data } => {
             "${usage} ${selector} ${matching_type} ${hex_encode_upper(cert_data.view_of())}"
         },

@@ -1,17 +1,17 @@
 Package {
     name: "tool.dnscli"
     src: "."
-    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
-    test_caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Scheduler]
+    caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler]
+    test_caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler]
     deps: [
         Dep {
             name: "net.dns"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.8.0"
+                tag: "v0.9.0"
                 path: "pkg/dns"
             }
-            caps: [.Net, .Random]
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
     ]

@@ -376,19 +376,13 @@ priv fn format_header_summary(h: net.sflow.HeaderSummary, show_mac: bool) -> str
     out
 }
 
-priv fn format_flow_sample(
-    seq: u32,
-    src_type: u32,
-    src_idx: u32,
-    rate: u32,
-    in_if: u32,
-    out_if: u32,
+priv fn append_flow_records(
     records: Vec<net.sflow.FlowRecord>,
     show_mac: bool,
-) -> SampleOut {
-    let summary: str = "rate=1:${rate} in=${in_if} out=${out_if}"
-    let details: Vec<str> = []
-    let header_out: Option<HeaderOut> = .None
+    mut summary: str,
+    mut details: Vec<str>,
+    mut header_out: Option<HeaderOut>,
+) {
     for i in 0..records.len() {
         match records[i] {
             .RawPacketHeader { header_protocol, frame_length, header, .. } => {
@@ -436,15 +430,23 @@ priv fn format_flow_sample(
                 details.push("switch vlan=${src_vlan}->${dst_vlan} pcp=${src_priority}->${dst_priority}")
             },
             .ExtendedRouter { next_hop, src_mask_len, dst_mask_len } => {
-                details.push("router nh=${next_hop.text()} masks=/${src_mask_len}->/${dst_mask_len}")
+                details.push("router nh=${opt_ip_dash(next_hop)} masks=/${src_mask_len}->/${dst_mask_len}")
             },
             .ExtendedGateway { next_hop, my_as, src_as, src_peer_as, dst_as_path, communities, local_pref } => {
-                let path_str: str = ""
+                let path_parts: Vec<str> = []
                 for j in 0..dst_as_path.len() {
-                    if j > 0 { path_str.push(" ") }
-                    path_str.push("${dst_as_path[j]}")
+                    let seg: net.sflow.AsPathSegment = dst_as_path[j]
+                    let nums: Vec<str> = Vec.with_capacity(seg.asns.len())
+                    for k in 0..seg.asns.len() { nums.push("${seg.asns[k]}") }
+                    let body: str = std.text.join(nums, " ")
+                    match seg.segment_type {
+                        .AsSequence => path_parts.push(body),
+                        .AsSet => path_parts.push("{${body}}"),
+                        .Unknown(t) => path_parts.push("seg${t}(${body})"),
+                    }
                 }
-                let line: str = "bgp nh=${next_hop.text()} my_as=${my_as} src_as=${src_as} peer_as=${src_peer_as} lp=${local_pref}"
+                let path_str: str = std.text.join(path_parts, " ")
+                let line: str = "bgp nh=${opt_ip_dash(next_hop)} my_as=${my_as} src_as=${src_as} peer_as=${src_peer_as} lp=${local_pref}"
                 if path_str.len() > 0 { line.push(" as_path=[${path_str}]") }
                 if communities.len() > 0 {
                     line.push(" comm=")
@@ -483,6 +485,51 @@ priv fn format_flow_sample(
             .ExtendedNatPort { src_port, dst_port } => {
                 details.push("nat_port src_port=${src_port} dst_port=${dst_port}")
             },
+            .ExtendedL2TunnelOut(h) => {
+                details.push("l2_tunnel_out len=${h.length} ${format_mac(h.src_mac)} -> ${format_mac(h.dst_mac)} ethertype=${format_hex_u32_compact(h.ethertype)}")
+            },
+            .ExtendedL2TunnelIn(h) => {
+                details.push("l2_tunnel_in len=${h.length} ${format_mac(h.src_mac)} -> ${format_mac(h.dst_mac)} ethertype=${format_hex_u32_compact(h.ethertype)}")
+            },
+            .ExtendedTunnelIpv4Out(h) => {
+                details.push("ipv4_tunnel_out len=${h.length} ${h.src_ip.text()}:${h.src_port} -> ${h.dst_ip.text()}:${h.dst_port} ${proto_label_u32(h.protocol)}")
+            },
+            .ExtendedTunnelIpv4In(h) => {
+                details.push("ipv4_tunnel_in len=${h.length} ${h.src_ip.text()}:${h.src_port} -> ${h.dst_ip.text()}:${h.dst_port} ${proto_label_u32(h.protocol)}")
+            },
+            .ExtendedTunnelIpv6Out(h) => {
+                details.push("ipv6_tunnel_out len=${h.length} [${h.src_ip.text()}]:${h.src_port} -> [${h.dst_ip.text()}]:${h.dst_port} ${proto_label_u32(h.protocol)}")
+            },
+            .ExtendedTunnelIpv6In(h) => {
+                details.push("ipv6_tunnel_in len=${h.length} [${h.src_ip.text()}]:${h.src_port} -> [${h.dst_ip.text()}]:${h.dst_port} ${proto_label_u32(h.protocol)}")
+            },
+            .ExtendedDecapOut { inner_header_offset } => {
+                details.push("decap_out offset=${inner_header_offset}")
+            },
+            .ExtendedDecapIn { inner_header_offset } => {
+                details.push("decap_in offset=${inner_header_offset}")
+            },
+            .ExtendedVniOut { vni } => {
+                details.push("vni_out=${vni}")
+            },
+            .ExtendedVniIn { vni } => {
+                details.push("vni_in=${vni}")
+            },
+            .ExtendedEgressQueue { queue } => {
+                details.push("egress_queue=${queue}")
+            },
+            .ExtendedAcl { number, name, direction } => {
+                details.push("acl num=${number} name=${name} dir=${direction}")
+            },
+            .ExtendedFunction { symbol } => {
+                details.push("func=${symbol}")
+            },
+            .ExtendedTransit { delay_ns } => {
+                details.push("transit_delay=${delay_ns}ns")
+            },
+            .ExtendedQueue { depth } => {
+                details.push("queue_depth=${depth}")
+            },
             .ExtendedTcpInfo {
                 dir, snd_mss, rcv_mss, unacked, lost, retrans, pmtu,
                 rtt_us, rttvar_us, snd_cwnd, reordering, min_rtt_us,
@@ -496,7 +543,47 @@ priv fn format_flow_sample(
             },
         }
     }
+}
+
+priv fn format_flow_sample(
+    seq: u32,
+    src_type: u32,
+    src_idx: u32,
+    rate: u32,
+    in_if: u32,
+    out_if: u32,
+    records: Vec<net.sflow.FlowRecord>,
+    show_mac: bool,
+) -> SampleOut {
+    let summary: str = "rate=1:${rate} in=${in_if} out=${out_if}"
+    let details: Vec<str> = []
+    let header_out: Option<HeaderOut> = .None
+    append_flow_records(records, show_mac, mut summary, mut details, mut header_out)
     SampleOut { kind: "flow", sequence: seq, source_id: "${src_type}:${src_idx}", summary, details, header: header_out }
+}
+
+priv fn format_discard_sample(
+    seq: u32,
+    src: net.sflow.DataSource,
+    drops: u32,
+    in_if: u32,
+    out_if: u32,
+    drop_reason: u32,
+    records: Vec<net.sflow.FlowRecord>,
+    show_mac: bool,
+) -> SampleOut {
+    let summary: str = "reason=${drop_reason} drops=${drops} in=${in_if} out=${out_if}"
+    let details: Vec<str> = []
+    let header_out: Option<HeaderOut> = .None
+    append_flow_records(records, show_mac, mut summary, mut details, mut header_out)
+    SampleOut {
+        kind: "discard",
+        sequence: seq,
+        source_id: "${src.source_type}:${src.source_index}",
+        summary,
+        details,
+        header: header_out,
+    }
 }
 
 priv fn push_counter_line(move line: str, mut summary: str, mut details: Vec<str>) {
@@ -573,6 +660,45 @@ priv fn format_counter_sample(
                 let line: str = "host_net in_bytes=${n.bytes_in} in_pkts=${n.pkts_in} in_err=${n.errs_in} in_drop=${n.drops_in} out_bytes=${n.bytes_out} out_pkts=${n.pkts_out} out_err=${n.errs_out} out_drop=${n.drops_out}"
                 push_counter_line(move line, mut summary, mut details)
             },
+            .OpticalSfp(s) => {
+                let line: str = "sfp mod=${s.module_id} lanes=${s.lanes.len()}/${s.module_total_lanes} mv=${s.module_supply_voltage} temp_mc=${s.module_temperature}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .Pfc(p) => {
+                let line: str = "pfc req=${p.requests} ind=${p.indications} pause=${p.pause_duration} storm=${p.storm_detected}/${p.storm_restored}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .PortName { name } => {
+                push_counter_line("port_name=${name}", mut summary, mut details)
+            },
+            .HostDisk(d) => {
+                let line: str = "host_disk total=${d.disk_total} free=${d.disk_free} max_used=${d.part_max_used} reads=${d.reads}(${d.bytes_read}B) writes=${d.writes}(${d.bytes_written}B)"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .Mib2Ip(ip) => {
+                let line: str = "mib2_ip in_rx=${ip.ip_in_receives} in_deliv=${ip.ip_in_delivers} forw=${ip.ip_forw_datagrams} out_req=${ip.ip_out_requests} in_disc=${ip.ip_in_discards} out_disc=${ip.ip_out_discards}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .Mib2Icmp(ic) => {
+                let line: str = "mib2_icmp in=${ic.icmp_in_msgs} in_err=${ic.icmp_in_errors} out=${ic.icmp_out_msgs} out_err=${ic.icmp_out_errors}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .Mib2Tcp(t) => {
+                let line: str = "mib2_tcp estab=${t.tcp_curr_estab} opens=${t.tcp_active_opens}/${t.tcp_passive_opens} in_segs=${t.tcp_in_segs} out_segs=${t.tcp_out_segs} retrans=${t.tcp_retrans_segs} in_err=${t.tcp_in_errs} out_rst=${t.tcp_out_rsts}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .Mib2Udp(u) => {
+                let line: str = "mib2_udp in=${u.udp_in_datagrams} out=${u.udp_out_datagrams} no_ports=${u.udp_no_ports} in_err=${u.udp_in_errors}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .HttpCounters(h) => {
+                let line: str = "http get=${h.method_get_count} post=${h.method_post_count} 2xx=${h.status_2xx_count} 3xx=${h.status_3xx_count} 4xx=${h.status_4xx_count} 5xx=${h.status_5xx_count}"
+                push_counter_line(move line, mut summary, mut details)
+            },
+            .AppCounters(a) => {
+                let line: str = "app name=${a.application} ok=${a.status_ok} timeout=${a.errors_timeout} err_5xx=${a.errors_internal_error} err_4xx=${a.errors_bad_request} other=${a.errors_other}"
+                push_counter_line(move line, mut summary, mut details)
+            },
             .Unknown { enterprise, format, data } => {
                 details.push("unknown counter record ${enterprise}:${format} (${data.len()} bytes)")
             },
@@ -594,6 +720,11 @@ pub fn decode_datagram_out(raw: [u8], options: DecodeOptions) -> DatagramOut fai
             .Counter { sequence_number, source_id_type, source_id_index, records } => {
                 if !(options.filter is .FlowsOnly) {
                     samples.push(format_counter_sample(sequence_number, source_id_type, source_id_index, records))
+                }
+            },
+            .DiscardedPacket { sequence_number, source_id, drops, input, output, drop_reason, records } => {
+                if !(options.filter is .CountersOnly) {
+                    samples.push(format_discard_sample(sequence_number, source_id, drops, input, output, drop_reason, records, options.show_mac))
                 }
             },
             .Unknown { enterprise, format, data } => {

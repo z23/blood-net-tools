@@ -64,6 +64,7 @@ priv fn format_afi(afi: net.bgp.Afi) -> str {
         .Ipv4 => "ipv4",
         .Ipv6 => "ipv6",
         .L2vpn => "l2vpn",
+        .BgpLs => "bgp-ls",
         .Other(x) => "afi(${x})",
     }
 }
@@ -74,6 +75,9 @@ priv fn format_safi(safi: net.bgp.Safi) -> str {
         .Multicast => "multicast",
         .LabeledUnicast => "labeled-unicast",
         .Evpn => "evpn",
+        .BgpLs => "bgp-ls",
+        .BgpLsVpn => "bgp-ls-vpn",
+        .SrPolicy => "sr-policy",
         .MplsVpn => "mpls-vpn",
         .FlowSpec => "flowspec",
         .FlowSpecVpn => "flowspec-vpn",
@@ -198,6 +202,19 @@ priv fn format_evpn_route(route: net.bgp.EvpnRoute) -> str {
         },
         .IpPrefix { rd, eth_tag, prefix, gw_ip, label, .. } => {
             "EVPN-T5(rd=${rd},tag=${eth_tag},pfx=${prefix},gw=${gw_ip.text()},label=${label.label})"
+        },
+        .SelectiveMulticast { rd, eth_tag, src_ip, grp_ip, orig_ip, flags } => {
+            let sp: str = match src_ip { .Some(a) => ",src=${a.text()}", .None => "" }
+            let gp: str = match grp_ip { .Some(a) => ",grp=${a.text()}", .None => "" }
+            "EVPN-T6(rd=${rd},tag=${eth_tag}${sp}${gp},orig=${orig_ip.text()},flags=0x${std.enc.hex_str([flags])})"
+        },
+        .MulticastJoinSync { rd, esi, eth_tag, src_ip, grp_ip, orig_ip, flags } => {
+            let sp: str = match src_ip { .Some(a) => ",src=${a.text()}", .None => "" }
+            "EVPN-T7(rd=${rd},esi=${std.enc.hex_str(esi)},tag=${eth_tag}${sp},grp=${grp_ip.text()},orig=${orig_ip.text()},flags=0x${std.enc.hex_str([flags])})"
+        },
+        .MulticastLeaveSync { rd, esi, eth_tag, src_ip, grp_ip, orig_ip, max_resp_time, flags } => {
+            let sp: str = match src_ip { .Some(a) => ",src=${a.text()}", .None => "" }
+            "EVPN-T8(rd=${rd},esi=${std.enc.hex_str(esi)},tag=${eth_tag}${sp},grp=${grp_ip.text()},orig=${orig_ip.text()},mrt=${max_resp_time},flags=0x${std.enc.hex_str([flags])})"
         },
         .Unknown { route_type, data } => {
             "EVPN-T${route_type}(0x${std.enc.hex_str(data.view_of())})"
@@ -376,6 +393,9 @@ priv fn populate_update_attrs(
             .As4Aggregator { asn, addr } => det.push("as4_aggregator=AS${asn}:${addr.text()}"),
             .OriginatorId(ip) => det.push("originator=${ip.text()}"),
             .ClusterList(ips) => det.push("cluster_len=${ips.len()}"),
+            .TunnelEncap(tlvs) => det.push("tunnel_encap=${tlvs.len()}_tlvs"),
+            .BgpLsAttr(tlvs) => det.push("bgp_ls_attr=${tlvs.len()}_tlvs"),
+            .PrefixSid(tlvs) => det.push("prefix_sid=${tlvs.len()}_tlvs"),
             .Unknown { code, .. } => det.push("attr-${code}"),
         }
     }
@@ -713,7 +733,7 @@ pub fn rtr_pdu_to_event(pdu: net.bgp.RtrPdu) -> BgpEvent {
         },
         .EndOfData { version, session_id, serial, refresh_interval, retry_interval, expire_interval } => {
             let det: Vec<str> = ["v${version}", "session=${session_id}", "serial=${serial}"]
-            if version == net.bgp.RTR_VERSION_1 {
+            if version >= net.bgp.RTR_VERSION_1 {
                 det.push("refresh=${refresh_interval}s")
                 det.push("retry=${retry_interval}s")
                 det.push("expire=${expire_interval}s")
@@ -730,6 +750,16 @@ pub fn rtr_pdu_to_event(pdu: net.bgp.RtrPdu) -> BgpEvent {
                 protocol: "rtr", kind: "ROUTER-KEY",
                 peer_asn: .Some(asn),
                 details: ["v${version}", "action=${act}", "origin=AS${asn}", "ski=0x${std.enc.hex_str(ski)}", "spki=${spki.len()}B"],
+            }
+        },
+        .Aspa { version, announce, customer_asn, provider_asns } => {
+            let act: str = if announce { "announce" } else { "withdraw" }
+            let provs: Vec<str> = Vec.with_capacity(provider_asns.len())
+            for i in 0..provider_asns.len() { provs.push("AS${provider_asns[i]}") }
+            BgpEvent {
+                protocol: "rtr", kind: "ASPA",
+                peer_asn: .Some(customer_asn),
+                details: ["v${version}", "action=${act}", "customer=AS${customer_asn}", "providers=[${std.text.join(provs, ",")}]"],
             }
         },
         .ErrorReport { version, error_code, erroneous_pdu, error_text } => BgpEvent {

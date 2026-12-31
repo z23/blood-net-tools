@@ -305,7 +305,7 @@ priv fn encode_send_wire(msg: net.syslog.Message, config: CliConfig) -> Vec<u8> 
 
 priv fn execute_send(
     config: CliConfig,
-) -> SyslogEventOut needs { std.sys.Dns, std.sys.Net, net.syslog.Syslog } fails { Error } {
+) -> SyslogEventOut needs { std.sys.Dns, std.sys.Net, std.sys.Poll, net.syslog.Syslog } fails { Error } {
     let dst: std.sys.SocketAddr = cliutil.resolve_target(config.target, net.syslog.PORT_UDP, config.port_override) catch {
         e => fail map_target_err(e)
     }

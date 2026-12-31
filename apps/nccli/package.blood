@@ -2,8 +2,8 @@ Package {
     name: "nccli"
     entry: "nccli.main"
     src: "."
-    caps: [.Stdio, .Env, .Fs, .Process, .Clock]
+    caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock]
     deps: [
-        Dep { name: "tool.nccli", source: .Path { path: "../../pkg/nccli" }, caps: [.Stdio, .Env, .Fs, .Process, .Clock] }
+        Dep { name: "tool.nccli", source: .Path { path: "../../pkg/nccli" }, caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock] }
     ]
 }

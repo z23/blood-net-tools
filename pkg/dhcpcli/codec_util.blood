@@ -336,6 +336,7 @@ priv fn format_relay_subopt(sub: net.dhcp.RelaySubOption) -> str {
         .SubscriberId(s) => "subscriber-id=\"${s}\"",
         .VendorSpecific { enterprise_id, data } => "vendor(${enterprise_id})=0x${std.enc.hex_str(data.view_of())}",
         .ServerIdOverride(ip) => "server-id-override=${ip.text()}",
+        .RelayId(b) => "relay-id=${format_bytes_smart(b.view_of())}",
         .VrfName(vrf) => "vrf=\"${vrf}\"",
         .VpnId { oui, index } => "vpn-id=${std.enc.hex_str(oui)}:${index}",
         .Raw { code, data } => if code == 12u8 {
@@ -388,6 +389,8 @@ pub fn v6_msg_type_label(t: net.dhcp.V6MessageType) -> str {
         .LeaseQueryReply => "LEASEQUERY-REPLY",
         .LeaseQueryData => "LEASEQUERY-DATA",
         .LeaseQueryDone => "LEASEQUERY-DONE",
+        .Dhcpv4Query => "DHCPV4-QUERY",
+        .Dhcpv4Response => "DHCPV4-RESPONSE",
         .Other(v) => "DHCPv6-Type-${v}",
     }
 }
@@ -411,53 +414,80 @@ pub fn v6_status_label(code: u16) -> str {
     }
 }
 
+priv fn format_vendor_tlvs(tlvs: Vec<net.dhcp.VendorTlv>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(tlvs.len())
+    for i in 0..tlvs.len() {
+        parts.push("tlv${tlvs[i].code}=${format_bytes_smart(tlvs[i].data.view_of())}")
+    }
+    std.text.join(parts, "; ")
+}
+
 priv fn format_option43_tlvs(raw: [u8]) -> str {
     if (try net.dhcp.decode_option43_tlvs(raw)).ok() is .Some(tlvs) && tlvs.len() > 0 {
-        let parts: Vec<str> = Vec.with_capacity(tlvs.len())
-        for i in 0..tlvs.len() {
-            parts.push("tlv${tlvs[i].code}=${format_bytes_smart(tlvs[i].data.view_of())}")
-        }
-        return std.text.join(parts, "; ")
+        return format_vendor_tlvs(tlvs)
     }
     format_bytes_smart(raw)
+}
+
+priv fn format_vi_entries(entries: Vec<net.dhcp.ViVendorEntry>, decode_sub_tlvs: bool) -> str {
+    let parts: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e: net.dhcp.ViVendorEntry = entries[i]
+        if decode_sub_tlvs {
+            if (try net.dhcp.decode_option43_tlvs(e.data.view_of())).ok() is .Some(sub_tlvs) && sub_tlvs.len() > 0 {
+                parts.push("pen=${e.enterprise_id} [${format_vendor_tlvs(sub_tlvs)}]")
+                continue
+            }
+        }
+        parts.push("pen=${e.enterprise_id}=${format_bytes_smart(e.data.view_of())}")
+    }
+    std.text.join(parts, "; ")
 }
 
 priv fn format_vi_vendor_opt(raw: [u8], decode_sub_tlvs: bool) -> str {
     if (try net.dhcp.decode_vi_vendor(raw)).ok() is .Some(entries) && entries.len() > 0 {
-        let parts: Vec<str> = Vec.with_capacity(entries.len())
-        for i in 0..entries.len() {
-            let e: net.dhcp.ViVendorEntry = entries[i]
-            if decode_sub_tlvs {
-                if (try net.dhcp.decode_option43_tlvs(e.data.view_of())).ok() is .Some(sub_tlvs) && sub_tlvs.len() > 0 {
-                    let subs: Vec<str> = Vec.with_capacity(sub_tlvs.len())
-                    for j in 0..sub_tlvs.len() {
-                        subs.push("tlv${sub_tlvs[j].code}=${format_bytes_smart(sub_tlvs[j].data.view_of())}")
-                    }
-                    parts.push("pen=${e.enterprise_id} [${std.text.join(subs, "; ")}]")
-                    continue
-                }
-            }
-            parts.push("pen=${e.enterprise_id}=${format_bytes_smart(e.data.view_of())}")
-        }
-        return std.text.join(parts, "; ")
+        return format_vi_entries(entries, decode_sub_tlvs)
     }
     format_bytes_smart(raw)
 }
 
+priv fn format_auth(auth: net.dhcp.Auth) -> str {
+    let base: str = "proto=${auth.protocol} alg=${auth.algorithm} rdm=${auth.rdm} replay=${auth.replay_detection}"
+    if auth.auth_info.len() == 0 {
+        return "${base} (auth-request)"
+    }
+    if auth.protocol == net.dhcp.AUTH_PROTO_DELAYED && auth.auth_info.len() == 20 {
+        let sid: u32 = std.bytes.load_u32_be(auth.auth_info.view_of(), 0)
+        let mac_hex: str = std.enc.hex_str(auth.auth_info.view_of()[4..20])
+        return "${base} secret_id=${sid} mac=0x${mac_hex}"
+    }
+    "${base} info=0x${std.enc.hex_str(auth.auth_info.view_of())}"
+}
+
 priv fn format_auth_body(raw: [u8]) -> str {
     if (try net.dhcp.decode_auth(raw)).ok() is .Some(auth) {
-        let base: str = "proto=${auth.protocol} alg=${auth.algorithm} rdm=${auth.rdm} replay=${auth.replay_detection}"
-        if auth.auth_info.len() == 0 {
-            return "${base} (auth-request)"
-        }
-        if auth.protocol == net.dhcp.AUTH_PROTO_DELAYED && auth.auth_info.len() == 20 {
-            let sid: u32 = std.bytes.load_u32_be(auth.auth_info.view_of(), 0)
-            let mac_hex: str = std.enc.hex_str(auth.auth_info.view_of()[4..20])
-            return "${base} secret_id=${sid} mac=0x${mac_hex}"
-        }
-        return "${base} info=0x${std.enc.hex_str(auth.auth_info.view_of())}"
+        return format_auth(auth)
     }
     format_bytes_smart(raw)
+}
+
+priv fn format_u16_list(xs: Vec<u16>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { parts.push("${xs[i]}") }
+    std.text.join(parts, ",")
+}
+
+priv fn format_ntp_subopts(subs: Vec<net.dhcp.NtpSubOption>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(subs.len())
+    for i in 0..subs.len() {
+        match subs[i] {
+            .ServerAddr(ip) => parts.push("srv=${ip.text()}"),
+            .MulticastAddr(ip) => parts.push("mc=${ip.text()}"),
+            .ServerFqdn(fqdn) => parts.push("fqdn=\"${fqdn}\""),
+            .Raw { code, data } => parts.push("sub${code}=${format_bytes_smart(data.view_of())}"),
+        }
+    }
+    std.text.join(parts, "; ")
 }
 
 /// Formats one DHCPv4 option for display and JSON output.
@@ -472,6 +502,7 @@ pub fn format_v4_option(opt: net.dhcp.V4Option) -> FormattedOption {
         .BroadcastAddr(ip) => FormattedOption { code: 28, name: "Broadcast-Address", value: ip.text() },
         .NtpServers(ips) => FormattedOption { code: 42, name: "NTP-Servers", value: join_ipv4s(ips) },
         .VendorSpecific(b) => FormattedOption { code: 43, name: "Vendor-Specific", value: format_option43_tlvs(b.view_of()) },
+        .VendorEncapsulated(tlvs) => FormattedOption { code: 43, name: "Vendor-Specific", value: format_vendor_tlvs(tlvs) },
         .RequestedIp(ip) => FormattedOption { code: 50, name: "Requested-IP", value: ip.text() },
         .LeaseTime(s) => FormattedOption { code: 51, name: "IP-Address-Lease-Time", value: "${s}s" },
         .MessageType(mt) => FormattedOption { code: 53, name: "DHCP-Message-Type", value: v4_msg_type_label(mt) },
@@ -489,13 +520,21 @@ pub fn format_v4_option(opt: net.dhcp.V4Option) -> FormattedOption {
         .ClientId(b) => FormattedOption { code: 61, name: "Client-Identifier", value: format_bytes_smart(b.view_of()) },
         .TftpServerName(s) => FormattedOption { code: 66, name: "TFTP-Server-Name", value: s.clone() },
         .BootfileName(s) => FormattedOption { code: 67, name: "Bootfile-Name", value: s.clone() },
+        .ClientFqdn(f) => FormattedOption { code: 81, name: "Client-FQDN", value: "flags=0x${std.enc.hex_str([f.flags])} rcode=${f.rcode1}/${f.rcode2} \"${f.domain_name}\"" },
         .RelayAgentInfo(subs) => {
             let parts: Vec<str> = Vec.with_capacity(subs.len())
             for i in 0..subs.len() { parts.push(format_relay_subopt(subs[i])) }
             FormattedOption { code: 82, name: "Relay-Agent-Info", value: std.text.join(parts, "; ") }
         },
+        .Auth(a) => FormattedOption { code: 90, name: "Authentication", value: format_auth(a) },
+        .AuthRequest => FormattedOption { code: 90, name: "Authentication", value: "(auth-request)" },
         .ClientLastTransactionTime(s) => FormattedOption { code: 91, name: "Client-Last-Transaction-Time", value: "${s}s ago" },
         .AssociatedIp(ips) => FormattedOption { code: 92, name: "Associated-IP", value: join_ipv4s(ips) },
+        .ClientArch(archs) => FormattedOption { code: 93, name: "Client-System-Arch", value: format_u16_list(archs) },
+        .ClientNdi { iface_type, major, minor } => FormattedOption { code: 94, name: "Client-NDI", value: "type=${iface_type} v${major}.${minor}" },
+        .ClientUuid { kind, data } => FormattedOption { code: 97, name: "Client-UUID", value: "type=${kind} 0x${std.enc.hex_str(data.view_of())}" },
+        .Ipv6OnlyPreferred(s) => FormattedOption { code: 108, name: "IPv6-Only-Preferred", value: "${s}s" },
+        .CaptivePortal(uri) => FormattedOption { code: 114, name: "Captive-Portal", value: uri.clone() },
         .DomainSearch(list) => FormattedOption { code: 119, name: "Domain-Search", value: std.text.join(list, ", ") },
         .ClasslessStaticRoutes(routes) => {
             let parts: Vec<str> = Vec.with_capacity(routes.len())
@@ -505,6 +544,8 @@ pub fn format_v4_option(opt: net.dhcp.V4Option) -> FormattedOption {
             }
             FormattedOption { code: 121, name: "Classless-Static-Routes", value: std.text.join(parts, ", ") }
         },
+        .ViVendorClass(entries) => FormattedOption { code: 124, name: "VI-Vendor-Class", value: format_vi_entries(entries, false) },
+        .ViVendorInfo(entries) => FormattedOption { code: 125, name: "VI-Vendor-Specific", value: format_vi_entries(entries, true) },
         .Raw { code, data } => if code == net.dhcp.OPT4_AUTH {
             FormattedOption { code: 90, name: "Authentication", value: format_auth_body(data.view_of()) }
         } else if code == net.dhcp.OPT4_VI_VENDOR_CLASS {
@@ -567,15 +608,18 @@ priv fn format_v6_option_depth(opt: net.dhcp.V6Option, depth: u64) -> FormattedO
             let suffix: str = if inner.len() > 0 { " [${inner}]" } else { "" }
             FormattedOption { code: 3, name: "IA_NA", value: "iaid=${iaid} t1=${t1}s t2=${t2}s${suffix}" }
         },
-        .IaAddr(a) => FormattedOption { code: 5, name: "IA_ADDR", value: "${a.addr.text()} (pref=${a.preferred_lifetime}s valid=${a.valid_lifetime}s)" },
-        .Oro(codes) => {
-            let parts: Vec<str> = Vec.with_capacity(codes.len())
-            for i in 0..codes.len() { parts.push("${codes[i]}") }
-            FormattedOption { code: 6, name: "Option-Request-ORO", value: std.text.join(parts, ",") }
+        .IaTa { iaid, options } => {
+            let inner: str = format_v6_subopts(options, depth)
+            let suffix: str = if inner.len() > 0 { " [${inner}]" } else { "" }
+            FormattedOption { code: 4, name: "IA_TA", value: "iaid=${iaid}${suffix}" }
         },
+        .IaAddr(a) => FormattedOption { code: 5, name: "IA_ADDR", value: "${a.addr.text()} (pref=${a.preferred_lifetime}s valid=${a.valid_lifetime}s)" },
+        .Oro(codes) => FormattedOption { code: 6, name: "Option-Request-ORO", value: format_u16_list(codes) },
         .Preference(p) => FormattedOption { code: 7, name: "Preference", value: "${p}" },
         .ElapsedTime(t) => FormattedOption { code: 8, name: "Elapsed-Time", value: "${t * 10u16}ms" },
         .RelayMessage(raw) => FormattedOption { code: 9, name: "Relay-Message", value: "${raw.len()} bytes (inner DHCPv6)" },
+        .Auth(a) => FormattedOption { code: 11, name: "Authentication", value: format_auth(a) },
+        .AuthRequest => FormattedOption { code: 11, name: "Authentication", value: "(auth-request)" },
         .StatusCode { code, message } => {
             let detail: str = if message.len() > 0 { "${code} (${v6_status_label(code)}: ${message})" } else { "${code} (${v6_status_label(code)})" }
             FormattedOption { code: 13, name: "Status-Code", value: detail }
@@ -584,6 +628,8 @@ priv fn format_v6_option_depth(opt: net.dhcp.V6Option, depth: u64) -> FormattedO
         .VendorClass { enterprise_id, data } => FormattedOption { code: 16, name: "Vendor-Class", value: "pen=${enterprise_id} (${data.len()} entries)" },
         .VendorOpts { enterprise_id, suboptions } => FormattedOption { code: 17, name: "Vendor-Opts", value: "pen=${enterprise_id} (${suboptions.len()} subopts)" },
         .InterfaceId(b) => FormattedOption { code: 18, name: "Interface-ID", value: format_bytes_smart(b.view_of()) },
+        .ReconfMsg(mt) => FormattedOption { code: 19, name: "Reconfigure-Message", value: v6_msg_type_label(net.dhcp.V6MessageType.from_u8(mt)) },
+        .ReconfAccept => FormattedOption { code: 20, name: "Reconfigure-Accept", value: "true" },
         .DnsServers(ips) => FormattedOption { code: 23, name: "DNS-Recursive-Name-Servers", value: join_ipv6s(ips) },
         .DomainSearch(list) => FormattedOption { code: 24, name: "Domain-Search-List", value: std.text.join(list, ", ") },
         .IaPd { iaid, t1, t2, options } => {
@@ -595,12 +641,72 @@ priv fn format_v6_option_depth(opt: net.dhcp.V6Option, depth: u64) -> FormattedO
         .SntpServers(ips) => FormattedOption { code: 31, name: "SNTP-Servers", value: join_ipv6s(ips) },
         .InfoRefreshTime(s) => FormattedOption { code: 32, name: "Information-Refresh-Time", value: "${s}s" },
         .RemoteId { enterprise_id, data } => FormattedOption { code: 37, name: "Remote-ID", value: "pen=${enterprise_id} ${format_bytes_smart(data.view_of())}" },
+        .ClientFqdn { flags, domain_name } => FormattedOption { code: 39, name: "Client-FQDN", value: "flags=0x${std.enc.hex_str([flags])} \"${domain_name}\"" },
+        .LqQuery { query_type, link_address, options } => {
+            let qlabel: str = v6_lq_query_type_label(query_type)
+            let tail: str = if depth < 3 && options.len() > 0 {
+                " [${format_v6_subopts(options, depth + 1)}]"
+            } else {
+                ""
+            }
+            FormattedOption { code: 44, name: "LQ-Query", value: "type=${qlabel} link=${link_address.text()}${tail}" }
+        },
+        .ClientData(options) => {
+            let val: str = if depth < 3 && options.len() > 0 {
+                format_v6_subopts(options, depth + 1)
+            } else {
+                "(${options.len()} options)"
+            }
+            FormattedOption { code: 45, name: "Client-Data", value: val }
+        },
+        .CltTime(secs) => FormattedOption { code: 46, name: "CLT-Time", value: "${secs}s ago" },
+        .LqRelayData { peer_addr, relay_msg } => FormattedOption { code: 47, name: "LQ-Relay-Data", value: "peer=${peer_addr.text()} (${relay_msg.len()}B relay-msg)" },
+        .LqClientLink(ips) => FormattedOption { code: 48, name: "LQ-Client-Link", value: join_ipv6s(ips) },
+        .RelayId(duid) => FormattedOption { code: 53, name: "Relay-ID", value: format_duid(duid) },
+        .NtpServer(subs) => FormattedOption { code: 56, name: "NTP-Server", value: format_ntp_subopts(subs) },
+        .BootfileUrl(u) => FormattedOption { code: 59, name: "Bootfile-URL", value: u.clone() },
+        .BootfileParam(ps) => FormattedOption { code: 60, name: "Bootfile-Param", value: std.text.join(ps, " ") },
+        .ClientArchType(archs) => FormattedOption { code: 61, name: "Client-Arch-Type", value: format_u16_list(archs) },
+        .AftrName(name) => FormattedOption { code: 64, name: "AFTR-Name", value: name.clone() },
         .ClientLinkLayerAddr { link_type, addr } => if link_type == 1u16 && addr.len() == 6 {
             let mac: [u8; 6] = [addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]]
             FormattedOption { code: 79, name: "Client-Link-Layer-Addr", value: format_mac(mac) }
         } else {
             FormattedOption { code: 79, name: "Client-Link-Layer-Addr", value: "type=${link_type} 0x${std.enc.hex_str(addr.view_of())}" }
         },
+        .Dhcpv4Msg(raw) => FormattedOption { code: 87, name: "DHCPv4-Message", value: "${raw.len()} bytes (inner DHCPv4)" },
+        .Dhcp4o6Server(ips) => FormattedOption { code: 88, name: "DHCP4o6-Server", value: join_ipv6s(ips) },
+        .S46Rule(r) => {
+            let tail: str = if depth < 3 && r.options.len() > 0 { " [${format_v6_subopts(r.options, depth + 1)}]" } else { "" }
+            FormattedOption {
+                code: 89,
+                name: "S46-Rule",
+                value: "flags=0x${std.enc.hex_str([r.flags])} ea_len=${r.ea_len} v4=${r.ipv4_prefix.text()}/${r.prefix4_len} v6=${r.ipv6_prefix.text()}/${r.prefix6_len}${tail}",
+            }
+        },
+        .S46Br(ip) => FormattedOption { code: 90, name: "S46-BR", value: ip.text() },
+        .S46Dmr { prefix_len, prefix } => FormattedOption { code: 91, name: "S46-DMR", value: "${prefix.text()}/${prefix_len}" },
+        .S46V4V6Bind { ipv4_addr, prefix6_len, ipv6_prefix, options } => {
+            let tail: str = if depth < 3 && options.len() > 0 { " [${format_v6_subopts(options, depth + 1)}]" } else { "" }
+            FormattedOption { code: 92, name: "S46-V4V6BIND", value: "v4=${ipv4_addr.text()} v6=${ipv6_prefix.text()}/${prefix6_len}${tail}" }
+        },
+        .S46PortParams { offset, psid_len, psid } => FormattedOption { code: 93, name: "S46-PortParams", value: "offset=${offset} psid_len=${psid_len} psid=${psid}" },
+        .S46ContMape(opts) => FormattedOption {
+            code: 94,
+            name: "S46-Cont-MAPE",
+            value: if depth < 3 && opts.len() > 0 { format_v6_subopts(opts, depth + 1) } else { "(${opts.len()} options)" },
+        },
+        .S46ContMapt(opts) => FormattedOption {
+            code: 95,
+            name: "S46-Cont-MAPT",
+            value: if depth < 3 && opts.len() > 0 { format_v6_subopts(opts, depth + 1) } else { "(${opts.len()} options)" },
+        },
+        .S46ContLw(opts) => FormattedOption {
+            code: 96,
+            name: "S46-Cont-LW",
+            value: if depth < 3 && opts.len() > 0 { format_v6_subopts(opts, depth + 1) } else { "(${opts.len()} options)" },
+        },
+        .CaptivePortal(uri) => FormattedOption { code: 103, name: "Captive-Portal", value: uri.clone() },
         .Raw { code, data } => {
             let raw: [u8] = data.view_of()
             if code == net.dhcp.OPT6_AUTH {

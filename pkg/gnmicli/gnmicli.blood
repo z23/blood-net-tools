@@ -414,6 +414,7 @@ priv fn op_label(op: net.gnmi.UpdateOp) -> str {
     match op {
         .Update => "Update",
         .Replace => "Replace",
+        .UnionReplace => "UnionReplace",
         .Delete => "Delete",
         .Invalid => "Invalid",
         .Unknown(v) => "Unknown(${v})",
@@ -555,6 +556,9 @@ pub fn execute(
                                     break
                                 }
                             }
+                        },
+                        .Some(.Error { code, message }) => {
+                            fail .Gnmi(.Proto { detail: "subscribe error (code=${code}): ${message}" })
                         },
                     }
                 }

@@ -8,10 +8,10 @@ Package {
             name: "net.radius"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.8.0"
+                tag: "v0.9.0"
                 path: "pkg/radius"
             }
-            caps: [.Net, .Random]
+            caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
     ]

@@ -2,8 +2,8 @@ Package {
     name: "taccli"
     entry: "taccli.main"
     src: "."
-    caps: [.Stdio, .Env, .Net, .Random, .Clock]
+    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
     deps: [
-        Dep { name: "tool.taccli", source: .Path { path: "../../pkg/taccli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.taccli", source: .Path { path: "../../pkg/taccli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
     ]
 }
