@@ -2,8 +2,8 @@ Package {
     name: "syslogcli"
     entry: "syslogcli.main"
     src: "."
-    caps: [.Stdio, .Net, .Env]
+    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
     deps: [
-        Dep { name: "tool.syslogcli", source: .Path { path: "../../pkg/syslogcli" }, caps: [.Stdio, .Net, .Env] }
+        Dep { name: "tool.syslogcli", source: .Path { path: "../../pkg/syslogcli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
     ]
 }

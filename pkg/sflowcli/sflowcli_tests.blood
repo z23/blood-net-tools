@@ -33,7 +33,8 @@ test "sflowcli decodes sampled Ethernet/IPv4/TCP headers, BGP gateway, and inter
             .Flow {
                 sequence_number: 1u32, source_id_type: 0u32, source_id_index: 10u32,
                 sampling_rate: 1000u32, sample_pool: 1000u32, drops: 0u32,
-                input_if: 10u32, output_if: 20u32,
+                input_format: .SingleInterface, input_if: 10u32,
+                output_format: .SingleInterface, output_if: 20u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
@@ -41,9 +42,9 @@ test "sflowcli decodes sampled Ethernet/IPv4/TCP headers, BGP gateway, and inter
                         header: build_sample_eth_ipv4_tcp(),
                     },
                     .ExtendedGateway {
-                        next_hop: .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 254])),
+                        next_hop: .Some(.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 254]))),
                         my_as: 65001u32, src_as: 65001u32, src_peer_as: 65002u32,
-                        dst_as_path: [65002u32, 13335u32],
+                        dst_as_path: [net.sflow.AsPathSegment.as_sequence([65002u32, 13335u32])],
                         communities: [(65001u32 << 16) | 100u32],
                         local_pref: 150u32,
                     },
@@ -189,7 +190,8 @@ priv fn build_extended_flows_datagram() -> net.sflow.Datagram {
             .Flow {
                 sequence_number: 10u32, source_id_type: 0u32, source_id_index: 12u32,
                 sampling_rate: 512u32, sample_pool: 512u32, drops: 0u32,
-                input_if: 12u32, output_if: 24u32,
+                input_format: .SingleInterface, input_if: 12u32,
+                output_format: .SingleInterface, output_if: 24u32,
                 records: [
                     .SampledEthernet {
                         length: 1500u32,
@@ -301,7 +303,7 @@ test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICM
         samples: [
             .Flow {
                 sequence_number: 1u32, source_id_type: 0u32, source_id_index: 1u32,
-                sampling_rate: 100u32, sample_pool: 100u32, drops: 0u32, input_if: 1u32, output_if: 2u32,
+                sampling_rate: 100u32, sample_pool: 100u32, drops: 0u32, input_format: .SingleInterface, input_if: 1u32, output_format: .SingleInterface, output_if: 2u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
@@ -312,7 +314,7 @@ test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICM
             },
             .Flow {
                 sequence_number: 2u32, source_id_type: 0u32, source_id_index: 2u32,
-                sampling_rate: 100u32, sample_pool: 200u32, drops: 0u32, input_if: 2u32, output_if: 3u32,
+                sampling_rate: 100u32, sample_pool: 200u32, drops: 0u32, input_format: .SingleInterface, input_if: 2u32, output_format: .SingleInterface, output_if: 3u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_IPV4,
@@ -323,7 +325,7 @@ test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICM
             },
             .Flow {
                 sequence_number: 3u32, source_id_type: 0u32, source_id_index: 3u32,
-                sampling_rate: 100u32, sample_pool: 300u32, drops: 0u32, input_if: 3u32, output_if: 4u32,
+                sampling_rate: 100u32, sample_pool: 300u32, drops: 0u32, input_format: .SingleInterface, input_if: 3u32, output_format: .SingleInterface, output_if: 4u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_IPV4,
@@ -334,7 +336,7 @@ test "sflowcli decodes tunnel-aware headers (QinQ, MPLS, VXLAN, GRE, Geneve, ICM
             },
             .Flow {
                 sequence_number: 4u32, source_id_type: 0u32, source_id_index: 4u32,
-                sampling_rate: 100u32, sample_pool: 400u32, drops: 0u32, input_if: 4u32, output_if: 5u32,
+                sampling_rate: 100u32, sample_pool: 400u32, drops: 0u32, input_format: .SingleInterface, input_if: 4u32, output_format: .SingleInterface, output_if: 5u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_IPV4,
@@ -463,7 +465,7 @@ test "sflowcli live UDP loopback streams tunnel flows, extended flows, and host 
         samples: [
             .Flow {
                 sequence_number: 1u32, source_id_type: 0u32, source_id_index: 1u32,
-                sampling_rate: 256u32, sample_pool: 256u32, drops: 0u32, input_if: 1u32, output_if: 2u32,
+                sampling_rate: 256u32, sample_pool: 256u32, drops: 0u32, input_format: .SingleInterface, input_if: 1u32, output_format: .SingleInterface, output_if: 2u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
@@ -563,7 +565,7 @@ test "sflowcli parses CLI flags including --show-mac and handles MPLS-in-GRE and
         samples: [
             .Flow {
                 sequence_number: 1u32, source_id_type: 0u32, source_id_index: 1u32,
-                sampling_rate: 100u32, sample_pool: 100u32, drops: 0u32, input_if: 1u32, output_if: 2u32,
+                sampling_rate: 100u32, sample_pool: 100u32, drops: 0u32, input_format: .SingleInterface, input_if: 1u32, output_format: .SingleInterface, output_if: 2u32,
                 records: [
                     .RawPacketHeader {
                         header_protocol: net.sflow.HEADER_IPV4,

@@ -456,8 +456,8 @@ priv fn serve_fake_bulk_v6(listener: std.os.Fd) -> u8 needs { std.sys.Net } fail
     }
     let found_lq: bool = false
     for i in 0..options.len() {
-        if options[i] is .Raw { code, data } && code == net.dhcp.OPT6_LQ_QUERY {
-            assert data.len() >= 17 && data[0] == 5u8 // QUERY_BY_REMOTE_ID
+        if options[i] is .LqQuery { query_type, .. } {
+            assert query_type == net.dhcp.LQ6_QUERY_BY_REMOTE_ID // 5u8
             found_lq = true
         }
     }
@@ -626,11 +626,11 @@ priv fn serve_fake_dhcpv4_auth_vendor(fd: std.os.Fd, key_id: u32, key: [u8]) -> 
         let req_pkt: net.dhcp.V4Packet = net.dhcp.decode_v4(rx.view_of()) catch { e => fail .Dhcp(e) }
         match req_pkt.message_type() {
             .Some(.Discover) => {
-                // Verify 11B RFC 3118 auth request and client's Option 43 TLVs
+                // Verify RFC 3118 §5.2 0-byte auth request and client's Option 43 TLVs
                 let ver: net.dhcp.VerifiedDelayedAuthV4 = net.dhcp.verify_v4_delayed_auth(
                     rx.view_of(), key_id, key, .None,
                 ) catch { e => fail .Dhcp(e) }
-                assert ver is .AuthRequest { replay_detection: 1000u64, .. }
+                assert ver is .AuthRequest { replay_detection: 0u64, .. }
                 let saw_opt43: bool = false
                 for i in 0..req_pkt.options.len() {
                     if req_pkt.options[i] is .VendorSpecific(raw43) {

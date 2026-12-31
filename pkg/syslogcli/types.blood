@@ -119,6 +119,7 @@ pub fn framing_label(f: net.syslog.Framing) -> str {
     match f {
         .OctetCounted => "octet",
         .Newline => "newline",
+        .Nul => "nul",
     }
 }
 

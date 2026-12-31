@@ -2,8 +2,8 @@ Package {
     name: "dnscli"
     entry: "dnscli.main"
     src: "."
-    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
+    caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler]
     deps: [
-        Dep { name: "tool.dnscli", source: .Path { path: "../../pkg/dnscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
+        Dep { name: "tool.dnscli", source: .Path { path: "../../pkg/dnscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler] }
     ]
 }

@@ -1485,6 +1485,7 @@ pub fn format_eap_packet(eap: net.radius.EapPacket) -> str {
                             .SuccessResponse => "Success-Response",
                             .FailureRequest { ms_id, message } => "Failure ms-id=${ms_id} \"${message}\"",
                             .FailureResponse => "Failure-Response",
+                            .ChangePassword { ms_id, flags, .. } => "Change-Password ms-id=${ms_id} flags=${flags}",
                         }
                         return "${base} (${detail})"
                     }

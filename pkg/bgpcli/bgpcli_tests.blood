@@ -316,6 +316,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
             attrs: [
                 .Origin(.Igp),
                 .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65001u32] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])),
                 .Unknown { flags: 0xc0u8, code: 7u8, data: [1u8, 2u8, 3u8, 4u8, 5u8] },
             ],
             nlri: [net.bgp.Prefix.v4(198u8, 51u8, 100u8, 0u8, 24u8)],

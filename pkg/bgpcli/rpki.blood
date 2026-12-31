@@ -104,7 +104,7 @@ pub fn run_rpki_client(
                 .Ipv4Prefix { announce, .. } | .Ipv6Prefix { announce, .. } => {
                     if announce {
                         if config.max_vrps is .Some(cap) {
-                            if cap > 0 && table.entries.len() >= cap {
+                            if cap > 0 && table.len() >= cap {
                                 truncated = true
                                 done = true
                                 break
@@ -123,7 +123,7 @@ pub fn run_rpki_client(
                     negotiated_version = version
                     session_id = .Some(sid)
                     serial = .Some(ser)
-                    if version == net.bgp.RTR_VERSION_1 {
+                    if version >= net.bgp.RTR_VERSION_1 {
                         refresh_interval = .Some(ref_i)
                         retry_interval = .Some(ret_i)
                         expire_interval = .Some(exp_i)
@@ -141,10 +141,11 @@ pub fn run_rpki_client(
         }
     }
 
+    let entries: Vec<net.bgp.VrpEntry> = table.entries()
     let ipv4_vrps: u64 = 0
     let ipv6_vrps: u64 = 0
-    for i in 0..table.entries.len() {
-        if table.entries[i].prefix.is_v6() { ipv6_vrps += 1 } else { ipv4_vrps += 1 }
+    for i in 0..entries.len() {
+        if entries[i].prefix.is_v6() { ipv6_vrps += 1 } else { ipv4_vrps += 1 }
     }
 
     let validations: Vec<RovResult> = []
@@ -161,11 +162,11 @@ pub fn run_rpki_client(
         }
     } else {
         let show_limit: u64 = match config.max_vrps {
-            .Some(cap) => if cap < table.entries.len() { cap } else { table.entries.len() },
-            .None => table.entries.len(),
+            .Some(cap) => if cap < entries.len() { cap } else { entries.len() },
+            .None => entries.len(),
         }
         for i in 0..show_limit {
-            let e: net.bgp.VrpEntry = table.entries[i]
+            let e: net.bgp.VrpEntry = entries[i]
             vrps.push(VrpView { prefix: "${e.prefix}", max_len: e.max_len, asn: e.asn })
         }
     }
@@ -182,7 +183,7 @@ pub fn run_rpki_client(
         retry_interval,
         expire_interval,
         pdus_received,
-        vrp_count: table.entries.len(),
+        vrp_count: table.len(),
         ipv4_vrps,
         ipv6_vrps,
         router_keys,

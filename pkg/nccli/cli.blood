@@ -456,19 +456,19 @@ priv fn plan_rpc_sequence(config: CliConfig) -> Vec<PlannedRpc> needs { std.sys.
         .GetConfig => {
             let filter: net.netconf.Filter = resolve_filter(config)?
             match config.with_defaults {
-                .Some(wd) => out.push(.GetConfigWithDefaults { source: config.source_ds, filter, with_defaults: wd }),
-                .None => out.push(.GetConfig { source: config.source_ds, filter }),
+                .Some(wd) => out.push(.GetConfigWithDefaults { source: config.source_ds.clone(), filter, with_defaults: wd }),
+                .None => out.push(.GetConfig { source: config.source_ds.clone(), filter }),
             }
         },
         .EditConfig => {
             let xml_body: str = resolve_payload(config.payload, "edit-config")?
-            if config.auto_lock { out.push(.Lock(config.target_ds)) }
-            out.push(.EditConfig { target: config.target_ds, xml_body, default_op: config.default_op, error_opt: config.error_opt })
-            if config.auto_validate { out.push(.Validate(config.target_ds)) }
+            if config.auto_lock { out.push(.Lock(config.target_ds.clone())) }
+            out.push(.EditConfig { target: config.target_ds.clone(), xml_body, default_op: config.default_op, error_opt: config.error_opt })
+            if config.auto_validate { out.push(.Validate(config.target_ds.clone())) }
             if config.auto_commit || config.confirmed_secs is .Some(_) || config.persist is .Some(_) || config.persist_id is .Some(_) {
                 out.push(.Commit(build_commit_options(config)))
             }
-            if config.auto_lock { out.push(.Unlock(config.target_ds)) }
+            if config.auto_lock { out.push(.Unlock(config.target_ds.clone())) }
         },
         .GetData => {
             let opts: net.netconf.GetDataOptions = net.netconf.GetDataOptions {
@@ -489,15 +489,15 @@ priv fn plan_rpc_sequence(config: CliConfig) -> Vec<PlannedRpc> needs { std.sys.
         .CopyConfig => {
             let source: net.netconf.ConfigSource = match config.copy_source {
                 .Some(src) => match src {
-                    .Datastore(ds) => .Datastore(ds),
+                    .Datastore(ds) => .Datastore(ds.clone()),
                     .Url(u) => .Url(u.clone()),
                     .InlineXml(x) => .InlineXml(x.clone()),
                 },
                 .None => .InlineXml(resolve_payload(config.payload, "copy-config")?),
             }
-            out.push(.CopyConfig { target: config.target_ds, source })
+            out.push(.CopyConfig { target: config.target_ds.clone(), source })
         },
-        .DeleteConfig => out.push(.DeleteConfig(config.target_ds)),
+        .DeleteConfig => out.push(.DeleteConfig(config.target_ds.clone())),
         .KillSession => {
             let sid: u64 = match config.kill_session_id {
                 .Some(id) => id,
@@ -506,11 +506,11 @@ priv fn plan_rpc_sequence(config: CliConfig) -> Vec<PlannedRpc> needs { std.sys.
             out.push(.KillSession(sid))
         },
         .CancelCommit => out.push(.CancelCommit(clone_opt_str(config.persist_id))),
-        .Validate => out.push(.Validate(config.source_ds)),
+        .Validate => out.push(.Validate(config.source_ds.clone())),
         .Commit => out.push(.Commit(build_commit_options(config))),
         .Discard => out.push(.Discard),
-        .Lock => out.push(.Lock(config.target_ds)),
-        .Unlock => out.push(.Unlock(config.target_ds)),
+        .Lock => out.push(.Lock(config.target_ds.clone())),
+        .Unlock => out.push(.Unlock(config.target_ds.clone())),
         .Rpc => out.push(.RawRpc(resolve_payload(config.payload, "rpc")?)),
     }
     out
