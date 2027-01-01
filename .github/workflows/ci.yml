@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint --dead

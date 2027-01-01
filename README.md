@@ -1,6 +1,6 @@
 # blood-net-tools
 
-ISP & network operations CLI suite built in [Blood](https://github.com/anomalyco/blood) (`v0.0.29`) on top of [`z23/blood-net@v0.9.1`](https://github.com/z23/blood-net) ([docs](https://net-tools.bloodpkgs.org/) &middot; [libraries](https://net.bloodpkgs.org/)).
+ISP & network operations CLI suite built in [Blood](https://github.com/anomalyco/blood) (`v0.0.30`) on top of [`z23/blood-net@v0.9.2`](https://github.com/z23/blood-net) ([docs](https://net-tools.bloodpkgs.org/) &middot; [libraries](https://net.bloodpkgs.org/)).
 
 Designed for network engineers who want crisp one-liners for day-to-day triage alongside deep wire-level visibility (`--dry-run`, `--hex`, `--json`, raw protocol overrides, env-var secrets, built-in reference catalogs, and script-friendly exit codes).
 

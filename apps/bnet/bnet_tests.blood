@@ -6,7 +6,7 @@ test "bnet prints help, version, and JSON tool catalog covering all 15 tools" {
         provide { std.sys.Stdio.Capture } {
             assert run_cli(["--help"]) == EXIT_OK
             let help_txt: str = std.sys.Stdio.Capture.stdout_text()?
-            assert help_txt.contains("bnet 0.5.0")
+            assert help_txt.contains("bnet 0.5.1")
             assert help_txt.contains("AAA & ACCESS:")
             assert help_txt.contains("rpki")
 
