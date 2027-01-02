@@ -1,0 +1,14 @@
+Package {
+    name: "whoiscli"
+    entry: "whoiscli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler]
+    deps: [
+        Dep {
+            name: "tool.whoiscli"
+            source: .Path { path: "../../pkg/whoiscli" }
+            caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler]
+        }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+}

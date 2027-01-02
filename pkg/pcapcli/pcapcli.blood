@@ -1,0 +1,960 @@
+/// Layer-2/3/4 packet capture (`capture`), `.pcap` / `.pcapng` reader & format converter (`read`),
+/// capture interface lister (`ifaces`), and Ethernet/VLAN/ARP/IPv4/IPv6/ICMP/NDP/TCP/UDP frame
+/// decoder (`decode`) (`pcapcli`).
+namespace tool.pcapcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_CAPTURE: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { CaptureCmd, ReadCmd, Ifaces, Decode, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WriteFormat { Auto, ClassicPcap, PcapNg }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Pcap(net.pcap.Error),
+    CaptureIo(net.pcap.io.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command = .Help,
+    pub iface: str = "eth0",
+    pub iface_set: bool = false,
+    pub count: u64 = 10,
+    pub count_set: bool = false,
+    pub snaplen: u32 = net.pcap.io.DEFAULT_SNAPLEN,
+    pub promisc: bool = false,
+    pub timeout_ms: u32 = 5000,
+    pub read_path: str = "",
+    pub write_path: Option<str> = .None,
+    pub write_format: WriteFormat = .Auto,
+    pub decode_hex: str = "",
+    pub raw_ip: bool = false,
+    pub dry_run: bool = false,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FrameRow {
+    pub index: u64,
+    pub ts_sec: u64,
+    pub ts_nsec: u32,
+    pub cap_len: u64,
+    pub orig_len: u32,
+    @std.Json(omit_empty)
+    pub src_mac: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub dst_mac: Option<str> = .None,
+    pub vlans: Vec<u16> = [],
+    @std.Json(omit_empty)
+    pub ether_type: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub l3_proto: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub src_addr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub dst_addr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub ttl: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub l4_proto: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub src_port: Option<u16> = .None,
+    @std.Json(omit_empty)
+    pub dst_port: Option<u16> = .None,
+    pub summary: str,
+    @std.Json(omit_empty)
+    pub wire_hex: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct IfaceRow {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub operstate: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub mtu: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub mac: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PcapReport {
+    pub command: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub container_format: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub link_type: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub snaplen: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub promisc: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub written_path: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub written_format: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub written_bytes: Option<u64> = .None,
+    pub packet_count: u64 = 0,
+    pub packets: Vec<FrameRow> = [],
+    pub interfaces: Vec<IfaceRow> = [],
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let clean: str = input.trim()
+    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") {
+        clean[2..clean.len()].clone()
+    } else {
+        clean
+    }
+    let nibs: Vec<u8> = []
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
+        let .Some(n) = std.enc.hex_nibble(b) else { fail .Usage("invalid hex digit in '${input}'") }
+        nibs.push(n)
+    }
+    if nibs.is_empty() || (nibs.len() % 2 != 0) {
+        fail .Usage("hex input must contain a non-empty even number of hex digits")
+    }
+    let out: Vec<u8> = Vec.with_capacity(nibs.len() / 2)
+    let i: u64 = 0
+    while i < nibs.len() {
+        out.push((nibs[i] << 4u8) | nibs[i + 1])
+        i += 2
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.is_empty() { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let cmd: Command = match first {
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        "capture" | "cap" => .CaptureCmd,
+        "read" | "open" => .ReadCmd,
+        "ifaces" | "interfaces" | "devs" => .Ifaces,
+        "decode" => .Decode,
+        _ => fail .Usage("unknown command '${args[0]}' (expected capture, read, ifaces, decode, help)"),
+    }
+    let config: CliConfig = CliConfig { command: cmd }
+    let i: u64 = 1
+
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-i" || tok == "--iface" {
+            let dev: str = take_val(args, i, tok)?.trim()
+            if dev.is_empty() { fail .Usage("--iface must not be empty") }
+            config.iface = dev
+            config.iface_set = true
+            i += 2
+        } else if tok == "-c" || tok == "--count" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 { fail .Usage("--count must be >= 1") }
+            config.count = n
+            config.count_set = true
+            i += 2
+        } else if tok == "-s" || tok == "--snaplen" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > net.pcap.io.MAX_SNAPLEN.to_u64() {
+                fail .Usage("--snaplen must be 1..${net.pcap.io.MAX_SNAPLEN}")
+            }
+            config.snaplen = n.to_u32()
+            i += 2
+        } else if tok == "-p" || tok == "--promisc" {
+            config.promisc = true
+            i += 1
+        } else if tok == "--timeout" || tok == "--timeout-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > 2_000_000_000u64 { fail .Usage("${tok} must be 1..2000000000") }
+            config.timeout_ms = n.to_u32()
+            i += 2
+        } else if tok == "-w" || tok == "--write" {
+            let p: str = take_val(args, i, tok)?.trim()
+            if p.is_empty() { fail .Usage("--write path must not be empty") }
+            config.write_path = .Some(p)
+            i += 2
+        } else if tok == "--format" {
+            let f: str = take_val(args, i, tok)?.trim().lower()
+            config.write_format = match f {
+                "pcap" | "classic" => .ClassicPcap,
+                "pcapng" | "ng" => .PcapNg,
+                _ => fail .Usage("--format expects pcap or pcapng"),
+            }
+            i += 2
+        } else if tok == "--raw-ip" {
+            config.raw_ip = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.dry_run = true
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'pcapcli --help' for usage)")
+        } else if cmd is .ReadCmd {
+            if !config.read_path.is_empty() { fail .Usage("unexpected extra argument '${tok}'") }
+            config.read_path = tok.clone()
+            i += 1
+        } else if cmd is .Decode {
+            if !config.decode_hex.is_empty() { fail .Usage("unexpected extra argument '${tok}'") }
+            config.decode_hex = tok.clone()
+            i += 1
+        } else if (cmd is .CaptureCmd) && !config.iface_set {
+            config.iface = tok.clone()
+            config.iface_set = true
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if (cmd is .ReadCmd) && config.read_path.is_empty() {
+        fail .Usage("read requires an input <.pcap|.pcapng> file path")
+    }
+    if (cmd is .Decode) && config.decode_hex.is_empty() {
+        fail .Usage("decode requires a hex Ethernet or IP frame")
+    }
+    config
+}
+
+priv fn format_hex_u16(val: u16) -> str {
+    let out: str = "0x"
+    std.text.push_hex_u64(mut out, val.to_u64(), 4)
+    out
+}
+
+priv fn format_tcp_flags(flags: u8) -> str {
+    let parts: Vec<str> = []
+    if (flags & net.wire.TCP_SYN) != 0u8 { parts.push("SYN") }
+    if (flags & net.wire.TCP_ACK) != 0u8 { parts.push("ACK") }
+    if (flags & net.wire.TCP_FIN) != 0u8 { parts.push("FIN") }
+    if (flags & net.wire.TCP_RST) != 0u8 { parts.push("RST") }
+    if (flags & net.wire.TCP_PSH) != 0u8 { parts.push("PSH") }
+    if (flags & net.wire.TCP_URG) != 0u8 { parts.push("URG") }
+    if (flags & net.wire.TCP_ECE) != 0u8 { parts.push("ECE") }
+    if (flags & net.wire.TCP_CWR) != 0u8 { parts.push("CWR") }
+    if parts.is_empty() { "NONE" } else { std.text.join(parts, ",") }
+}
+
+priv fn decode_l4_into(
+    proto: u8,
+    is_v6: bool,
+    payload: [u8],
+    mut row: FrameRow,
+) -> str {
+    if proto == net.wire.IP_PROTO_TCP {
+        row.l4_proto = .Some("TCP")
+        if (try net.wire.parse_tcp_header(payload)).ok() is .Some(th) {
+            row.src_port = .Some(th.src_port)
+            row.dst_port = .Some(th.dst_port)
+            let dlen: u64 = if payload.len() >= th.data_offset_bytes {
+                payload.len() - th.data_offset_bytes
+            } else {
+                0u64
+            }
+            return "TCP ${th.src_port} > ${th.dst_port} [${format_tcp_flags(th.flags)}] seq=${th.seq} ack=${th.ack} len=${dlen}"
+        }
+        return "TCP [truncated]"
+    }
+    if proto == net.wire.IP_PROTO_UDP {
+        row.l4_proto = .Some("UDP")
+        if (try net.wire.parse_udp_header(payload)).ok() is .Some(uh) {
+            row.src_port = .Some(uh.src_port)
+            row.dst_port = .Some(uh.dst_port)
+            let dlen: u64 = if uh.length.to_u64() >= net.wire.UDP_HEADER_LEN {
+                uh.length.to_u64() - net.wire.UDP_HEADER_LEN
+            } else {
+                0u64
+            }
+            return "UDP ${uh.src_port} > ${uh.dst_port} len=${dlen}"
+        }
+        return "UDP [truncated]"
+    }
+    if !is_v6 && proto == net.wire.IP_PROTO_ICMP {
+        row.l4_proto = .Some("ICMPv4")
+        if (try net.wire.decode_echo_v4(payload)).ok() is .Some(eh) {
+            let k: str = if eh.is_reply { "Echo-Reply" } else { "Echo-Request" }
+            return "ICMPv4 ${k} id=${eh.ident} seq=${eh.seq}"
+        }
+        if payload.len() >= 2 {
+            return "ICMPv4 type=${payload[0]} code=${payload[1]}"
+        }
+        return "ICMPv4"
+    }
+    if is_v6 && proto == net.wire.IP_PROTO_ICMPV6 {
+        if (try net.l2.decode_ndp_unchecked(payload)).ok() is .Some(ndp) {
+            row.l4_proto = .Some("NDP")
+            return match ndp {
+                .RouterSolicitation { .. } => "ICMPv6 NDP Router-Solicitation",
+                .RouterAdvertisement { cur_hop_limit, .. } => "ICMPv6 NDP Router-Advertisement hop_limit=${cur_hop_limit}",
+                .NeighborSolicitation { target_addr, .. } => {
+                    let tgt: str = std.sys.Ipv6Addr.from_octets(target_addr).text()
+                    "ICMPv6 NDP Neighbor-Solicitation who-has ${tgt}"
+                },
+                .NeighborAdvertisement { target_addr, .. } => {
+                    let tgt: str = std.sys.Ipv6Addr.from_octets(target_addr).text()
+                    "ICMPv6 NDP Neighbor-Advertisement ${tgt}"
+                },
+                .Redirect { target_addr, .. } => {
+                    let tgt: str = std.sys.Ipv6Addr.from_octets(target_addr).text()
+                    "ICMPv6 NDP Redirect ${tgt}"
+                },
+            }
+        }
+        row.l4_proto = .Some("ICMPv6")
+        if (try net.wire.decode_echo_v6(payload)).ok() is .Some(eh6) {
+            let k: str = if eh6.is_reply { "Echo-Reply" } else { "Echo-Request" }
+            return "ICMPv6 ${k} id=${eh6.ident} seq=${eh6.seq}"
+        }
+        if payload.len() >= 2 {
+            return "ICMPv6 type=${payload[0]} code=${payload[1]}"
+        }
+        return "ICMPv6"
+    }
+    row.l4_proto = .Some("proto-${proto}")
+    "proto=${proto} (${payload.len()}B)"
+}
+
+priv fn decode_ip_payload_into(payload: [u8], mut row: FrameRow) -> str {
+    if payload.is_empty() {
+        return "empty"
+    }
+    let ver: u8 = payload[0] >> 4u8
+    if ver == 4u8 {
+        row.l3_proto = .Some("IPv4")
+        if (try net.wire.parse_ipv4_header(payload)).ok() is .Some(ip4) {
+            let src_s: str = ip4.src.text()
+            let dst_s: str = ip4.dst.text()
+            row.src_addr = .Some(src_s.clone())
+            row.dst_addr = .Some(dst_s.clone())
+            row.ttl = .Some(ip4.ttl)
+            let end: u64 = if ip4.total_len.to_u64() >= ip4.ihl_bytes && ip4.total_len.to_u64() <= payload.len() {
+                ip4.total_len.to_u64()
+            } else {
+                payload.len()
+            }
+            let l4_desc: str = decode_l4_into(ip4.protocol, false, payload[ip4.ihl_bytes..end], mut row)
+            return "IPv4 ${src_s} > ${dst_s} ttl=${ip4.ttl} ${l4_desc}"
+        }
+        return "IPv4 [malformed]"
+    }
+    if ver == 6u8 {
+        row.l3_proto = .Some("IPv6")
+        if (try net.wire.parse_ipv6_header(payload)).ok() is .Some(ip6) {
+            let src_s: str = ip6.src.text()
+            let dst_s: str = ip6.dst.text()
+            row.src_addr = .Some(src_s.clone())
+            row.dst_addr = .Some(dst_s.clone())
+            row.ttl = .Some(ip6.hop_limit)
+            let decl_end: u64 = net.wire.IPV6_HEADER_LEN + ip6.payload_len.to_u64()
+            let end: u64 = if decl_end >= ip6.upper_offset && decl_end <= payload.len() {
+                decl_end
+            } else {
+                payload.len()
+            }
+            let l4_desc: str = decode_l4_into(ip6.upper_proto, true, payload[ip6.upper_offset..end], mut row)
+            return "IPv6 ${src_s} > ${dst_s} hlim=${ip6.hop_limit} ${l4_desc}"
+        }
+        return "IPv6 [malformed]"
+    }
+    "raw (${payload.len()}B)"
+}
+
+priv fn decode_ethertype_payload_into(etype: u16, payload: [u8], mut row: FrameRow) -> str {
+    row.ether_type = .Some(format_hex_u16(etype))
+    if etype == net.l2.ETHERTYPE_IPV4 || etype == net.l2.ETHERTYPE_IPV6 {
+        return decode_ip_payload_into(payload, mut row)
+    }
+    if etype == net.l2.ETHERTYPE_ARP {
+        row.l3_proto = .Some("ARP")
+        if (try net.l2.decode_arp(payload)).ok() is .Some(arp) {
+            let spa: str = std.sys.Ipv4Addr.from_octets(arp.spa).text()
+            let tpa: str = std.sys.Ipv4Addr.from_octets(arp.tpa).text()
+            row.src_addr = .Some(spa.clone())
+            row.dst_addr = .Some(tpa.clone())
+            return match arp.oper {
+                .Request => "ARP Request who-has ${tpa} tell ${spa}",
+                .Reply => "ARP Reply ${spa} is-at ${arp.sha.to_str()}",
+                .RarpRequest => "RARP Request ${tpa}",
+                .RarpReply => "RARP Reply ${spa}",
+            }
+        }
+        return "ARP [truncated]"
+    }
+    if etype == net.l2.ETHERTYPE_MPLS_UNICAST || etype == net.l2.ETHERTYPE_MPLS_MULTICAST {
+        row.l3_proto = .Some("MPLS")
+        if payload.len() >= 4 {
+            let lse: net.wire.MplsLabelEntry = net.wire.MplsLabelEntry.from_u32(std.bytes.load_u32_be(payload, 0))
+            return "MPLS label=${lse.label} exp=${lse.exp} bos=${lse.bottom_of_stack} ttl=${lse.ttl}"
+        }
+        return "MPLS"
+    }
+    if etype == net.l2.ETHERTYPE_LLDP {
+        row.l3_proto = .Some("LLDP")
+        return "LLDP (${payload.len()}B)"
+    }
+    if etype == net.l2.ETHERTYPE_EAPOL {
+        row.l3_proto = .Some("EAPOL")
+        return "EAPOL (${payload.len()}B)"
+    }
+    "EtherType ${format_hex_u16(etype)} (${payload.len()}B)"
+}
+
+/// Decodes one [[net.pcap.PacketRecord]] under `link_type` into a structured [[FrameRow]].
+pub fn decode_packet_record(
+    index: u64,
+    pkt: net.pcap.PacketRecord,
+    link_type: u32,
+    show_hex: bool,
+) -> FrameRow {
+    let data: [u8] = pkt.data.view_of()
+    let row: FrameRow = FrameRow {
+        index,
+        ts_sec: pkt.ts_sec,
+        ts_nsec: pkt.ts_nsec,
+        cap_len: data.len(),
+        orig_len: if pkt.orig_len == 0u32 { data.len().to_u32() } else { pkt.orig_len },
+        summary: "",
+        wire_hex: if show_hex { .Some(std.enc.hex_str(data)) } else { .None },
+    }
+
+    if link_type == net.pcap.LINKTYPE_RAW {
+        row.summary = decode_ip_payload_into(data, mut row)
+        return row
+    }
+    if link_type == net.pcap.LINKTYPE_NULL && data.len() >= 4 {
+        row.summary = decode_ip_payload_into(data[4..data.len()], mut row)
+        return row
+    }
+    if link_type == net.pcap.LINKTYPE_LINUX_SLL && data.len() >= 16 {
+        let etype: u16 = std.bytes.load_u16_be(data, 14)
+        row.summary = decode_ethertype_payload_into(etype, data[16..data.len()], mut row)
+        return row
+    }
+    if link_type == net.pcap.LINKTYPE_LINUX_SLL2 && data.len() >= 20 {
+        let etype: u16 = std.bytes.load_u16_be(data, 0)
+        row.summary = decode_ethertype_payload_into(etype, data[20..data.len()], mut row)
+        return row
+    }
+
+    // Default: LINKTYPE_ETHERNET (IEEE 802.3 / Ethernet II + up to 4 stacked 802.1Q/QinQ tags).
+    match (try net.l2.decode_ethernet_frame(data)).ok() {
+        .Some(eth) => {
+            let smac: str = eth.src.to_str()
+            let dmac: str = eth.dst.to_str()
+            row.src_mac = .Some(smac.clone())
+            row.dst_mac = .Some(dmac.clone())
+            let vlan_parts: Vec<str> = []
+            for i in 0..eth.vlan_tags.len() {
+                let vid: u16 = eth.vlan_tags[i].vid
+                row.vlans.push(vid)
+                vlan_parts.push("${vid}")
+            }
+            let vlan_prefix: str = if vlan_parts.is_empty() {
+                ""
+            } else {
+                "vlan ${std.text.join(vlan_parts, "/")} "
+            }
+            let upper_desc: str = match eth.effective_ether_type() {
+                .Some(et) => decode_ethertype_payload_into(et, eth.payload.view_of(), mut row),
+                .None => "802.2-LLC (${eth.payload.len()}B)",
+            }
+            row.summary = "${smac} > ${dmac} ${vlan_prefix}${upper_desc}"
+        },
+        .None => {
+            row.summary = "malformed-l2 (${data.len()}B)"
+        },
+    }
+    row
+}
+
+priv fn select_write_format(path: str, explicit: WriteFormat) -> WriteFormat {
+    match explicit {
+        .ClassicPcap => .ClassicPcap,
+        .PcapNg => .PcapNg,
+        .Auto => {
+            if path.lower().ends_with(".pcapng") { .PcapNg } else { .ClassicPcap }
+        },
+    }
+}
+
+priv fn write_capture_output(
+    path: str,
+    explicit_fmt: WriteFormat,
+    link_type: u32,
+    snaplen: u32,
+    iface_name: Option<str>,
+    packets: [net.pcap.PacketRecord],
+) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    let chosen: WriteFormat = select_write_format(path, explicit_fmt)
+    let (fmt_label, encoded): (str, Vec<u8>) = match chosen {
+        .PcapNg => {
+            let w: net.pcap.NgWriter = net.pcap.NgWriter.new()
+            w.write_section_header(net.pcap.SectionHeader {
+                userappl: .Some("blood-net-tools pcapcli 0.6.0"),
+            }) catch { e => fail .Pcap(e) }
+            let idb: net.pcap.InterfaceDescription = net.pcap.InterfaceDescription {
+                link_type: link_type.to_u16(),
+                snaplen,
+                name: iface_name.clone(),
+                tsresol: .Decimal { exp: 9u8 },
+            }
+            let _ = w.write_interface(idb) catch { e => fail .Pcap(e) }
+            for i in 0..packets.len() {
+                let normalized: net.pcap.PacketRecord = net.pcap.PacketRecord {
+                    ts_sec: packets[i].ts_sec,
+                    ts_nsec: packets[i].ts_nsec,
+                    orig_len: if packets[i].orig_len == 0u32 {
+                        packets[i].data.len().to_u32()
+                    } else {
+                        packets[i].orig_len
+                    },
+                    data: packets[i].data.clone(),
+                    interface_id: 0u32,
+                }
+                w.write_packet(normalized) catch { e => fail .Pcap(e) }
+            }
+            ("pcapng", w.into_vec())
+        },
+        _ => {
+            let hdr: net.pcap.ClassicHeader = net.pcap.ClassicHeader {
+                precision: .Microsecond,
+                snaplen,
+                link_type,
+            }
+            let bytes: Vec<u8> = net.pcap.encode_classic(hdr, packets) catch { e => fail .Pcap(e) }
+            ("pcap", move bytes)
+        },
+    }
+    let byte_len: u64 = encoded.len()
+    std.sys.Fs.write(path, encoded) catch { e => fail .Io("write '${path}': ${e}") }
+    (fmt_label, byte_len)
+}
+
+priv fn list_interfaces() -> Vec<IfaceRow> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let has_sysfs: bool = std.sys.Fs.exists("/sys/class/net") catch { std.sys.IoError { .. } => false }
+    if has_sysfs {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/sys/class/net") catch {
+            e => fail .Io("list /sys/class/net: ${e}")
+        }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            if !entries[i].name.starts_with(".") {
+                names.push(entries[i].name.clone())
+            }
+        }
+        names.sort()
+        let out: Vec<IfaceRow> = Vec.with_capacity(names.len())
+        for i in 0..names.len() {
+            let nm: str = names[i]
+            let base: str = "/sys/class/net/${nm}"
+            let oper_raw: Option<str> = try std.sys.Fs.read_text("${base}/operstate")
+            let operstate: Option<str> = match oper_raw {
+                .Some(s) => {
+                    let t: str = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                },
+                .None => .None,
+            }
+            let mtu_raw: Option<str> = try std.sys.Fs.read_text("${base}/mtu")
+            let mtu: Option<u32> = match mtu_raw {
+                .Some(s) => {
+                    let parsed_v: Option<u64> = try std.num.parse_u64(s.trim())
+                    match parsed_v {
+                        .Some(v) if v <= std.u32.MAX_U64 => .Some(v.to_u32()),
+                        _ => .None,
+                    }
+                },
+                .None => .None,
+            }
+            let mac_raw: Option<str> = try std.sys.Fs.read_text("${base}/address")
+            let mac: Option<str> = match mac_raw {
+                .Some(s) => {
+                    let t: str = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                },
+                .None => .None,
+            }
+            out.push(IfaceRow { name: nm.clone(), operstate, mtu, mac })
+        }
+        return out
+    }
+
+    let cmd: std.sys.Command = std.sys.command("ifconfig")
+    cmd.args.push("-l")
+    let out: Vec<IfaceRow> = []
+    let run_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if run_opt is .Some(res) {
+        let parts: Vec<str> = std.text.split(res.stdout.trim(), " ")
+        for i in 0..parts.len() {
+            let nm: str = parts[i].trim()
+            if !nm.is_empty() {
+                out.push(IfaceRow { name: nm })
+            }
+        }
+    }
+    out
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> PcapReport needs { std.sys.Fs, std.sys.Process, net.pcap.io.Capture } fails { Error } {
+    if config.command is .Ifaces {
+        if config.dry_run {
+            return PcapReport { command: "ifaces", dry_run: true, ok: true }
+        }
+        let ifaces: Vec<IfaceRow> = list_interfaces()?
+        return PcapReport {
+            command: "ifaces",
+            dry_run: false,
+            ok: true,
+            interfaces: ifaces,
+        }
+    }
+
+    if config.command is .Decode {
+        let raw: Vec<u8> = hex_decode(config.decode_hex)?
+        let ltype: u32 = if config.raw_ip { net.pcap.LINKTYPE_RAW } else { net.pcap.LINKTYPE_ETHERNET }
+        let rec: net.pcap.PacketRecord = net.pcap.PacketRecord {
+            orig_len: raw.len().to_u32(),
+            data: raw,
+        }
+        let row: FrameRow = decode_packet_record(1u64, rec, ltype, config.show_hex)
+        return PcapReport {
+            command: "decode",
+            dry_run: false,
+            ok: true,
+            link_type: .Some(ltype),
+            packet_count: 1u64,
+            packets: [row],
+        }
+    }
+
+    if config.command is .ReadCmd {
+        if config.dry_run {
+            return PcapReport {
+                command: "read",
+                dry_run: true,
+                ok: true,
+                source: .Some(config.read_path.clone()),
+                written_path: config.write_path.clone(),
+            }
+        }
+        let bytes: Vec<u8> = std.sys.Fs.read(config.read_path) catch {
+            e => fail .Io("read '${config.read_path}': ${e}")
+        }
+        let cap_file: net.pcap.CaptureFile = net.pcap.decode_auto(bytes.view_of()) catch {
+            e => fail .Pcap(e)
+        }
+        let (container_str, link_type, snaplen, iface_opt, all_pkts): (
+            str,
+            u32,
+            u32,
+            Option<str>,
+            Vec<net.pcap.PacketRecord>,
+        ) = match cap_file {
+            .Classic(cf) => (
+                "pcap",
+                cf.header.link_type,
+                cf.header.snaplen,
+                .None,
+                cf.packets.clone(),
+            ),
+            .Ng(nf) => {
+                let lt: u32 = if !nf.sections.is_empty() && !nf.sections[0].interfaces.is_empty() {
+                    nf.sections[0].interfaces[0].link_type.to_u32()
+                } else {
+                    net.pcap.LINKTYPE_ETHERNET
+                }
+                let sl: u32 = if !nf.sections.is_empty() && !nf.sections[0].interfaces.is_empty() {
+                    nf.sections[0].interfaces[0].snaplen
+                } else {
+                    net.pcap.io.DEFAULT_SNAPLEN
+                }
+                let ifn: Option<str> = if !nf.sections.is_empty() && !nf.sections[0].interfaces.is_empty() {
+                    nf.sections[0].interfaces[0].name.clone()
+                } else {
+                    .None
+                }
+                ("pcapng", lt, sl, ifn, nf.packets())
+            },
+        }
+
+        let limit: u64 = if config.count_set && config.count < all_pkts.len() {
+            config.count
+        } else {
+            all_pkts.len()
+        }
+        let selected: Vec<net.pcap.PacketRecord> = Vec.with_capacity(limit)
+        let rows: Vec<FrameRow> = Vec.with_capacity(limit)
+        for i in 0..limit {
+            let p: net.pcap.PacketRecord = all_pkts[i].clone()
+            let p_lt: u32 = match cap_file {
+                .Ng(nf) => {
+                    if !nf.sections.is_empty() && p.interface_id.to_u64() < nf.sections[0].interfaces.len() {
+                        nf.sections[0].interfaces[p.interface_id.to_u64()].link_type.to_u32()
+                    } else {
+                        link_type
+                    }
+                },
+                .Classic(_) => link_type,
+            }
+            rows.push(decode_packet_record(i + 1u64, p, p_lt, config.show_hex))
+            selected.push(move p)
+        }
+
+        let written_fmt: Option<str> = .None
+        let written_bytes: Option<u64> = .None
+        if config.write_path is .Some(wpath) {
+            let (wf, wb) = write_capture_output(
+                wpath,
+                config.write_format,
+                link_type,
+                snaplen,
+                iface_opt,
+                selected.view_of(),
+            )?
+            written_fmt = .Some(wf)
+            written_bytes = .Some(wb)
+        }
+
+        return PcapReport {
+            command: "read",
+            dry_run: false,
+            ok: true,
+            source: .Some(config.read_path.clone()),
+            container_format: .Some(container_str),
+            link_type: .Some(link_type),
+            snaplen: .Some(snaplen),
+            written_path: config.write_path.clone(),
+            written_format: written_fmt,
+            written_bytes,
+            packet_count: rows.len(),
+            packets: rows,
+        }
+    }
+
+    // Live / Mock capture (`pcapcli capture`)
+    if config.dry_run {
+        return PcapReport {
+            command: "capture",
+            dry_run: true,
+            ok: true,
+            source: .Some(config.iface.clone()),
+            snaplen: .Some(config.snaplen),
+            promisc: .Some(config.promisc),
+            written_path: config.write_path.clone(),
+        }
+    }
+
+    let pmode: net.pcap.io.PromiscMode = if config.promisc { .Promiscuous } else { .Normal }
+    let sess: net.pcap.io.Session = net.pcap.io.Session.open(config.iface, config.snaplen, pmode) catch {
+        e => fail .CaptureIo(e)
+    }
+    let link_res = try sess.link_type()
+    let link_type: u32 = match link_res {
+        .Ok(lt) => lt,
+        .Err(e) => {
+            net.pcap.io.Session.close_quiet(move sess)
+            fail .CaptureIo(e)
+        },
+    }
+
+    let captured: Vec<net.pcap.PacketRecord> = []
+    let rows: Vec<FrameRow> = []
+    let wait_i32: i32 = config.timeout_ms.to_i32()
+    let cap_err: Option<net.pcap.io.Error> = .None
+    while captured.len() < config.count {
+        match try sess.recv(wait_i32) {
+            .Ok(.Some(pkt)) => {
+                let idx: u64 = captured.len() + 1u64
+                rows.push(decode_packet_record(idx, pkt, link_type, config.show_hex))
+                captured.push(move pkt)
+            },
+            .Ok(.None) => break,
+            .Err(e) => {
+                cap_err = .Some(e)
+                break
+            },
+        }
+    }
+    net.pcap.io.Session.close_quiet(move sess)
+    if cap_err is .Some(e) {
+        fail .CaptureIo(e)
+    }
+
+    let written_fmt: Option<str> = .None
+    let written_bytes: Option<u64> = .None
+    if config.write_path is .Some(wpath) {
+        let (wf, wb) = write_capture_output(
+            wpath,
+            config.write_format,
+            link_type,
+            config.snaplen,
+            .Some(config.iface.clone()),
+            captured.view_of(),
+        )?
+        written_fmt = .Some(wf)
+        written_bytes = .Some(wb)
+    }
+
+    PcapReport {
+        command: "capture",
+        dry_run: false,
+        ok: true,
+        source: .Some(config.iface.clone()),
+        link_type: .Some(link_type),
+        snaplen: .Some(config.snaplen),
+        promisc: .Some(config.promisc),
+        written_path: config.write_path.clone(),
+        written_format: written_fmt,
+        written_bytes,
+        packet_count: rows.len(),
+        packets: rows,
+    }
+}
+
+priv fn format_ts_us(sec: u64, nsec: u32) -> str {
+    let us: u32 = nsec / 1000u32
+    let pad: str = if us < 10u32 {
+        "00000"
+    } else if us < 100u32 {
+        "0000"
+    } else if us < 1_000u32 {
+        "000"
+    } else if us < 10_000u32 {
+        "00"
+    } else if us < 100_000u32 {
+        "0"
+    } else {
+        ""
+    }
+    "${sec}.${pad}${us}"
+}
+
+pub fn render_report(report: PcapReport, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let txt: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+        return "${txt}\n"
+    }
+    let out: str = ""
+    if report.dry_run {
+        let src: str = report.source ?? "-"
+        out.push("DRY-RUN pcapcli ${report.command} source=${src}")
+        if report.snaplen is .Some(sl) { out.push(" snaplen=${sl}") }
+        if report.promisc is .Some(pm) { out.push(" promisc=${pm}") }
+        if report.written_path is .Some(wp) { out.push(" write=${wp}") }
+        out.push("\n")
+        return out
+    }
+    if report.command == "ifaces" {
+        for i in 0..report.interfaces.len() {
+            let dev: IfaceRow = report.interfaces[i]
+            let st: str = dev.operstate ?? "unknown"
+            let mtu_part: str = match dev.mtu { .Some(m) => " mtu=${m}", .None => "" }
+            let mac_part: str = match dev.mac { .Some(a) => " mac=${a}", .None => "" }
+            out.push("${dev.name}\tstate=${st}${mtu_part}${mac_part}\n")
+        }
+        return out
+    }
+    if report.command != "decode" {
+        let src: str = report.source ?? "-"
+        let cf: str = match report.container_format { .Some(f) => " format=${f}", .None => "" }
+        let lt: u32 = report.link_type ?? 1u32
+        out.push("PCAP ${report.command} source=${src}${cf} linktype=${lt} packets=${report.packet_count}\n")
+        if report.written_path is .Some(wp) {
+            let wf: str = report.written_format ?? "pcap"
+            let wb: u64 = report.written_bytes ?? 0u64
+            out.push("  Wrote: ${wp} (${wf}, ${wb} bytes)\n")
+        }
+    }
+    for i in 0..report.packets.len() {
+        let p: FrameRow = report.packets[i]
+        out.push("  #${p.index} [${format_ts_us(p.ts_sec, p.ts_nsec)}] (${p.cap_len}/${p.orig_len}B) ${p.summary}\n")
+        if p.wire_hex is .Some(h) {
+            out.push("    Hex: ${h}\n")
+        }
+    }
+    out
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("pcapcli — Layer-2/3/4 packet capture, .pcap/.pcapng reader & converter, iface lister & frame decoder\n\n")
+    out.push("USAGE:\n")
+    out.push("  pcapcli capture [--iface <dev>] [--count <n>] [--snaplen <bytes>] [--promisc] [--timeout <ms>] [--write <file.pcap|.pcapng>]\n")
+    out.push("  pcapcli read <file.pcap|.pcapng> [--count <n>] [--write <out.pcap|.pcapng>] [--format pcap|pcapng]\n")
+    out.push("  pcapcli ifaces [--json]\n")
+    out.push("  pcapcli decode <hex> [--raw-ip] [--hex] [--json]\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -i, --iface <dev>              Capture interface name (default: eth0)\n")
+    out.push("  -c, --count <n>                Maximum packets to capture or read (default: 10 for capture)\n")
+    out.push("  -s, --snaplen <bytes>          Capture snapshot length (default: 65535)\n")
+    out.push("  -p, --promisc                  Enable promiscuous mode on capture interface\n")
+    out.push("  --timeout <ms>                 Capture receive timeout in milliseconds (default: 5000)\n")
+    out.push("  -w, --write <path>             Write captured or converted packets (.pcap or .pcapng)\n")
+    out.push("  --format <pcap|pcapng>         Explicit container format for --write\n")
+    out.push("  --raw-ip                       Decode bare IPv4/IPv6 packet without Ethernet header in 'decode'\n")
+    out.push("  --dry-run / --hex / --json / -h, --help\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, net.pcap.io.Capture } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: PcapReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Pcap(pe) => { std.sys.Stdio.eprintln("PCAP format error: ${pe}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.CaptureIo(ce) => { std.sys.Stdio.eprintln("capture error: ${ce}"); return EXIT_CAPTURE },
+    }
+    write_stdout(render_report(report, config.output_format)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    EXIT_OK
+}

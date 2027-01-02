@@ -81,7 +81,7 @@ pub enum AuthMode {
     Chap,
     Mschap2,
     EapMd5,
-    None,
+    NoAuth,
 }
 
 /// Output format selected for CLI reporting.
@@ -110,7 +110,7 @@ pub enum SecretSource {
 /// Where the subscriber password comes from during `auth`.
 @derive(std.Eq, std.Show)
 pub enum PasswordSource {
-    None,
+    Unset,
     EnvVar(str),
     Inline(str),
 }
@@ -118,7 +118,7 @@ pub enum PasswordSource {
 /// Optional external attribute-list source (`-f <path>` or `--stdin`).
 @derive(std.Eq, std.Show)
 pub enum AttrInput {
-    None,
+    Absent,
     File(str),
     Stdin,
 }
@@ -150,7 +150,7 @@ pub struct CliConfig {
     pub port_override: Option<u16> = .None,
     pub secret_source: SecretSource = .DefaultEnv,
     pub username: Option<str> = .None,
-    pub password_source: PasswordSource = .None,
+    pub password_source: PasswordSource = .Unset,
     pub auth_mode: AuthMode = .Pap,
     pub chap_challenge_hex: Option<str> = .None,
     pub eap_identity: Option<str> = .None,
@@ -165,7 +165,7 @@ pub struct CliConfig {
     pub show_hex: bool = false,
     pub show_request: bool = false,
     pub allow_empty: bool = false,
-    pub attr_input: AttrInput = .None,
+    pub attr_input: AttrInput = .Absent,
     pub dict_paths: Vec<str> = [],
     pub presets: Vec<str> = [],
     pub inline_attrs: Vec<net.radius.Attribute> = [],

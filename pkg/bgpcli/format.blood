@@ -852,14 +852,47 @@ pub fn render_rpki_report(report: RpkiReport, fmt: OutputFormat) -> str {
     out
 }
 
+pub fn render_listener_dry_run(report: ListenerDryRunReport, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384)
+        std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let text: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+        return "${text}\n"
+    }
+    let out: str = "DRY-RUN bgpcli ${report.command} --listen ${report.listen} (pre-bind socket posture; not bound)\n"
+    if report.bind_dev is .Some(dev) {
+        out.push("  Bind-Device: ${dev}\n")
+    }
+    if report.gtsm {
+        let hops: u8 = report.gtsm_hops ?? 1u8
+        let ttl: u8 = report.ip_ttl ?? 255u8
+        let min_ttl: u8 = report.ip_minttl ?? 255u8
+        out.push("  GTSM: enabled (hops=${hops}, IP_TTL=${ttl}, IP_MINTTL=${min_ttl})\n")
+    }
+    if report.dscp is .Some(d) {
+        out.push("  DSCP: ${d}\n")
+    }
+    if report.tcp_md5 {
+        let klen: u64 = report.md5_key_bytes ?? 0u64
+        out.push("  TCP-MD5: enabled (key_len=${klen}B, peers=[${std.text.join(report.md5_peers, ", ")}])\n")
+    }
+    out
+}
+
 pub fn render_help() -> str {
     let out: str = ""
     out.push("bgpcli — Live BMP v3 collector, passive BGP-4 FSM speaker, RPKI-RTR ROV client & wire-hex decoder\n\n")
     out.push("USAGE:\n")
-    out.push("  bgpcli bmp [--listen <ip:port>] [--count <n>] [--max-buffer <bytes>] [--timeout-ms <ms>] [--json]\n")
-    out.push("  bgpcli listen [--listen <ip:port>] [--asn <u32>] [--peer-asn <u32>] [--bgp-id <ipv4>] [--hold-time <s>] [--add-path] [--count <n>] [--max-buffer <bytes>] [--json]\n")
+    out.push("  bgpcli bmp [--listen <ip:port>] [--count <n>] [--max-buffer <bytes>] [--timeout-ms <ms>] [transport-flags...] [--dry-run] [--json]\n")
+    out.push("  bgpcli listen [--listen <ip:port>] [--asn <u32>] [--peer-asn <u32>] [--bgp-id <ipv4>] [--hold-time <s>] [--add-path] [transport-flags...] [--dry-run] [--json]\n")
     out.push("  bgpcli rpki <host[:3323]> [--validate <prefix> <asn>]... [--version 0|1] [--timeout-ms <ms>] [--max-vrps <n>] [--max-buffer <bytes>] [--dry-run] [--hex] [--json]\n")
     out.push("  bgpcli decode [--bgp|--bmp|--rtr] [--2byte-asn] [--add-path] [--rfc7606] <hex> [--json]\n\n")
+    out.push("TRANSPORT HARDENING (pre-bind on 'bmp' & 'listen'):\n")
+    out.push("  --md5-key <secret> / --md5-env <VAR>  RFC 2385 TCP-MD5 shared secret (default env: BGP_MD5_KEY)\n")
+    out.push("  --peer <ip-or-cidr>                   Peer IP (TCP_MD5SIG) or CIDR (TCP_MD5SIG_EXT), repeatable\n")
+    out.push("  --gtsm / --gtsm-hops <1..255>         RFC 5082 GTSM (IP_TTL=255, IP_MINTTL=256-hops)\n")
+    out.push("  --dscp <0..63>                        6-bit DSCP traffic class (e.g. 48 for CS6)\n")
+    out.push("  --bind-dev <iface>                    Bind listener socket to VRF/interface (SO_BINDTODEVICE / IP_BOUND_IF)\n\n")
     out.push("DEFAULTS:\n")
     out.push("  bmp:    0.0.0.0:11019    listen: 0.0.0.0:179    rpki: <host>:3323 (v1)    --timeout-ms 30000    --count 100\n")
     out

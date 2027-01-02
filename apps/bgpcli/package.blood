@@ -4,6 +4,8 @@ Package {
     src: "."
     caps: [.Stdio, .Env, .Net, .Clock]
     deps: [
-        Dep { name: "tool.bgpcli", source: .Path { path: "../../pkg/bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock] }
+        Dep { name: "tool.bgpcli", source: .Path { path: "../../pkg/bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock], allow_ffi: true }
+        Dep { name: "net.sockopt", source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/sockopt" }, allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

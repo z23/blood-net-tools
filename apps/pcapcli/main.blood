@@ -1,0 +1,8 @@
+/// Standalone `pcapcli` binary entrypoint.
+namespace pcapcli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.pcap.io.Sys, net.pcap.io.Capture.Live } {
+        tool.pcapcli.run_cli(std.os.args())
+    }
+}

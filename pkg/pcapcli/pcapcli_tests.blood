@@ -1,0 +1,161 @@
+/// Deterministic `Capture.Mock` + `MemFs` unit tests for `pcapcli` covering `capture --write`,
+/// `.pcap` <-> `.pcapng` format conversion (`read --write`), `ifaces`, and `decode <hex>` across
+/// 802.1Q VLAN + ARP, Ethernet + IPv4 + TCP, and IPv6 + ICMPv6 NDP.
+namespace tool.pcapcli
+
+priv fn build_sample_frames() -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { net.l2.Error, net.wire.Error } {
+    let smac: net.l2.MacAddr = net.l2.MacAddr.new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55)
+    let dmac: net.l2.MacAddr = net.l2.MacAddr.new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff)
+
+    // Frame 1: 802.1Q VLAN 100 + ARP Request
+    let arp_wire: Vec<u8> = net.l2.encode_arp(
+        net.l2.build_arp_request(smac, [192u8, 0u8, 2u8, 1u8], [192u8, 0u8, 2u8, 254u8]),
+    )?
+    let f1: Vec<u8> = net.l2.encode_ethernet_frame(net.l2.EthernetFrame {
+        dst: net.l2.BROADCAST,
+        src: smac,
+        vlan_tags: [net.l2.VlanTag { vid: 100u16 }],
+        ether_type: net.l2.ETHERTYPE_ARP,
+        payload: arp_wire,
+    })?
+
+    // Frame 2: Ethernet II + IPv4 + TCP SYN/ACK (443 -> 54321)
+    let s4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])
+    let d4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([203, 0, 113, 5])
+    let tcp_seg: Vec<u8> = net.wire.encode_tcp_v4(
+        s4,
+        d4,
+        net.wire.TcpHeader {
+            src_port: 443u16,
+            dst_port: 54321u16,
+            seq: 100u32,
+            ack: 200u32,
+            flags: net.wire.TCP_SYN | net.wire.TCP_ACK,
+        },
+        b"hello",
+    )?
+    let ip4_pkt: Vec<u8> = net.wire.encode_ipv4_packet(
+        net.wire.Ipv4Header { ttl: 63u8, protocol: net.wire.IP_PROTO_TCP, src: s4, dst: d4 },
+        tcp_seg.view_of(),
+    )?
+    let f2: Vec<u8> = net.l2.encode_ethernet_frame(net.l2.EthernetFrame {
+        dst: dmac,
+        src: smac,
+        ether_type: net.l2.ETHERTYPE_IPV4,
+        payload: ip4_pkt,
+    })?
+
+    // Frame 3: Ethernet II + IPv6 + ICMPv6 NDP Neighbor Solicitation
+    let s6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ])
+    let d6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    ])
+    let ndp_wire: Vec<u8> = net.l2.encode_ndp(
+        s6.octets(),
+        d6.octets(),
+        .NeighborSolicitation {
+            target_addr: d6.octets(),
+            options: [net.l2.NdpOption.source_mac(smac)],
+        },
+    )?
+    let ip6_pkt: Vec<u8> = net.wire.encode_ipv6_packet(
+        net.wire.Ipv6Header {
+            hop_limit: 255u8,
+            next_header: net.wire.IP_PROTO_ICMPV6,
+            src: s6,
+            dst: d6,
+        },
+        ndp_wire.view_of(),
+    )?
+    let f3: Vec<u8> = net.l2.encode_ethernet_frame(net.l2.EthernetFrame {
+        dst: dmac,
+        src: smac,
+        ether_type: net.l2.ETHERTYPE_IPV6,
+        payload: ip6_pkt,
+    })?
+
+    (f1, f2, f3)
+}
+
+test "pcapcli captures via Capture.Mock, converts .pcap <-> .pcapng, lists MemFs ifaces, and decodes L2/L3/L4 frames" {
+    let (f1, f2, f3) = build_sample_frames()?
+    let rx_pkts: Vec<net.pcap.PacketRecord> = [
+        net.pcap.PacketRecord { ts_sec: 1_798_800_001u64, ts_nsec: 123_000u32, orig_len: f1.len().to_u32(), data: f1.clone() },
+        net.pcap.PacketRecord { ts_sec: 1_798_800_002u64, ts_nsec: 456_000u32, orig_len: f2.len().to_u32(), data: f2.clone() },
+        net.pcap.PacketRecord { ts_sec: 1_798_800_003u64, ts_nsec: 789_000u32, orig_len: f3.len().to_u32(), data: f3.clone() },
+    ]
+
+    let mock: net.pcap.io.MockState = net.pcap.io.MockState.new(net.pcap.LINKTYPE_ETHERNET, rx_pkts)
+    defer net.pcap.io.MockState.close(move mock)
+
+    provide { std.sys.Host, net.pcap.io.Capture.Mock(mock) } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            // 1. Setup synthetic /sys/class/net for deterministic `pcapcli ifaces`
+            std.sys.Fs.make_dir_all("/sys/class/net/eth0")?
+            std.sys.Fs.make_dir_all("/sys/class/net/lo")?
+            std.sys.Fs.make_dir_all("/captures")?
+            std.sys.write_text("/sys/class/net/eth0/operstate", "up\n")?
+            std.sys.write_text("/sys/class/net/eth0/mtu", "9000\n")?
+            std.sys.write_text("/sys/class/net/eth0/address", "00:11:22:33:44:55\n")?
+            std.sys.write_text("/sys/class/net/lo/operstate", "unknown\n")?
+            std.sys.write_text("/sys/class/net/lo/mtu", "65536\n")?
+
+            let rc_if: u8 = run_cli(["ifaces", "--json"])
+            assert rc_if == EXIT_OK
+            let rep_if: PcapReport = std.json.decode<PcapReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_if.interfaces.len() == 2
+            assert rep_if.interfaces[0].name == "eth0" && rep_if.interfaces[0].mtu == .Some(9000u32)
+            assert rep_if.interfaces[1].name == "lo"
+
+            // 2. Dry-run capture
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["capture", "--iface", "eth0", "--promisc", "--dry-run"]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN pcapcli capture source=eth0")
+
+            // 3. Mock capture writing classic `.pcap`
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_cap: u8 = run_cli([
+                "capture", "--iface", "eth0", "--count", "3",
+                "--write", "/captures/sample.pcap", "--json",
+            ])
+            assert rc_cap == EXIT_OK
+            let rep_cap: PcapReport = std.json.decode<PcapReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_cap.packet_count == 3u64 && rep_cap.written_format == .Some("pcap")
+            assert rep_cap.packets[0].vlans == [100u16] && rep_cap.packets[0].l3_proto == .Some("ARP")
+            assert rep_cap.packets[1].l3_proto == .Some("IPv4") && rep_cap.packets[1].l4_proto == .Some("TCP")
+            assert rep_cap.packets[1].src_port == .Some(443u16) && rep_cap.packets[1].dst_port == .Some(54321u16)
+            assert rep_cap.packets[2].l3_proto == .Some("IPv6") && rep_cap.packets[2].l4_proto == .Some("NDP")
+
+            // 4. Read `.pcap` and convert to `.pcapng` via `read --write`, then read `.pcapng` back!
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_conv: u8 = run_cli([
+                "read", "/captures/sample.pcap", "--write", "/captures/sample.pcapng", "--json",
+            ])
+            assert rc_conv == EXIT_OK
+            let rep_conv: PcapReport = std.json.decode<PcapReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_conv.container_format == .Some("pcap")
+            assert rep_conv.written_format == .Some("pcapng")
+            assert rep_conv.packet_count == 3u64
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_ng: u8 = run_cli(["read", "/captures/sample.pcapng"])
+            assert rc_ng == EXIT_OK
+            let txt_ng: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt_ng.contains("format=pcapng")
+            assert txt_ng.contains("vlan 100 ARP Request who-has 192.0.2.254 tell 192.0.2.1")
+            assert txt_ng.contains("TCP 443 > 54321 [SYN,ACK]")
+            assert txt_ng.contains("ICMPv6 NDP Neighbor-Solicitation who-has fe80::2")
+
+            // 5. Offline single-frame `decode <hex>`
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_dec: u8 = run_cli(["decode", std.enc.hex_str(f2.view_of()), "--hex", "--json"])
+            assert rc_dec == EXIT_OK
+            let rep_dec: PcapReport = std.json.decode<PcapReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_dec.packet_count == 1u64
+            assert rep_dec.packets[0].src_addr == .Some("198.51.100.1")
+            assert rep_dec.packets[0].wire_hex.is_some()
+        }
+    }
+}

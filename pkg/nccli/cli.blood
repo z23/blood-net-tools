@@ -295,10 +295,10 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             if !config.target_ds_set {
                 fail .Usage("copy-config requires --target <running|candidate|startup>")
             }
-            if config.copy_source is .Some(_) && !(config.payload is .None) {
+            if config.copy_source is .Some(_) && !(config.payload is .Absent) {
                 fail .Usage("copy-config cannot combine --source with --xml/-f/--stdin")
             }
-            if config.copy_source is .None && config.payload is .None {
+            if config.copy_source is .None && config.payload is .Absent {
                 fail .Usage("copy-config requires --source <running|candidate|startup|url:...> or --xml/-f/--stdin")
             }
         },
@@ -336,7 +336,7 @@ priv fn resolve_filter(config: CliConfig) -> net.netconf.Filter needs { std.sys.
 
 priv fn resolve_payload(input: PayloadInput, label: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     match input {
-        .None => fail .Usage("${label} requires --xml <xml>, -f <file>, or --stdin"),
+        .Absent => fail .Usage("${label} requires --xml <xml>, -f <file>, or --stdin"),
         .Inline(s) => s.clone(),
         .File(path) => read_text_file(path)?,
         .Stdin => {

@@ -1,7 +1,7 @@
-/// `bnet` — unified ISP & network operations CLI dispatching directly to all 15 `blood-net-tools` tools.
+/// `bnet` — unified ISP & network operations CLI dispatching directly to all 20 `blood-net-tools` tools.
 namespace bnet
 
-pub const VERSION: str = "0.5.1"
+pub const VERSION: str = "0.6.0"
 pub const EXIT_OK: u8 = 0
 pub const EXIT_USAGE: u8 = 1
 
@@ -15,7 +15,7 @@ pub struct ToolInfo {
     pub summary: str,
 }
 
-/// Canonical catalog of all 15 integrated network operations subcommands.
+/// Canonical catalog of all 20 integrated network operations subcommands.
 pub fn tool_catalog() -> Vec<ToolInfo> {
     [
         ToolInfo {
@@ -88,7 +88,7 @@ pub fn tool_catalog() -> Vec<ToolInfo> {
             binary: "dnscli",
             category: "routing",
             library: "net.dns",
-            summary: "dig-style DNS client (/etc/resolv.conf, PTR, TCP AXFR/IXFR, TSIG, DNSSEC/SVCB/HTTPS/EDNS0)",
+            summary: "dig-style DNS client (/etc/resolv.conf, PTR, AXFR/IXFR, TSIG, cryptographic DNSSEC validation)",
         },
         ToolInfo {
             command: "bgp",
@@ -96,7 +96,7 @@ pub fn tool_catalog() -> Vec<ToolInfo> {
             binary: "bgpcli",
             category: "routing",
             library: "net.bgp",
-            summary: "BMP v3 collector, BGP-4 FSM passive speaker, RPKI-RTR + ROV validator & VPN/EVPN/FlowSpec decode",
+            summary: "BMP v3 collector, BGP-4 FSM passive speaker (TCP-MD5/GTSM), RPKI-RTR ROV & VPN/EVPN/FlowSpec",
         },
         ToolInfo {
             command: "bfd",
@@ -105,6 +105,46 @@ pub fn tool_catalog() -> Vec<ToolInfo> {
             category: "routing",
             library: "net.bfd",
             summary: "BFD control FSM probe, RFC 7880 Seamless BFD initiator & reflector, MD5/SHA-1 auth & echo",
+        },
+        ToolInfo {
+            command: "whois",
+            aliases: ["rdap", "whoiscli"],
+            binary: "whoiscli",
+            category: "routing",
+            library: "net.whois",
+            summary: "Referral-chasing RFC 3912 Port 43 WHOIS (public-only SSRF guard) & RFC 9083 HTTPS RDAP client",
+        },
+        ToolInfo {
+            command: "ntp",
+            aliases: ["ntpcli"],
+            binary: "ntpcli",
+            category: "routing",
+            library: "net.ntp",
+            summary: "RFC 5905 NTPv4 / SNTP client (offset/delay/stratum/KoD), RFC 8915 NTS-KE + AES-SIV & decoder",
+        },
+        ToolInfo {
+            command: "ping",
+            aliases: ["trace", "pingcli"],
+            binary: "pingcli",
+            category: "diag",
+            library: "net.icmp",
+            summary: "ICMPv4/v6 Echo prober & TTL traceroute with RFC 4884/4950 MPLS & RFC 5837 Interface-Info decode",
+        },
+        ToolInfo {
+            command: "twamp",
+            aliases: ["stamp", "twampcli"],
+            binary: "twampcli",
+            category: "diag",
+            library: "net.twamp",
+            summary: "RFC 8762/8972 STAMP & RFC 5357 TWAMP-Light active SLA prober (RTT/OWD/jitter), UDP reflector & decode",
+        },
+        ToolInfo {
+            command: "pcap",
+            aliases: ["pcapcli"],
+            binary: "pcapcli",
+            category: "diag",
+            library: "net.pcap",
+            summary: "Layer-2/3/4 live capture, .pcap/.pcapng reader & converter, iface lister & Ethernet/VLAN/IP decoder",
         },
         ToolInfo {
             command: "flow",
@@ -170,6 +210,7 @@ priv fn category_heading(category: str) -> str {
         "aaa" => "AAA & ACCESS",
         "mgmt" => "DEVICE MANAGEMENT",
         "routing" => "ROUTING & CORE SERVICES",
+        "diag" => "ACTIVE PROBING, SLA & PACKET CAPTURE",
         "telemetry" => "TELEMETRY, LOGGING & LINUX KERNEL",
         _ => category.clone(),
     }
@@ -180,6 +221,8 @@ priv fn shortcut_target(alias: str) -> Option<str> {
         "bmp" => .Some("bgp bmp"),
         "rpki" => .Some("bgp rpki"),
         "sbfd" => .Some("bfd sbfd"),
+        "rdap" => .Some("whois rdap"),
+        "trace" => .Some("ping trace"),
         _ => .None,
     }
 }
@@ -187,7 +230,7 @@ priv fn shortcut_target(alias: str) -> Option<str> {
 /// Renders the grouped top-level help overview for `bnet`, derived directly from [[tool_catalog]].
 pub fn render_help() -> str {
     let tools: Vec<ToolInfo> = tool_catalog()
-    let categories: [str; 4] = ["aaa", "mgmt", "routing", "telemetry"]
+    let categories: [str; 5] = ["aaa", "mgmt", "routing", "diag", "telemetry"]
     let out: str = ""
     out.push("bnet ${VERSION} — unified ISP & network operations CLI (blood-net-tools · ${tools.len()} tools)\n\n")
     out.push("USAGE:\n")
@@ -230,9 +273,11 @@ pub fn render_help() -> str {
 
     out.push("EXAMPLES:\n")
     out.push("  bnet rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run\n")
-    out.push("  bnet snmp sysinfo bng-syd01.isp.net -v 3 -u netops -l authPriv -a sha256 -x aes128\n")
-    out.push("  bnet rpki rpki.isp.net:3323 --validate 203.0.113.0/24 65001\n")
-    out.push("  bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434\n\n")
+    out.push("  bnet dns @1.1.1.1 cloudflare.com A --trust-anchor root\n")
+    out.push("  bnet whois AS13335 --rdap\n")
+    out.push("  bnet ping trace 1.1.1.1 --max-hops 16\n")
+    out.push("  bnet twamp probe 198.51.100.10:862 --count 10 --pad 32\n")
+    out.push("  bnet pcap read capture.pcap --write capture.pcapng\n\n")
     out.push("All ${tools.len()} standalone binaries (*cli) remain available alongside `bnet`.\n")
     out
 }
@@ -278,6 +323,9 @@ priv fn dispatch_tool(
     tls.Tls,
     tool.taccli.TacacsSession,
     net.netlink.Netlink,
+    net.sockopt.Sys,
+    net.icmp.Icmp,
+    net.pcap.io.Capture,
 } {
     match cmd.lower() {
         "rad" | "radius" | "radcli" => .Some(tool.radcli.run_live(sub_args)),
@@ -294,6 +342,13 @@ priv fn dispatch_tool(
         "rpki" => .Some(tool.bgpcli.run_cli(prepend_arg("rpki", sub_args))),
         "bfd" | "bfdcli" => .Some(tool.bfdcli.run_cli(sub_args)),
         "sbfd" => .Some(tool.bfdcli.run_cli(prepend_arg("sbfd", sub_args))),
+        "whois" | "whoiscli" => .Some(tool.whoiscli.run_live(sub_args)),
+        "rdap" => .Some(tool.whoiscli.run_live(prepend_arg("rdap", sub_args))),
+        "ntp" | "ntpcli" => .Some(tool.ntpcli.run_live(sub_args)),
+        "ping" | "pingcli" => .Some(tool.pingcli.run_cli(sub_args)),
+        "trace" => .Some(tool.pingcli.run_cli(prepend_arg("trace", sub_args))),
+        "twamp" | "stamp" | "twampcli" => .Some(tool.twampcli.run_cli(sub_args)),
+        "pcap" | "pcapcli" => .Some(tool.pcapcli.run_cli(sub_args)),
         "flow" | "ipfix" | "netflow" | "flowcli" => .Some(tool.flowcli.run_cli(sub_args)),
         "sflow" | "sflowcli" => .Some(tool.sflowcli.run_cli(sub_args)),
         "syslog" | "log" | "syslogcli" => .Some(tool.syslogcli.run_live(sub_args)),
@@ -321,6 +376,9 @@ pub fn run_cli(
     tls.Tls,
     tool.taccli.TacacsSession,
     net.netlink.Netlink,
+    net.sockopt.Sys,
+    net.icmp.Icmp,
+    net.pcap.io.Capture,
 } {
     if args.len() == 0 {
         write_out(render_help())
@@ -333,7 +391,7 @@ pub fn run_cli(
         return EXIT_OK
     }
     if first == "-v" || first == "-V" || first == "--version" || first == "version" {
-        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.9.2 · ${tool_catalog().len()} tools)\n")
+        write_out("bnet ${VERSION} (blood-net-tools · blood-net v0.9.5 · ${tool_catalog().len()} tools)\n")
         return EXIT_OK
     }
     if first == "list" || first == "tools" {
@@ -377,7 +435,21 @@ pub fn run_cli(
 
 /// Process entrypoint for the `bnet` unified binary.
 pub fn main() -> u8 {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.awslc.Sys, tls.awslc.Live, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        tool.taccli.TacacsSession.Live,
+        net.netlink.Sys,
+        net.netlink.Netlink.Live,
+        net.sockopt.Sys,
+        net.icmp.Sys,
+        net.icmp.Icmp.Live,
+        net.pcap.io.Sys,
+        net.pcap.io.Capture.Live,
+    } {
         run_cli(std.os.args())
     }
 }

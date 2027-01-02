@@ -104,21 +104,21 @@ const TOOLS = [
     cat: "routing",
     badge: "pure · UDP/TCP",
     badgeClass: "badge-caps",
-    rfcs: "RFC 1035 · 4034/5155 (DNSSEC) · 5936 (AXFR) · 6891 · 8945 (TSIG) · 9460 (SVCB/HTTPS)",
-    desc: "dig-style DNS client with zero-config /etc/resolv.conf default resolver, IPv4/IPv6 PTR reversal, TCP AXFR/IXFR zone transfers, TSIG signing & response verification, DNSKEY key tags, HTTPS/SVCB/TLSA/SSHFP/NAPTR/EDNS0 decoding, and offline decode.",
-    cmds: ["@server", "ptr", "axfr", "ixfr", "decode", "--tsig", "--dnssec", "--tcp", "--short"],
+    rfcs: "RFC 1035 · 4034/4035/5155 (DNSSEC Chain) · 5936 (AXFR) · 6891 · 8945 (TSIG) · 9460",
+    desc: "dig-style DNS client with cryptographic DNSSEC chain-of-trust & NSEC/NSEC3 verification (--dnssec, --trust-anchor root|DS|DNSKEY reporting verified/bogus/unsigned/indeterminate), /etc/resolv.conf auto-resolver, PTR, TSIG AXFR/IXFR, and offline decode.",
+    cmds: ["@server", "ptr", "axfr", "ixfr", "decode", "--dnssec", "--trust-anchor", "--tsig", "--tcp", "--short"],
     build: "blood build dnscli.main -o target/dnscli",
   },
   {
     name: "bgpcli",
     path: "apps/bgpcli",
-    lib: "net.bgp",
+    lib: "net.bgp + net.sockopt",
     cat: "routing",
-    badge: "pure · TCP",
-    badgeClass: "badge-pure",
-    rfcs: "RFC 4271 · 4364 (VPN) · 7432 (EVPN) · 7606 · 7854 (BMP) · 7911 (Add-Path) · 8210 (RPKI-RTR) · 8955 (FlowSpec)",
-    desc: "Live TCP BMP v3 route-monitoring collector (with stats/PeerDown/Termination decoding), RFC 4271 FSM passive BGP-4 speaker, RPKI-RTR cache client with instant ROV origin validation, and offline hex decoder for VPN/EVPN/FlowSpec/Add-Path/RTR.",
-    cmds: ["bmp", "listen", "rpki", "decode", "--validate", "--add-path", "--rfc7606", "--rtr"],
+    badge: "sockopt · TCP",
+    badgeClass: "badge-ffi",
+    rfcs: "RFC 2385 (TCP-MD5) · 4271 · 4364 · 5082 (GTSM) · 7432 · 7854 (BMP) · 7911 · 8210 (RPKI-RTR) · 8955",
+    desc: "Live TCP BMP v3 collector & passive BGP-4 FSM speaker with pre-bind RFC 2385 TCP-MD5 (--md5-key/--peer CIDR), RFC 5082 GTSM (--gtsm/--gtsm-hops), DSCP, and VRF --bind-dev hardening, plus RPKI-RTR ROV validator and offline hex decoder.",
+    cmds: ["bmp", "listen", "rpki", "decode", "--md5-key", "--peer", "--gtsm", "--dscp", "--bind-dev", "--validate"],
     build: "blood build bgpcli.main -o target/bgpcli",
   },
   {
@@ -132,6 +132,66 @@ const TOOLS = [
     desc: "BFD control-plane UDP FSM probe (single-hop 3784 & multihop 4784), RFC 7880 Seamless BFD initiator & live reflector, MD5/SHA-1 authentication with replay protection, BFD Echo, and offline control/echo hex decoder.",
     cmds: ["probe", "sbfd", "reflector", "echo", "decode", "--multihop", "--auth", "--remote-disc"],
     build: "blood build bfdcli.main -o target/bfdcli",
+  },
+  {
+    name: "whoiscli",
+    path: "apps/whoiscli",
+    lib: "net.whois",
+    cat: "routing",
+    badge: "awslc · Port 43/RDAP",
+    badgeClass: "badge-ffi",
+    rfcs: "RFC 3912 (Port 43 WHOIS) · RFC 7482/9083 (HTTPS RDAP) · SSRF-Safe Referral Chasing",
+    desc: "Referral-chasing Port 43 WHOIS (IANA -> RIR/IRR with ReferralScope.PublicOnly SSRF guard by default and --allow-private-referrals opt-in) and RFC 9083 HTTPS RDAP client for ASNs, IPv4/IPv6 prefixes, domains, and IRR handles.",
+    cmds: ["whois", "--rdap", "--rdap-url", "--server", "--allow-private-referrals", "--no-follow", "--raw"],
+    build: "blood build whoiscli.main -o target/whoiscli",
+  },
+  {
+    name: "ntpcli",
+    path: "apps/ntpcli",
+    lib: "net.ntp",
+    cat: "routing",
+    badge: "awslc · UDP/NTS-KE",
+    badgeClass: "badge-ffi",
+    rfcs: "RFC 5905 (NTPv4) · RFC 4330 (SNTP) · RFC 8915 (NTS-KE TLS 1.3 + AES-SIV)",
+    desc: "NTPv4/v3 client reporting clock offset, RTT delay, dispersion, stratum, reference ID, leap indicator, and Kiss-o'-Death codes, plus RFC 8915 Network Time Security (--nts TLS 1.3 NTS-KE + AES-SIV authenticated NTP) and offline wire decode.",
+    cmds: ["query", "decode", "--nts", "--ntske-only", "--version", "--port", "--hex", "--json"],
+    build: "blood build ntpcli.main -o target/ntpcli",
+  },
+  {
+    name: "pingcli",
+    path: "apps/pingcli",
+    lib: "net.icmp + net.wire",
+    cat: "telemetry",
+    badge: "ffi · Raw/DGRAM ICMP",
+    badgeClass: "badge-ffi",
+    rfcs: "RFC 792 · 4443 (ICMPv6) · 4884 (Multi-Part) · 4950 (MPLS Stack) · 5837 (Interface Info)",
+    desc: "ICMPv4/ICMPv6 Echo prober and TTL hop-sweep traceroute (trace / --trace) decoding RFC 4884 multi-part extensions, RFC 4950 MPLS label stacks, and RFC 5837 incoming/next-hop interface info, MTU & sub-IP addresses, plus offline error decode.",
+    cmds: ["echo", "trace", "decode", "--trace", "--max-hops", "--dscp", "--df", "--iface", "--size", "--hex"],
+    build: "blood build pingcli.main -o target/pingcli",
+  },
+  {
+    name: "twampcli",
+    path: "apps/twampcli",
+    lib: "net.twamp",
+    cat: "telemetry",
+    badge: "pure · UDP SLA",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 8762 (STAMP) · RFC 8972 (STAMP TLVs & HMAC) · RFC 5357 (TWAMP-Light)",
+    desc: "Active IP SLA prober and live UDP Session-Reflector for RFC 8762/8972 STAMP (unauthenticated & HMAC-SHA-256, NTP/PTP timestamps, Extra-Padding TLV) and RFC 5357 TWAMP-Light, computing RTT, forward/reverse one-way delay, RFC 3550 jitter & loss.",
+    cmds: ["probe", "reflector", "decode", "--twamp-light", "--auth", "--pad", "--ptp", "--stateless"],
+    build: "blood build twampcli.main -o target/twampcli",
+  },
+  {
+    name: "pcapcli",
+    path: "apps/pcapcli",
+    lib: "net.pcap + net.l2 + net.wire",
+    cat: "telemetry",
+    badge: "ffi · AF_PACKET/BPF",
+    badgeClass: "badge-ffi",
+    rfcs: "libpcap (.pcap) · IETF pcapng (.pcapng) · 802.1Q/QinQ · ARP · IPv4/v6 · ICMP/NDP · TCP/UDP",
+    desc: "Live AF_PACKET/BPF interface capture, .pcap/.pcapng file reader & lossless format converter (--write out.pcap|.pcapng), capture interface enumerator (ifaces), and offline L2/VLAN/ARP/IPv4/IPv6/ICMP/TCP/UDP wire-hex frame decoder.",
+    cmds: ["capture", "read", "ifaces", "decode", "--iface", "--promisc", "--snaplen", "--write", "--format"],
+    build: "blood build pcapcli.main -o target/pcapcli",
   },
   {
     name: "flowcli",
@@ -185,18 +245,20 @@ const TOOLS = [
 
 const EXAMPLES = {
   bnet: {
-    title: "Unified bnet CLI — one binary for all 15 protocols",
-    code: `# List all 15 integrated tools or get subcommand help
+    title: "Unified bnet CLI — one binary for all 20 protocols",
+    code: `# List all 20 integrated tools or get subcommand help
 bnet list
-bnet help snmp
+bnet help ping
 
-# Run any tool via short protocol name, alias, or shortcut (rpki / bmp / sbfd)
+# Run any tool via short protocol name, alias, or shortcut (rpki / bmp / sbfd / rdap / trace / stamp)
+bnet whois AS13335 --rdap
+bnet ping trace 1.1.1.1 --max-hops 16 --dscp 46
+bnet ntp time.cloudflare.com
+bnet twamp probe 198.51.100.10:862 -c 10 --pad 64 --json
+bnet pcap read capture.pcap --write capture.pcapng
+bnet dns example.com HTTPS --dnssec --trust-anchor root
+bnet bgp listen --listen 0.0.0.0:179 --md5-env BGP_MD5_KEY --peer 198.51.100.2 --gtsm --dscp 48 --dry-run
 bnet rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
-bnet dhcp bulk-lq 192.0.2.50 --remote-id "bng-syd01" --json
-bnet snmp sysinfo bng-syd01.isp.net -v 3 -u netops -l authPriv -a sha256 -x aes128
-bnet rpki rpki.isp.net:3323 --validate 203.0.113.0/24 65001
-bnet sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1
-bnet nc get-data pe1.isp.net -u ops --datastore operational --with-origin
 bnet nl route 1.1.1.1 --dscp 46 --proto udp --dport 33434 --json`,
   },
   aaa: {
@@ -230,51 +292,53 @@ gnmicli subscribe pe1.isp.net:57400 '/interfaces/interface/state/counters' --sam
 sshcli run bng-syd01.isp.net --platform asr9k -u ops --parse-table "show ipv4 interface brief"`,
   },
   routing: {
-    title: "RPKI-RTR Validation, BMP v3, TSIG AXFR DNS & Seamless BFD",
-    code: `# RPKI-RTR cache query with instant Route Origin Validation (exit 0=VALID, 2=INVALID)
+    title: "Hardened BGP/BMP, RPKI-RTR, Cryptographic DNSSEC, WHOIS/RDAP, NTP/NTS & S-BFD",
+    code: `# Hardened passive BGP/BMP listener (pre-bind RFC 2385 TCP-MD5 + RFC 5082 GTSM + CS6 DSCP) & RPKI-RTR ROV
+export BGP_MD5_KEY='peering-secret'
+bgpcli listen --listen 0.0.0.0:179 --peer 198.51.100.2 --peer 203.0.113.0/24 --gtsm --gtsm-hops 2 --dscp 48 --bind-dev vrf-core
 bgpcli rpki rpki.isp.net:3323 --validate 203.0.113.0/24 65001
-bgpcli bmp --listen 0.0.0.0:11019 --json | jq .
 
-# Zero-config /etc/resolv.conf DNS & TSIG-authenticated TCP AXFR
-dnscli example.com HTTPS --dnssec
-dnscli axfr @ns1.isp.net example.com --tsig xfer-key:hmac-sha256:BASE64KEY
+# Cryptographic DNSSEC verification (IANA root KSK or explicit DS/DNSKEY trust anchor)
+dnscli cloudflare.com A --dnssec --trust-anchor root --json
 
-# RFC 7880 Seamless BFD probe (authenticated) & lab reflector
-bfdcli sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1
-bfdcli reflector --my-disc 1001 --port 7784`,
+# Referral-chasing Port 43 WHOIS, RFC 9083 HTTPS RDAP, NTPv4 / NTS-KE & Seamless BFD
+whoiscli AS13335
+whoiscli 2001:db8::/32 --rdap --json
+ntpcli query time.cloudflare.com --json
+bfdcli sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1`,
   },
   telemetry: {
-    title: "IPFIX/TCP, Tunnel-Aware sFlow v5, TCP Syslog & Linux Policy FIB",
-    code: `# IPFIX-over-TCP collector with exporter-scoped SipHash TemplateCache
+    title: "ICMP/MPLS Traceroute, STAMP/TWAMP SLA, PCAP/PCAPNG, IPFIX, sFlow, Syslog & Netlink",
+    code: `# ICMP Echo & MPLS-aware traceroute (RFC 4884 / RFC 4950 label stacks & RFC 5837 interface info)
+pingcli trace 198.51.100.1 --max-hops 20 --dscp 46 --json
+
+# RFC 8762/8972 STAMP active SLA burst (RTT, forward/reverse OWD, RFC 3550 jitter & loss)
+export STAMP_HMAC_KEY='sla-secret'
+twampcli probe 198.51.100.10:862 -c 20 --interval-ms 50 --pad 64 --auth --json
+
+# Live AF_PACKET/BPF capture, .pcap <-> .pcapng conversion, IPFIX, sFlow, Syslog & Linux Policy FIB
+pcapcli capture --iface eth0 --count 100 --write /tmp/pe01.pcapng
+pcapcli read /tmp/pe01.pcapng --json | jq .
 flowcli listen --tcp --ipfix --template-ttl 1800 --json | jq .
-
-# sFlow v5 collector decoding QinQ, MPLS stacks, VXLAN/GRE inner tuples & host counters
 sflowcli listen --port 6343 --show-mac --json | jq .
-
-# RFC 6587 Syslog-over-TCP sender & filtered collector
-syslogcli listen --tcp --port 1514 --min-severity warning --sd-id origin --json
-syslogcli send 192.0.2.10:514 "BGP session reset" --tcp --framing octet --strict --sd-origin 198.51.100.1
-
-# Linux NETLINK_ROUTE summary & policy-aware FIB lookup
-nlcli summary
 nlcli route 1.1.1.1 --dscp 46 --proto udp --dport 33434 --json`,
   },
   build: {
-    title: "Check, Lint, Test & Install bnet + All 15 Standalone Binaries",
+    title: "Check, Lint, Test & Install bnet + All 20 Standalone Binaries (or Docker)",
     code: `git clone https://github.com/z23/blood-net-tools.git
 cd blood-net-tools
 
-# Verify everything (94 tests across unit + live UDP/TCP/HTTP2/PTY/Netlink loopbacks)
-blood check
-blood lint
-blood test
+# Verify everything (check + 0-finding dead-code lint + unit & loopback integration suite)
+blood check --frozen
+blood lint --dead --frozen
+blood test --frozen
 
-# Build unified bnet + all 15 standalone executables & install into ~/.local/bin
+# Build unified bnet + all 20 standalone executables & install into ~/.local/bin
 mkdir -p target
-for app in bnet radcli dhcpcli taccli snmpcli sshcli nccli rccli gnmicli dnscli bgpcli bfdcli flowcli sflowcli syslogcli nlcli; do
-  blood build "\${app}.main" -o "target/\${app}"
+for app in bnet radcli dhcpcli taccli snmpcli sshcli nccli rccli gnmicli dnscli bgpcli bfdcli whoiscli pingcli ntpcli twampcli pcapcli flowcli sflowcli syslogcli nlcli; do
+  blood build --release --frozen "\${app}.main" -o "target/\${app}"
 done
-install -m 0755 target/{bnet,radcli,dhcpcli,taccli,snmpcli,sshcli,nccli,rccli,gnmicli,dnscli,bgpcli,bfdcli,flowcli,sflowcli,syslogcli,nlcli} ~/.local/bin/`,
+install -m 0755 target/{bnet,radcli,dhcpcli,taccli,snmpcli,sshcli,nccli,rccli,gnmicli,dnscli,bgpcli,bfdcli,whoiscli,pingcli,ntpcli,twampcli,pcapcli,flowcli,sflowcli,syslogcli,nlcli} ~/.local/bin/`,
   },
 };
 

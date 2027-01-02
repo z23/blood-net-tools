@@ -54,7 +54,7 @@ pub enum SecretSource {
 /// Where the login password comes from.
 @derive(std.Eq, std.Show)
 pub enum PasswordSource {
-    None,
+    Unset,
     EnvVar(str),
     Inline(str),
 }
@@ -81,8 +81,8 @@ pub struct CliConfig {
     pub single_connect: bool = false,
     pub check_acct: bool = false,
     pub username: str = "",
-    pub password_source: PasswordSource = .None,
-    pub new_password_source: PasswordSource = .None,
+    pub password_source: PasswordSource = .Unset,
+    pub new_password_source: PasswordSource = .Unset,
     pub auth_protocol: AuthProtocol = .Ascii,
     pub priv_lvl: Option<u8> = .None,
     pub tty: str = "tty0",

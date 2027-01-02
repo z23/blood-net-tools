@@ -5,7 +5,7 @@ pub const EXIT_OK: u8 = 0
 pub const EXIT_ERROR: u8 = 1
 pub const EXIT_NET: u8 = 2
 pub const EXIT_USAGE: u8 = 3
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 5000
+priv const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 5000
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Command {

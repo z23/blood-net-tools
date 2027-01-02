@@ -1,0 +1,154 @@
+/// Deterministic `Icmp.Mock` echo/traceroute tests and RFC 4884 / RFC 4950 MPLS & RFC 5837
+/// Interface-Info wire decode tests for `pingcli`.
+namespace tool.pingcli
+
+test "pingcli dry-run encodes valid ICMPv4/v6 Echo Request hex and mock echo/trace compute RTT, jitter, and hops" {
+    let dst4: net.icmp.Peer = net.icmp.Peer.v4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 10]))
+    let hop1: net.icmp.Peer = net.icmp.Peer.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    let hop2: net.icmp.Peer = net.icmp.Peer.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]))
+
+    let rules: Vec<net.icmp.MockRule> = [
+        // Traceroute hops (ttl == 1, 2, 3)
+        net.icmp.MockRule {
+            target: .Some(dst4),
+            ttl: .Some(1u8),
+            outcome: .Hop { responder: hop1, rtt_ns: 1_200_000u64, kind: 11u8, code: 0u8 },
+        },
+        net.icmp.MockRule {
+            target: .Some(dst4),
+            ttl: .Some(2u8),
+            outcome: .Hop { responder: hop2, rtt_ns: 3_500_000u64, kind: 11u8, code: 0u8 },
+        },
+        net.icmp.MockRule {
+            target: .Some(dst4),
+            ttl: .Some(3u8),
+            outcome: .Reply { responder: dst4, rtt_ns: 5_000_000u64, ident: 0x424eu16, seq: 1u16, payload: [] },
+        },
+        // Echo series (ttl == 0): seq 1 -> 2.0ms, seq 2 -> 4.0ms, seq 3 -> Timeout
+        net.icmp.MockRule {
+            target: .Some(dst4),
+            ttl: .Some(0u8),
+            seq: .Some(1u16),
+            outcome: .Reply { responder: dst4, rtt_ns: 2_000_000u64, ident: 0x424eu16, seq: 1u16, payload: [] },
+        },
+        net.icmp.MockRule {
+            target: .Some(dst4),
+            ttl: .Some(0u8),
+            seq: .Some(2u16),
+            outcome: .Reply { responder: dst4, rtt_ns: 4_000_000u64, ident: 0x424eu16, seq: 2u16, payload: [] },
+        },
+    ]
+
+    provide { std.sys.Host, net.icmp.Icmp.Mock(rules, []) } {
+        provide { std.sys.Stdio.Capture } {
+            // 1. Dry-run --hex (IPv4 & IPv6) roundtrips through pingcli decode
+            let rc_dry4: u8 = run_cli(["203.0.113.10", "--size", "16", "--dry-run", "--hex", "--json"])
+            assert rc_dry4 == EXIT_OK
+            let rep_dry4: PingReport = std.json.decode<PingReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_dry4.dry_run && rep_dry4.family == "ipv4" && rep_dry4.payload_bytes == 16u64
+            let .Some(hex4) = rep_dry4.request_hex else { assert false; return }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", hex4]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("icmpv4-echo-request")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_dry6: u8 = run_cli(["2001:db8::1", "--size", "8", "--dry-run", "--hex", "--json"])
+            assert rc_dry6 == EXIT_OK
+            let rep_dry6: PingReport = std.json.decode<PingReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_dry6.family == "ipv6"
+            let .Some(hex6) = rep_dry6.request_hex else { assert false; return }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", "--v6", hex6]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("icmpv6-echo-request")
+
+            // 2. Mock Echo series (3 probes: 2 replies + 1 timeout)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_echo: u8 = run_cli([
+                "203.0.113.10", "-c", "3", "--interval-ms", "0",
+                "--dscp", "46", "--df", "--json",
+            ])
+            assert rc_echo == EXIT_OK
+            let rep_echo: PingReport = std.json.decode<PingReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_echo.ok && rep_echo.sent == 3u64 && rep_echo.received == 2u64 && rep_echo.lost == 1u64
+            assert rep_echo.samples.len() == 3
+            assert rep_echo.min_rtt_ms == .Some(2.0) && rep_echo.max_rtt_ms == .Some(4.0)
+            assert rep_echo.jitter_ms == .Some(2.0)
+
+            // 3. Mock Traceroute (3 hops reaching destination)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_tr: u8 = run_cli(["trace", "203.0.113.10", "-c", "2", "--max-hops", "8", "--json"])
+            assert rc_tr == EXIT_OK
+            let rep_tr: PingReport = std.json.decode<PingReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_tr.reached && rep_tr.hops.len() == 3
+            assert rep_tr.hops[0].responder == .Some("198.51.100.1")
+            assert rep_tr.hops[1].responder == .Some("198.51.100.2")
+            assert rep_tr.hops[2].responder == .Some("203.0.113.10") && rep_tr.hops[2].reached
+
+            // 4. All-timeout target exits EXIT_UNREACHABLE
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["192.0.2.250", "-c", "1", "--interval-ms", "0"]) == EXIT_UNREACHABLE
+
+            // 5. Malformed target rejected via cliutil
+            assert run_cli(["[::1]bad", "--dry-run"]) == EXIT_USAGE
+        }
+    }
+}
+
+test "pingcli decode extracts RFC 4884 / RFC 4950 MPLS label stacks and RFC 5837 Interface Info extensions" {
+    let orig_echo: Vec<u8> = net.wire.encode_echo_v4(0x1234u16, 7u16, [0xaau8, 0xbbu8, 0xccu8, 0xddu8])
+    let orig_ip: Vec<u8> = net.wire.encode_ipv4_packet(
+        net.wire.Ipv4Header {
+            ttl: 1u8,
+            protocol: net.wire.IP_PROTO_ICMP,
+            src: std.sys.Ipv4Addr.from_octets([198, 51, 100, 10]),
+            dst: std.sys.Ipv4Addr.from_octets([203, 0, 113, 99]),
+        },
+        orig_echo.view_of(),
+    )?
+
+    let objects: Vec<net.wire.IcmpExtensionObject> = [
+        .MplsLabelStack([
+            net.wire.MplsLabelEntry { label: 24001u32, exp: 6u8, bottom_of_stack: false, ttl: 63u8 },
+            net.wire.MplsLabelEntry { label: 16042u32, exp: 0u8, bottom_of_stack: true, ttl: 1u8 },
+        ]),
+        .InterfaceInfo(net.wire.InterfaceInfoExtension {
+            role: .Incoming,
+            if_index: .Some(12u32),
+            addr: .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 255, 0, 1]))),
+            name: .Some("Hu0/0/0/1"),
+            mtu: .Some(9192u32),
+        }),
+    ]
+    let icmp_err: Vec<u8> = net.wire.encode_icmpv4_error_with_extensions(
+        net.wire.ICMP4_TIME_EXCEEDED,
+        net.wire.ICMP4_CODE_TTL_EXCEEDED,
+        0u32,
+        orig_ip.view_of(),
+        objects.view_of(),
+    )?
+
+    provide { std.sys.Host, net.icmp.Icmp.Mock([], []) } {
+        provide { std.sys.Stdio.Capture } {
+            let hex_pkt: str = std.enc.hex_str(icmp_err.view_of())
+            let rc: u8 = run_cli(["decode", hex_pkt.clone(), "--json"])
+            assert rc == EXIT_OK
+            let rep: PingReport = std.json.decode<PingReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep.ok && rep.error_class == .Some("time-exceeded")
+            assert rep.quoted_target == .Some("203.0.113.99")
+            assert rep.mpls_stack.len() == 2
+            assert rep.mpls_stack[0].label == 24001u32 && !rep.mpls_stack[0].bos
+            assert rep.mpls_stack[1].label == 16042u32 && rep.mpls_stack[1].bos
+            assert rep.interface_info.len() == 1
+            assert rep.interface_info[0].name == .Some("Hu0/0/0/1")
+            assert rep.interface_info[0].mtu == .Some(9192u32)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", hex_pkt]) == EXIT_OK
+            let txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("MPLS[0]: label=24001")
+            assert txt.contains("IF-INFO: role=incoming if_index=12 name=Hu0/0/0/1 ip=10.255.0.1 mtu=9192")
+        }
+    }
+}

@@ -7,7 +7,7 @@ pub const EXIT_NET: u8 = 2
 pub const EXIT_USAGE: u8 = 3
 
 /// Default RFC 7011 template cache lifetime (30 minutes).
-pub const DEFAULT_TEMPLATE_TTL_SECS: u64 = 1800
+priv const DEFAULT_TEMPLATE_TTL_SECS: u64 = 1800
 
 priv const FALLBACK_SIP_SEED: [u8; 16] = [
     0x66, 0x6c, 0x6f, 0x77, 0x63, 0x6c, 0x69, 0x2d,

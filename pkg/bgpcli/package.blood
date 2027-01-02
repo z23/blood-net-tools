@@ -8,11 +8,21 @@ Package {
             name: "net.bgp"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.2"
+                tag: "v0.9.5"
                 path: "pkg/bgp"
             }
             caps: []
         }
+        Dep {
+            name: "net.sockopt"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/sockopt"
+            }
+            allow_ffi: true
+        }
         Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
     ]
+    ffi: Ffi {}
 }

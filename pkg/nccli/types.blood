@@ -36,7 +36,7 @@ pub enum RunMode { Live, DryRun }
 
 @derive(std.Eq, std.Show)
 pub enum PayloadInput {
-    None,
+    Absent,
     Inline(str),
     File(str),
     Stdin,
@@ -75,7 +75,7 @@ pub struct CliConfig {
     pub xpath_filter: Option<str> = .None,
     pub subtree_filter: Option<str> = .None,
     pub filter_file: Option<str> = .None,
-    pub payload: PayloadInput = .None,
+    pub payload: PayloadInput = .Absent,
     pub default_op: Option<net.netconf.DefaultOperation> = .None,
     pub error_opt: Option<net.netconf.ErrorOption> = .None,
     pub confirmed_secs: Option<u32> = .None,

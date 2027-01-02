@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>blood-net-tools — 15 ISP &amp; Network Operations CLIs in Blood</title>
-    <meta name="description" content="15 standalone native ISP & network operations CLIs built in Blood on top of blood-net: RADIUS, DHCPv4/v6, TACACS+, SNMPv3, SSH, NETCONF, RESTCONF, gNMI, DNS, BGP/BMP/RPKI, BFD/S-BFD, IPFIX/NetFlow, sFlow, Syslog, and Linux Netlink.">
+    <title>blood-net-tools — 20 ISP &amp; Network Operations CLIs in Blood</title>
+    <meta name="description" content="20 standalone native ISP & network operations CLIs built in Blood on top of blood-net: RADIUS, DHCPv4/v6, TACACS+, SNMPv3, SSH, NETCONF, RESTCONF, gNMI, DNSSEC, BGP/BMP/RPKI, BFD/S-BFD, WHOIS/RDAP, ICMP/MPLS Traceroute, NTP/NTS, STAMP/TWAMP SLA, PCAP/PCAPNG, IPFIX/NetFlow, sFlow, Syslog, and Linux Netlink.">
     <meta name="theme-color" content="#0a0a0d">
     <link rel="icon" href="favicon.svg" type="image/svg+xml">
     <link rel="canonical" href="https://net-tools.bloodpkgs.org/">
@@ -27,23 +27,23 @@
             <a href="#conventions">Conventions</a>
             <a href="https://net.bloodpkgs.org/">blood-net</a>
             <a href="https://github.com/z23/blood-net-tools">GitHub</a>
-            <span class="version-pill">v0.5.1 &middot; blood-net v0.9.2 &middot; blood 0.0.30</span>
+            <span class="version-pill">v0.6.0 &middot; blood-net v0.9.5 &middot; blood 0.0.30</span>
           </nav>
         </div>
 
         <h1>ISP &amp; network ops CLIs in <span>Blood</span>.</h1>
         <p class="lead">
-          One unified <code>bnet</code> CLI <em>plus</em> 15 standalone native <code>*cli</code> binaries built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net</code></a> —
+          One unified <code>bnet</code> CLI <em>plus</em> 20 standalone native <code>*cli</code> binaries built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net@v0.9.5</code></a> —
           crisp one-liners for day-to-day triage alongside deep protocol visibility
           (<code>--dry-run</code>, <code>--hex</code>, <code>--json</code>, env-var secrets, built-in reference catalogs, and scriptable exit codes).
         </p>
 
         <div class="hero-stats">
-          <div class="stat"><b>bnet</b> + <b>15</b> standalone CLIs</div>
-          <div class="stat"><b>94</b> passing tests</div>
+          <div class="stat"><b>bnet</b> + <b>20</b> standalone CLIs</div>
+          <div class="stat"><b>103</b> passing tests</div>
           <div class="stat"><b>0</b> <code>std.Unsafe</code></div>
           <div class="stat"><b>0</b> lint findings</div>
-          <div class="stat">CI: <b>Linux &amp; macOS</b></div>
+          <div class="stat">CI &amp; Releases: <b>Linux &amp; macOS</b></div>
         </div>
 
         <div class="hero-cmd">
@@ -57,16 +57,16 @@
       <section id="tools">
         <h2>CLI Suite</h2>
         <p class="section-sub">
-          Use all 15 tools through a single <code>bnet &lt;subcommand&gt;</code> binary (e.g. <code>bnet rad</code>, <code>bnet snmp</code>, <code>bnet rpki</code>, <code>bnet nl</code>) or build any standalone <code>*cli</code> executable directly (<code>blood build &lt;app&gt;.main -o target/&lt;app&gt;</code>).
+          Use all 20 tools through a single <code>bnet &lt;subcommand&gt;</code> binary (e.g. <code>bnet whois</code>, <code>bnet ping</code>, <code>bnet twamp</code>, <code>bnet pcap</code>, <code>bnet rpki</code>, <code>bnet nl</code>) or build any standalone <code>*cli</code> executable directly (<code>blood build &lt;app&gt;.main -o target/&lt;app&gt;</code>).
         </p>
 
         <div class="toolbar">
           <div class="filters" role="tablist" aria-label="Tool categories">
-            <button class="filter-btn active" type="button" data-cat="all">All (15)</button>
+            <button class="filter-btn active" type="button" data-cat="all">All (20)</button>
             <button class="filter-btn" type="button" data-cat="aaa">AAA &amp; Access</button>
             <button class="filter-btn" type="button" data-cat="mgmt">Device Mgmt</button>
             <button class="filter-btn" type="button" data-cat="routing">Routing &amp; Core</button>
-            <button class="filter-btn" type="button" data-cat="telemetry">Telemetry &amp; Kernel</button>
+            <button class="filter-btn" type="button" data-cat="telemetry">Probing, Telemetry &amp; Kernel</button>
           </div>
           <input id="tool-search" class="search-input" type="search" placeholder="Filter by binary, RFC, command, or flag..." aria-label="Filter tools">
         </div>
@@ -84,14 +84,14 @@
           <button class="tab-btn active" type="button" data-example="bnet">bnet (unified)</button>
           <button class="tab-btn" type="button" data-example="aaa">radcli · dhcpcli · taccli</button>
           <button class="tab-btn" type="button" data-example="mgmt">snmpcli · nccli · rccli · gnmicli · sshcli</button>
-          <button class="tab-btn" type="button" data-example="routing">bgpcli · dnscli · bfdcli</button>
-          <button class="tab-btn" type="button" data-example="telemetry">flowcli · sflowcli · syslogcli · nlcli</button>
+          <button class="tab-btn" type="button" data-example="routing">bgpcli · dnscli · whoiscli · ntpcli · bfdcli</button>
+          <button class="tab-btn" type="button" data-example="telemetry">pingcli · twampcli · pcapcli · flowcli · sflowcli · nlcli</button>
           <button class="tab-btn" type="button" data-example="build">Build &amp; Install All</button>
         </div>
 
         <div class="code-panel">
           <div class="code-header">
-            <span id="example-title">Unified bnet CLI — one binary for all 15 protocols</span>
+            <span id="example-title">Unified bnet CLI — one binary for all 20 protocols</span>
             <button class="copy-btn" type="button" data-copy-target="example-code">Copy</button>
           </div>
           <pre><code id="example-code"></code></pre>
@@ -101,7 +101,7 @@
       <section id="conventions">
         <h2>Conventions &amp; Safety Model</h2>
         <p class="section-sub">
-          Consistent ergonomics across all 15 tools, backed by Blood's explicit capability system and zero <code>std.Unsafe</code>.
+          Consistent ergonomics across all 20 tools, backed by Blood's explicit capability system and zero <code>std.Unsafe</code>.
         </p>
 
         <div class="trust-grid">
@@ -109,8 +109,9 @@
             <h3>Env-Var Secrets by Default</h3>
             <p>
               Shared secrets, passphrases, and API tokens read from environment variables
-              (<code>RADIUS_SECRET</code>, <code>TACACS_SECRET</code>, <code>SNMP_AUTH_PASS</code>, <code>SNMP_PRIV_PASS</code>,
-              <code>SSH_PASSWORD</code>, <code>DNS_TSIG_KEY</code>, <code>BFD_AUTH_SECRET</code>, <code>DHCP_AUTH_SECRET</code>)
+              (<code>RADIUS_SECRET</code>, <code>TACACS_SECRET</code>, <code>BGP_MD5_KEY</code>, <code>STAMP_HMAC_KEY</code>,
+              <code>SNMP_AUTH_PASS</code>, <code>SNMP_PRIV_PASS</code>, <code>SSH_PASSWORD</code>, <code>DNS_TSIG_KEY</code>,
+              <code>BFD_AUTH_SECRET</code>, <code>DHCP_AUTH_SECRET</code>)
               or <code>--*-env &lt;VAR&gt;</code> so credentials stay out of shell history.
             </p>
           </div>
@@ -118,25 +119,25 @@
             <h3>Safe <code>--dry-run</code> &amp; <code>--hex</code></h3>
             <p>
               Active and mutating commands encode, frame, and sign packets offline with <code>--dry-run --hex</code> —
-              letting you inspect exact ASN.1 BER, Protobuf, NETCONF 1.1 chunks, TACACS+ cleartext/obfuscated frames,
-              or BNG CoA VSAs before touching production routers.
+              letting you inspect exact ICMP Echo, NTP/NTS-KE, STAMP/TWAMP, ASN.1 BER, Protobuf, NETCONF 1.1 chunks,
+              BGP/BMP socket hardening, or BNG CoA VSAs before touching production routers.
             </p>
           </div>
           <div class="trust-card">
             <h3>Scriptable JSON &amp; Exit Codes</h3>
             <p>
               Every tool emits structured JSON or streaming NDJSON under <code>--json</code> for <code>jq</code> pipelines,
-              and uses consistent exit codes distinguishing success, protocol rejections/invalid ROV/NAKs, usage errors,
-              and network/timeout failures.
+              and uses consistent exit codes distinguishing success, protocol rejections/bogus DNSSEC/invalid ROV/NAKs,
+              usage errors, and network/timeout failures.
             </p>
           </div>
           <div class="trust-card">
             <h3>Auditable Capabilities</h3>
             <p>
-              Built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net@v0.9.2</code></a> with zero <code>std.Unsafe</code>
-              and 0 <code>blood lint</code> findings. Only <code>sshcli</code> (<code>pkg/pty</code>), <code>nlcli</code>
-              (Linux <code>NETLINK_ROUTE</code> C11 shim), and TLS-enabled <code>rccli</code> / <code>gnmicli</code>
-              (pinned AWS-LC <code>tls.awslc</code>) request <code>allow_ffi</code>; the other 11 standalone binaries are 100% pure Blood.
+              Built on <a href="https://net.bloodpkgs.org/"><code>z23/blood-net@v0.9.5</code></a> with zero <code>std.Unsafe</code>,
+              zero custom <code>.c</code> files in <code>blood-net-tools</code>, and 0 <code>blood lint --dead</code> findings.
+              Kernel socket/packet shims (<code>net.sockopt</code>, <code>net.icmp</code>, <code>net.pcap.io</code>,
+              <code>net.netlink</code>, <code>pty</code>) and pinned AWS-LC TLS 1.3 (<code>tls.awslc</code>) are wired strictly at binary roots.
             </p>
           </div>
         </div>

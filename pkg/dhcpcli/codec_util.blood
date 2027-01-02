@@ -209,7 +209,7 @@ pub fn parse_typed_option_bytes(raw: str) -> Vec<u8> fails { Error } {
 }
 
 /// Parses `--opt <code>=<value>` into a raw DHCPv4 option.
-pub fn parse_raw_v4_opt(spec: str) -> net.dhcp.V4Option fails { Error } {
+pub fn parse_raw_v4_option(spec: str) -> net.dhcp.V4Option fails { Error } {
     let eq: u64 = spec.find("=") catch {
         NotFound {} => fail .Parse("DHCPv4 option '${spec}' must be '<code>=<value>'")
     }
@@ -288,7 +288,7 @@ pub fn parse_v6_remote_id_spec(raw: str) -> (u32, Vec<u8>) fails { Error } {
 }
 
 /// Parses `--v6-opt <code>=<value>` into a raw DHCPv6 option.
-pub fn parse_raw_v6_opt(spec: str) -> net.dhcp.V6Option fails { Error } {
+pub fn parse_raw_v6_option(spec: str) -> net.dhcp.V6Option fails { Error } {
     let eq: u64 = spec.find("=") catch {
         NotFound {} => fail .Parse("DHCPv6 option '${spec}' must be '<code>=<value>'")
     }

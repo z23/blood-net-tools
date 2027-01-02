@@ -1,0 +1,111 @@
+/// Deterministic `Ntp.Mock` query/KoD tests, `--nts --dry-run --hex`, and RFC 5905 / RFC 8915
+/// wire packet `decode` tests for `ntpcli`.
+namespace tool.ntpcli
+
+test "ntpcli queries mock stratum-1 GPS server, handles KoD RATE, previews --nts --dry-run, and decodes NTS packets" {
+    let base_ns: i64 = 1_798_800_000_000_000_000i64
+    let t1: net.ntp.Timestamp = net.ntp.Timestamp.from_unix_ns(base_ns)
+    let t2: net.ntp.Timestamp = net.ntp.Timestamp.from_unix_ns(base_ns + 4_000_000i64)
+    let t3: net.ntp.Timestamp = net.ntp.Timestamp.from_unix_ns(base_ns + 4_200_000i64)
+    let t4: net.ntp.Timestamp = net.ntp.Timestamp.from_unix_ns(base_ns + 6_200_000i64)
+    let rdelay: net.ntp.ShortFormat = net.ntp.ShortFormat.from_ns(1_000_000i64)
+    let rdisp: net.ntp.ShortFormat = net.ntp.ShortFormat.from_ns(500_000i64)
+
+    let pkt: net.ntp.Packet = net.ntp.Packet {
+        li: .NoWarning,
+        version: 4u8,
+        mode: .Server,
+        stratum: 1u8,
+        poll: 6i8,
+        precision: -20i8,
+        root_delay: rdelay,
+        root_dispersion: rdisp,
+        reference_id: ['G', 'P', 'S', 0u8],
+        reference_ts: t1,
+        originate_ts: t1,
+        receive_ts: t2,
+        transmit_ts: t3,
+    }
+    let sample: net.ntp.Sample = net.ntp.compute_sample(t1, t2, t3, t4, rdelay.to_ns(), rdisp.to_ns())
+
+    let srv_ok: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("192.0.2.123", 123u16)?
+    let srv_kod: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("192.0.2.124", 123u16)?
+    let rules: Vec<net.ntp.MockRule> = [
+        net.ntp.MockRule {
+            server: .Some(srv_ok),
+            result: .Ok(net.ntp.QueryResult { packet: pkt.clone(), sample, t1, t2, t3, t4 }),
+        },
+        net.ntp.MockRule {
+            server: .Some(srv_kod),
+            result: .Err(.KissOfDeath { code: .Rate }),
+        },
+    ]
+
+    provide { std.sys.Host, tls.Unaudited, net.ntp.Ntp.Mock(rules) } {
+        provide { std.sys.Stdio.Capture } {
+            // 1. Plain NTPv4 dry-run --hex -> offline decode roundtrip
+            let rc_dry: u8 = run_cli(["time.cloudflare.com", "--dry-run", "--hex", "--json"])
+            assert rc_dry == EXIT_OK
+            let rep_dry: NtpReport = std.json.decode<NtpReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_dry.dry_run && rep_dry.target == "time.cloudflare.com:123"
+            let .Some(req_hex) = rep_dry.request_hex else { assert false; return }
+            assert req_hex.len() == 96u64
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", req_hex]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("mode=client")
+
+            // 2. --nts --dry-run --hex previews RFC 8915 NTS-KE records + EKM context
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_nts_dry: u8 = run_cli(["time.cloudflare.com", "--nts", "--dry-run", "--hex", "--json"])
+            assert rc_nts_dry == EXIT_OK
+            let rep_nts_dry: NtpReport = std.json.decode<NtpReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_nts_dry.protocol == "nts" && rep_nts_dry.target == "time.cloudflare.com:4460"
+            assert rep_nts_dry.ntske_aead == .Some(15u16)
+            assert rep_nts_dry.ntske_ekm_c2s_context_hex == .Some("0000000f00")
+            assert rep_nts_dry.request_hex.is_some()
+
+            // 3. Mock stratum-1 GPS query (JSON & Text)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_q: u8 = run_cli(["query", "192.0.2.123", "--json"])
+            assert rc_q == EXIT_OK
+            let rep_q: NtpReport = std.json.decode<NtpReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_q.ok && rep_q.stratum == .Some(1u8) && rep_q.ref_id == .Some("GPS")
+            assert rep_q.leap_indicator == .Some("no-warning")
+            assert rep_q.offset_ms.is_some() && rep_q.delay_ms.is_some()
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["192.0.2.123"]) == EXIT_OK
+            let txt_q: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt_q.contains("stratum=1  ref_id=GPS")
+            assert txt_q.contains("Offset:")
+
+            // 4. Kiss-o'-Death RATE returns EXIT_UNSYNC_OR_KOD
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["192.0.2.124"]) == EXIT_UNSYNC_OR_KOD
+
+            // 5. Offline decode of an RFC 8915 NTS-protected NTPv4 packet
+            let keys: net.ntp.NtsKeys = net.ntp.NtsKeys { c2s: [0x33u8; 32], s2c: [0x44u8; 32] }
+            let uid: [u8; 32] = [0x55u8; 32]
+            let cookie: [u8; 32] = [0x66u8; 32]
+            let nonce: [u8; 16] = [0x77u8; 16]
+            let nts_wire: Vec<u8> = net.ntp.protect_nts_packet(
+                net.ntp.Packet { version: 4u8, mode: .Client, transmit_ts: t1 },
+                keys,
+                uid,
+                cookie,
+                2u8,
+                nonce,
+            )?
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_nts_dec: u8 = run_cli(["decode", std.enc.hex_str(nts_wire.view_of()), "--json"])
+            assert rc_nts_dec == EXIT_OK
+            let rep_nts_dec: NtpReport = std.json.decode<NtpReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_nts_dec.protocol == "nts"
+            assert rep_nts_dec.extensions.len() == 5
+
+            // 6. Malformed server target rejected via cliutil
+            assert run_cli(["[::1]bad", "--dry-run"]) == EXIT_USAGE
+        }
+    }
+}

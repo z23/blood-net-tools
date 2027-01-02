@@ -1,0 +1,115 @@
+/// Deterministic mock Port 43 WHOIS referral/SSRF and stubbed RFC 9083 RDAP tests for `whoiscli`.
+namespace tool.whoiscli
+
+test "whoiscli chases Port 43 referrals, blocks private SSRF referrals by default, and honors --allow-private-referrals" {
+    let mock: net.whois.MockState = net.whois.MockState.new()
+    mock.on_server_query(
+        net.whois.Server.iana(),
+        "AS13335",
+        "% IANA WHOIS server\nrefer: whois.arin.net\n",
+    )
+    mock.on_server_query(
+        net.whois.Server.arin(),
+        "AS13335",
+        "ASNumber:       13335\nASName:         CLOUDFLARENET\nOrgName:        Cloudflare, Inc.\nCountry:        US\nRegDate:        2010-07-14\nUpdated:        2021-05-01\n",
+    )
+    mock.on_server_query(
+        net.whois.Server.iana(),
+        "198.51.100.0/24",
+        "% SSRF referral to private IP\nrefer: 10.0.0.53\n",
+    )
+    mock.on_server_query(
+        net.whois.Server.new("10.0.0.53"),
+        "198.51.100.0/24",
+        "NetRange:       198.51.100.0 - 198.51.100.255\nCIDR:           198.51.100.0/24\nNetName:        LAB-NET\nOriginAS:       AS65001\n",
+    )
+
+    let shared = std.sync.Shared.new_mutex(move mock)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Fixed,
+        net.whois.Transport.Mock(shared),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. Dry-run WHOIS preview
+        let rc_dry: u8 = run_cli(["AS13335", "--server", "whois.radb.net:43", "--dry-run", "--json"])
+        assert rc_dry == EXIT_OK
+        let dry_rep: WhoisReport = std.json.decode<WhoisReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert dry_rep.dry_run && dry_rep.protocol == "whois"
+        assert dry_rep.target_kind == "asn" && dry_rep.query == "AS13335"
+        assert dry_rep.endpoint == "whois.radb.net:43"
+        assert dry_rep.referral_scope == .Some("public-only")
+
+        // 2. Two-hop referral chase (whois.iana.org -> whois.arin.net)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc1: u8 = run_cli(["as13335", "--json"])
+        assert rc1 == EXIT_OK
+        let rep1: WhoisReport = std.json.decode<WhoisReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep1.ok && rep1.endpoint == "whois.arin.net:43"
+        assert rep1.hops.len() == 2
+        assert rep1.org_name == .Some("Cloudflare, Inc.")
+        assert rep1.country == .Some("US")
+
+        // 3. Private referral blocked by default (ReferralScope.PublicOnly)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_blocked: u8 = run_cli(["198.51.100.0/24"])
+        assert rc_blocked == EXIT_USAGE
+
+        // 4. Private referral permitted when --allow-private-referrals is explicitly passed
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_priv: u8 = run_cli(["198.51.100.0/24", "--allow-private-referrals", "--raw"])
+        assert rc_priv == EXIT_OK
+        let txt_priv: str = std.sys.Stdio.Capture.stdout_text()?
+        assert txt_priv.contains("LAB-NET")
+        assert txt_priv.contains("AS65001")
+    }
+}
+
+test "whoiscli --rdap queries ASN, IPv6 prefix, domain, and handles 404 Not Found deterministically" {
+    let mock: net.whois.MockState = net.whois.MockState.new()
+    let shared = std.sync.Shared.new_mutex(move mock)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Fixed,
+        net.whois.Transport.Mock(shared),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 1. Dry-run RDAP URL building for IPv6 CIDR
+        let rc_dry: u8 = run_cli(["2001:db8:abcd::1/48", "--rdap", "--rdap-url", "https://rdap.apnic.net", "--dry-run"])
+        assert rc_dry == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("https://rdap.apnic.net/ip/2001:db8:abcd::/48")
+
+        // 2. Stubbed RDAP ASN response
+        http.ClientStubCtrl.on_get(
+            "/autnum/13335",
+            200,
+            "{\"objectClassName\":\"autnum\",\"handle\":\"AS13335\",\"startAutnum\":13335,\"endAutnum\":13335,\"name\":\"CLOUDFLARENET\",\"country\":\"US\",\"status\":[\"active\"],\"events\":[{\"eventAction\":\"registration\",\"eventDate\":\"2010-07-14T00:00:00Z\"}],\"entities\":[{\"handle\":\"CLOUD14-ARIN\",\"roles\":[\"registrant\"],\"vcardArray\":[\"vcard\",[[\"fn\",{},\"text\",\"Cloudflare, Inc.\"]]]}]}",
+        )
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_asn: u8 = run_cli(["--rdap", "AS13335", "--json"])
+        assert rc_asn == EXIT_OK
+        let rep_asn: WhoisReport = std.json.decode<WhoisReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_asn.protocol == "rdap"
+        assert rep_asn.object_class == .Some("autnum")
+        assert rep_asn.autnum_range == .Some("AS13335")
+        assert rep_asn.org_name == .Some("Cloudflare, Inc.")
+        assert rep_asn.entities.len() == 1 && rep_asn.entities[0].handle == "CLOUD14-ARIN"
+
+        // 3. Stubbed RDAP 404 returns EXIT_NOT_FOUND
+        http.ClientStubCtrl.on_get(
+            "/domain/nonexistent.invalid",
+            404,
+            "{\"errorCode\":404,\"title\":\"Not Found\"}",
+        )
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_404: u8 = run_cli(["rdap", "nonexistent.invalid"])
+        assert rc_404 == EXIT_NOT_FOUND
+
+        // 4. Malformed server target rejected via cliutil
+        assert run_cli(["example.com", "--server", "[::1]bad", "--dry-run"]) == EXIT_USAGE
+    }
+}

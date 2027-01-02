@@ -1,4 +1,4 @@
-/// Unified ISP & network operations CLI (`bnet`) dispatching to all 15 `blood-net-tools` subcommands.
+/// Unified ISP & network operations CLI (`bnet`) dispatching to all 20 `blood-net-tools` subcommands.
 Package {
     name: "bnet"
     entry: "bnet.main"
@@ -15,18 +15,38 @@ Package {
         Dep { name: "tool.gnmicli", source: .Path { path: "../../pkg/gnmicli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler] }
         Dep { name: "tool.snmpcli", source: .Path { path: "../../pkg/snmpcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
         Dep { name: "tool.dnscli", source: .Path { path: "../../pkg/dnscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler] }
-        Dep { name: "tool.bgpcli", source: .Path { path: "../../pkg/bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock] }
+        Dep { name: "tool.bgpcli", source: .Path { path: "../../pkg/bgpcli" }, caps: [.Stdio, .Env, .Net, .Clock], allow_ffi: true }
         Dep { name: "tool.bfdcli", source: .Path { path: "../../pkg/bfdcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.whoiscli", source: .Path { path: "../../pkg/whoiscli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Process, .Scheduler] }
+        Dep { name: "tool.ntpcli", source: .Path { path: "../../pkg/ntpcli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
         Dep { name: "tool.flowcli", source: .Path { path: "../../pkg/flowcli" }, caps: [.Stdio, .Net, .Env, .Clock, .Random] }
         Dep { name: "tool.sflowcli", source: .Path { path: "../../pkg/sflowcli" }, caps: [.Stdio, .Net, .Env] }
         Dep { name: "tool.syslogcli", source: .Path { path: "../../pkg/syslogcli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
         Dep { name: "tool.nlcli", source: .Path { path: "../../pkg/nlcli" }, caps: [.Stdio, .Env], allow_ffi: true }
+        Dep { name: "tool.pingcli", source: .Path { path: "../../pkg/pingcli" }, caps: [.Stdio, .Env, .Net, .Clock], allow_ffi: true }
+        Dep { name: "tool.twampcli", source: .Path { path: "../../pkg/twampcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+        Dep { name: "tool.pcapcli", source: .Path { path: "../../pkg/pcapcli" }, caps: [.Stdio, .Env, .Fs, .Clock, .Process], allow_ffi: true }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep {
             name: "net.netlink"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.2", path: "pkg/netlink" }
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/netlink" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "net.sockopt"
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/sockopt" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "net.icmp"
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/icmp" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "net.pcap.io"
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/pcap/io" }
             allow_ffi: true
         }
     ]

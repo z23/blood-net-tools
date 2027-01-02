@@ -2,7 +2,7 @@
 namespace bgpcli
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys } {
         tool.bgpcli.run_cli(std.os.args())
     }
 }

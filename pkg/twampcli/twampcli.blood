@@ -1,0 +1,816 @@
+/// RFC 8762/8972 STAMP and RFC 5357 TWAMP-Light active SLA prober, live UDP Session-Reflector,
+/// and wire packet decoder (`twampcli`).
+namespace tool.twampcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_LOSS: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+priv const HMAC_ENV_VAR: str = "STAMP_HMAC_KEY"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { Probe, Reflector, Decode, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WireMode { Stamp, TwampLight }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show)
+pub enum HmacSource {
+    Unset,
+    DefaultEnv,
+    EnvVar(str),
+    Inline(str),
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Resolve { host: str, detail: str },
+    Twamp(net.twamp.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command = .Probe,
+    pub wire_mode: WireMode = .Stamp,
+    pub target: str = "",
+    pub listen_addr: str = "0.0.0.0",
+    pub port_override: Option<u16> = .None,
+    pub count: u32 = 5,
+    pub count_set: bool = false,
+    pub interval_ms: u32 = 100,
+    pub pad_bytes: u64 = 0,
+    pub pad_set: bool = false,
+    pub timeout_ms: u32 = 1000,
+    pub timeout_set: bool = false,
+    pub ssid: u16 = 1,
+    pub use_ptp: bool = false,
+    pub stateless: bool = false,
+    pub hmac_source: HmacSource = .Unset,
+    pub decode_hex: str = "",
+    pub decode_reflector: bool = false,
+    pub dry_run: bool = false,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TwampReport {
+    pub command: str,
+    pub protocol: str,
+    pub endpoint: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub authenticated: bool = false,
+    @std.Json(omit_empty)
+    pub reflector_mode: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub ssid: Option<u16> = .None,
+    pub pad_bytes: u64 = 0,
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub lost: u64 = 0,
+    pub loss_pct: f64 = 0.0,
+    @std.Json(omit_empty)
+    pub min_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub avg_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub max_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub jitter_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub min_fwd_owd_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub avg_fwd_owd_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub max_fwd_owd_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub min_rev_owd_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub avg_rev_owd_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub max_rev_owd_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub reflected_packets: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub decoded_role: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub seq: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub sender_seq: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub sender_ttl: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub timestamp_format: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub tlv_count: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub wire_hex: Option<str> = .None,
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let clean: str = input.trim()
+    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") {
+        clean[2..clean.len()].clone()
+    } else {
+        clean
+    }
+    let nibs: Vec<u8> = []
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
+        let .Some(n) = std.enc.hex_nibble(b) else { fail .Usage("invalid hex digit in '${input}'") }
+        nibs.push(n)
+    }
+    if nibs.is_empty() || (nibs.len() % 2 != 0) {
+        fail .Usage("hex input must contain a non-empty even number of hex digits")
+    }
+    let out: Vec<u8> = Vec.with_capacity(nibs.len() / 2)
+    let i: u64 = 0
+    while i < nibs.len() {
+        out.push((nibs[i] << 4u8) | nibs[i + 1])
+        i += 2
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.is_empty() { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let (cmd, start_idx): (Command, u64) = match first {
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        "probe" | "send" => (.Probe, 1u64),
+        "reflector" | "reflect" | "serve" => (.Reflector, 1u64),
+        "decode" => (.Decode, 1u64),
+        _ => (.Probe, 0u64),
+    }
+
+    let config: CliConfig = CliConfig { command: cmd }
+    let i: u64 = start_idx
+
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "--twamp-light" {
+            config.wire_mode = .TwampLight
+            i += 1
+        } else if tok == "--stamp" {
+            config.wire_mode = .Stamp
+            i += 1
+        } else if tok == "--listen" || tok == "-l" {
+            config.listen_addr = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--port" {
+            let p: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if p == 0u64 || p > 65535u64 { fail .Usage("--port must be 1..65535") }
+            config.port_override = .Some(p.to_u16())
+            i += 2
+        } else if tok == "-c" || tok == "--count" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > 100_000u64 { fail .Usage("${tok} must be 1..100000") }
+            config.count = n.to_u32()
+            config.count_set = true
+            i += 2
+        } else if tok == "--interval-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > std.u32.MAX_U64 { fail .Usage("--interval-ms exceeds u32") }
+            config.interval_ms = n.to_u32()
+            i += 2
+        } else if tok == "--pad" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > 2048u64 { fail .Usage("--pad must be 0..2048") }
+            config.pad_bytes = n
+            config.pad_set = true
+            i += 2
+        } else if tok == "--timeout" || tok == "--timeout-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > std.u32.MAX_U64 { fail .Usage("${tok} must be 1..u32::MAX") }
+            config.timeout_ms = n.to_u32()
+            config.timeout_set = true
+            i += 2
+        } else if tok == "--ssid" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > 65535u64 { fail .Usage("--ssid exceeds u16") }
+            config.ssid = n.to_u16()
+            i += 2
+        } else if tok == "--ptp" {
+            config.use_ptp = true
+            i += 1
+        } else if tok == "--stateless" {
+            config.stateless = true
+            i += 1
+        } else if tok == "--auth" {
+            if config.hmac_source is .Unset {
+                config.hmac_source = .DefaultEnv
+            }
+            i += 1
+        } else if tok == "--key" {
+            let s: str = take_val(args, i, tok)?
+            if s.is_empty() { fail .Usage("--key must not be empty") }
+            config.hmac_source = .Inline(s)
+            i += 2
+        } else if tok == "--key-env" {
+            let v: str = take_val(args, i, tok)?.trim()
+            if v.is_empty() { fail .Usage("--key-env must not be empty") }
+            config.hmac_source = .EnvVar(v)
+            i += 2
+        } else if tok == "--reflector-pkt" {
+            config.decode_reflector = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.dry_run = true
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'twampcli --help' for usage)")
+        } else if config.command is .Decode {
+            if !config.decode_hex.is_empty() { fail .Usage("unexpected extra argument '${tok}'") }
+            config.decode_hex = tok.clone()
+            i += 1
+        } else if config.command is .Reflector {
+            config.listen_addr = tok.clone()
+            i += 1
+        } else if config.target.is_empty() {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if (config.wire_mode is .TwampLight) && !(config.hmac_source is .Unset) {
+        fail .Usage("HMAC --auth/--key applies to RFC 8762 STAMP mode (omit --twamp-light)")
+    }
+    if (config.wire_mode is .TwampLight) && !config.pad_set {
+        // Ensure 14B sender + 27B pad = 41B >= reflector reply size (RFC 5357 anti-amplification).
+        config.pad_bytes = 27u64
+    }
+    if (config.command is .Reflector) && !config.timeout_set {
+        config.timeout_ms = 30_000u32
+    }
+    if (config.command is .Reflector) && !config.count_set {
+        config.count = 10u32
+    }
+
+    if config.command is .Decode {
+        if config.decode_hex.is_empty() { fail .Usage("decode requires a hex STAMP or TWAMP-Light packet") }
+        return config
+    }
+    if (config.command is .Probe) && config.target.trim().is_empty() {
+        fail .Usage("probe requires a target <host[:862]>")
+    }
+    config
+}
+
+priv fn resolve_hmac_key(config: CliConfig) -> Option<net.twamp.HmacKey> needs { std.sys.Env } fails { Error } {
+    let raw: str = match config.hmac_source {
+        .Unset => return .None,
+        .Inline(s) => s.clone(),
+        .EnvVar(var) => match std.sys.Env.var(var) {
+            .Some(v) => v,
+            .None => fail .Usage("STAMP HMAC environment variable '${var}' is unset"),
+        },
+        .DefaultEnv => match std.sys.Env.var(HMAC_ENV_VAR) {
+            .Some(v) => v,
+            .None => fail .Usage("STAMP HMAC environment variable '${HMAC_ENV_VAR}' is unset (pass --key or --key-env)"),
+        },
+    }
+    let key: net.twamp.HmacKey = net.twamp.HmacKey.from_str(raw) catch { e => fail .Twamp(e) }
+    .Some(move key)
+}
+
+priv fn parse_bind_socket_addr(raw: str, port_override: Option<u16>) -> std.sys.SocketAddr fails { Error } {
+    if (try std.sys.SocketAddr.parse(raw)).ok() is .Some(sa) {
+        return match port_override {
+            .Some(p) => sa.with_port(p),
+            .None => sa,
+        }
+    }
+    let port: u16 = port_override ?? net.twamp.PORT_STAMP_DEFAULT
+    std.sys.SocketAddr.parse_ip(raw, port) catch {
+        std.Malformed { .. } => fail .Usage("invalid --listen IP[:port] '${raw}'")
+    }
+}
+
+priv fn build_stamp_tlvs(pad_bytes: u64, key_opt: Option<net.twamp.HmacKey>, seq: u32) -> Vec<net.twamp.StampTlv> {
+    if pad_bytes == 0u64 { return [] }
+    let base: Vec<net.twamp.StampTlv> = [
+        .ExtraPadding { flags: 0u8, data: Vec.filled(pad_bytes, 0u8) },
+    ]
+    match key_opt {
+        .Some(k) => {
+            // Single ExtraPadding TLV does not mandate an HMAC TLV per RFC 8972 §4.8,
+            // and `sign_stamp_tlvs` signs when needed; keep ExtraPadding clean.
+            let _ = seq
+            let _ = k
+            base
+        },
+        .None => base,
+    }
+}
+
+priv fn build_sender_err_est(use_ptp: bool) -> net.twamp.ErrorEstimate {
+    if use_ptp {
+        net.twamp.ErrorEstimate.synced_ptp(0u8, 1u8)
+    } else {
+        net.twamp.ErrorEstimate.synced_ntp(0u8, 1u8)
+    }
+}
+
+priv fn build_preview_wire(
+    config: CliConfig,
+    key_opt: Option<net.twamp.HmacKey>,
+) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let err_est: net.twamp.ErrorEstimate = build_sender_err_est(config.use_ptp)
+    let ts: net.twamp.Timestamp = net.twamp.Timestamp.now_for(err_est.timestamp_format())
+    match config.wire_mode {
+        .TwampLight => {
+            let padding: Vec<u8> = if config.pad_bytes > 0u64 { Vec.filled(config.pad_bytes, 0u8) } else { [] }
+            net.twamp.encode_test_sender(net.twamp.TestSenderPacket {
+                seq: 0u32,
+                tx_ts: ts,
+                err_est,
+                padding,
+            })
+        },
+        .Stamp => {
+            let tlvs: Vec<net.twamp.StampTlv> = build_stamp_tlvs(config.pad_bytes, key_opt, 0u32)
+            let pkt: net.twamp.StampSenderPacket = net.twamp.StampSenderPacket {
+                seq: 0u32,
+                tx_ts: ts,
+                err_est,
+                ssid: config.ssid,
+                tlvs,
+            }
+            match key_opt {
+                .Some(k) => net.twamp.encode_stamp_sender_auth(pkt, k) catch { e => fail .Twamp(e) },
+                .None => net.twamp.encode_stamp_sender(pkt) catch { e => fail .Twamp(e) },
+            }
+        },
+    }
+}
+
+priv fn ns_i64_to_ms(ns: i64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn ns_f64_to_ms(ns: f64) -> f64 {
+    ns / 1_000_000.0
+}
+
+priv fn ts_fmt_label(fmt: net.twamp.TimestampFormat) -> str {
+    match fmt {
+        .Ntp => "ntp",
+        .Ptp => "ptp",
+    }
+}
+
+priv fn execute_decode(
+    config: CliConfig,
+    key_opt: Option<net.twamp.HmacKey>,
+) -> TwampReport fails { Error } {
+    let raw: Vec<u8> = hex_decode(config.decode_hex)?
+    let slice: [u8] = raw.view_of()
+    let wire_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(slice)) } else { .None }
+
+    if config.wire_mode is .TwampLight {
+        if config.decode_reflector {
+            let r: net.twamp.TestReflectorPacket = net.twamp.decode_test_reflector(slice) catch {
+                e => fail .Twamp(e)
+            }
+            return TwampReport {
+                command: "decode",
+                protocol: "twamp-light",
+                endpoint: "offline",
+                dry_run: false,
+                ok: true,
+                pad_bytes: r.padding.len(),
+                decoded_role: .Some("reflector"),
+                seq: .Some(r.seq),
+                sender_seq: .Some(r.sender_seq),
+                sender_ttl: .Some(r.sender_ttl),
+                timestamp_format: .Some(ts_fmt_label(r.err_est.timestamp_format())),
+                wire_hex,
+            }
+        }
+        let s: net.twamp.TestSenderPacket = net.twamp.decode_test_sender(slice) catch { e => fail .Twamp(e) }
+        return TwampReport {
+            command: "decode",
+            protocol: "twamp-light",
+            endpoint: "offline",
+            dry_run: false,
+            ok: true,
+            pad_bytes: s.padding.len(),
+            decoded_role: .Some("sender"),
+            seq: .Some(s.seq),
+            timestamp_format: .Some(ts_fmt_label(s.err_est.timestamp_format())),
+            wire_hex,
+        }
+    }
+
+    if config.decode_reflector {
+        let r: net.twamp.StampReflectorPacket = match key_opt {
+            .Some(k) => net.twamp.decode_stamp_reflector_auth(slice, k) catch { e => fail .Twamp(e) },
+            .None => net.twamp.decode_stamp_reflector(slice) catch { e => fail .Twamp(e) },
+        }
+        return TwampReport {
+            command: "decode",
+            protocol: "stamp",
+            endpoint: "offline",
+            dry_run: false,
+            ok: true,
+            authenticated: key_opt.is_some(),
+            ssid: .Some(r.ssid),
+            decoded_role: .Some("reflector"),
+            seq: .Some(r.seq),
+            sender_seq: .Some(r.sender_seq),
+            sender_ttl: .Some(r.sender_ttl),
+            timestamp_format: .Some(ts_fmt_label(r.err_est.timestamp_format())),
+            tlv_count: .Some(r.tlvs.len()),
+            wire_hex,
+        }
+    }
+
+    let s: net.twamp.StampSenderPacket = match key_opt {
+        .Some(k) => net.twamp.decode_stamp_sender_auth(slice, k) catch { e => fail .Twamp(e) },
+        .None => net.twamp.decode_stamp_sender(slice) catch { e => fail .Twamp(e) },
+    }
+    TwampReport {
+        command: "decode",
+        protocol: "stamp",
+        endpoint: "offline",
+        dry_run: false,
+        ok: true,
+        authenticated: key_opt.is_some(),
+        ssid: .Some(s.ssid),
+        decoded_role: .Some("sender"),
+        seq: .Some(s.seq),
+        timestamp_format: .Some(ts_fmt_label(s.err_est.timestamp_format())),
+        tlv_count: .Some(s.tlvs.len()),
+        wire_hex,
+    }
+}
+
+priv fn execute_reflector(
+    config: CliConfig,
+    key_opt: Option<net.twamp.HmacKey>,
+) -> TwampReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let bind: std.sys.SocketAddr = parse_bind_socket_addr(config.listen_addr, config.port_override)?
+    let proto: str = if config.wire_mode is .TwampLight { "twamp-light" } else { "stamp" }
+    let rmode_str: str = if config.stateless { "stateless" } else { "stateful" }
+
+    if config.dry_run {
+        return TwampReport {
+            command: "reflector",
+            protocol: proto,
+            endpoint: bind.text(),
+            dry_run: true,
+            ok: true,
+            authenticated: key_opt.is_some(),
+            reflector_mode: .Some(rmode_str),
+        }
+    }
+
+    let hmac_clone: Option<net.twamp.HmacKey> = match key_opt {
+        .Some(k) => .Some(k.clone_key()),
+        .None => .None,
+    }
+    let rcfg: net.twamp.UdpReflectorConfig = net.twamp.UdpReflectorConfig {
+        mode: if config.stateless { .Stateless } else { .Stateful },
+        err_est: build_sender_err_est(config.use_ptp),
+        hmac_key: hmac_clone,
+    }
+    let refl: net.twamp.UdpReflector = net.twamp.UdpReflector.bind(bind, rcfg) catch { e => fail .Twamp(e) }
+    let bound_port: u16 = refl.local_port() catch { e => { net.twamp.UdpReflector.close(move refl); fail .Twamp(e) } }
+    let actual_ep: str = bind.with_port(bound_port).text()
+
+    let served_res: Result<u64, net.twamp.Error> = match config.wire_mode {
+        .Stamp => try refl.serve_stamp_n(config.count, config.timeout_ms),
+        .TwampLight => try {
+            let handled: u64 = 0u64
+            for _ in 0..config.count.to_u64() {
+                if !refl.serve_twamp_light_once(config.timeout_ms)? { break }
+                handled += 1u64
+            }
+            handled
+        },
+    }
+    net.twamp.UdpReflector.close(move refl)
+    let served: u64 = match served_res {
+        .Ok(n) => n,
+        .Err(e) => fail .Twamp(e),
+    }
+
+    TwampReport {
+        command: "reflector",
+        protocol: proto,
+        endpoint: actual_ep,
+        dry_run: false,
+        ok: true,
+        authenticated: key_opt.is_some(),
+        reflector_mode: .Some(rmode_str),
+        reflected_packets: .Some(served),
+    }
+}
+
+priv fn populate_sla_stats(mut rep: TwampReport, stats: net.twamp.SlaStats) {
+    rep.sent = stats.sent
+    rep.received = stats.received
+    rep.lost = stats.lost
+    rep.loss_pct = stats.loss_pct
+    rep.ok = stats.received > 0u64
+    if stats.received > 0u64 {
+        rep.min_rtt_ms = .Some(ns_i64_to_ms(stats.min_rtt_ns))
+        rep.avg_rtt_ms = .Some(ns_f64_to_ms(stats.avg_rtt_ns))
+        rep.max_rtt_ms = .Some(ns_i64_to_ms(stats.max_rtt_ns))
+        rep.jitter_ms = .Some(ns_f64_to_ms(stats.jitter_ns))
+        rep.min_fwd_owd_ms = .Some(ns_i64_to_ms(stats.min_fwd_owd_ns))
+        rep.avg_fwd_owd_ms = .Some(ns_f64_to_ms(stats.avg_fwd_owd_ns))
+        rep.max_fwd_owd_ms = .Some(ns_i64_to_ms(stats.max_fwd_owd_ns))
+        rep.min_rev_owd_ms = .Some(ns_i64_to_ms(stats.min_rev_owd_ns))
+        rep.avg_rev_owd_ms = .Some(ns_f64_to_ms(stats.avg_rev_owd_ns))
+        rep.max_rev_owd_ms = .Some(ns_i64_to_ms(stats.max_rev_owd_ns))
+    }
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> TwampReport needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let key_opt: Option<net.twamp.HmacKey> = resolve_hmac_key(config)?
+    let res: Result<TwampReport, Error> = try {
+        if config.command is .Decode {
+            execute_decode(config, key_opt)?
+        } else if config.command is .Reflector {
+            execute_reflector(config, key_opt)?
+        } else {
+            let proto: str = if config.wire_mode is .TwampLight { "twamp-light" } else { "stamp" }
+            let preview: Vec<u8> = build_preview_wire(config, key_opt)?
+            let wire_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(preview.view_of())) } else { .None }
+
+            if config.dry_run {
+                let (host, port): (str, u16) = cliutil.split_host_port(
+                    config.target,
+                    net.twamp.PORT_STAMP_DEFAULT,
+                    config.port_override,
+                ) catch {
+                    cliutil.TargetError.Usage(m) => fail .Usage(m),
+                    cliutil.TargetError.Resolve { host: h, detail } => fail .Resolve { host: h, detail },
+                }
+                let disp: str = if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+                    std.sys.SocketAddr.from_ip(ip, port).text()
+                } else {
+                    "${host}:${port}"
+                }
+                TwampReport {
+                    command: "probe",
+                    protocol: proto,
+                    endpoint: disp,
+                    dry_run: true,
+                    ok: true,
+                    authenticated: key_opt.is_some(),
+                    ssid: if config.wire_mode is .Stamp { .Some(config.ssid) } else { .None },
+                    pad_bytes: config.pad_bytes,
+                    sent: config.count.to_u64(),
+                    wire_hex,
+                }
+            } else {
+                let dst: std.sys.SocketAddr = cliutil.resolve_target(
+                    config.target,
+                    net.twamp.PORT_STAMP_DEFAULT,
+                    config.port_override,
+                ) catch {
+                    cliutil.TargetError.Usage(m) => fail .Usage(m),
+                    cliutil.TargetError.Resolve { host: h, detail } => fail .Resolve { host: h, detail },
+                }
+                let local_bind: std.sys.SocketAddr = match dst {
+                    .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+                    .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0u16),
+                }
+                let sender: net.twamp.UdpSender = net.twamp.UdpSender.bind(local_bind) catch {
+                    e => fail .Twamp(e)
+                }
+                sender.set_error_estimate(build_sender_err_est(config.use_ptp))
+
+                let stats_res: Result<net.twamp.SlaStats, Error> = try {
+                    match config.wire_mode {
+                        .Stamp => {
+                            let tlvs: Vec<net.twamp.StampTlv> = build_stamp_tlvs(config.pad_bytes, key_opt, 0u32)
+                            match key_opt {
+                                .Some(k) => sender.run_stamp_burst_auth(
+                                    dst,
+                                    config.ssid,
+                                    tlvs.view_of(),
+                                    k,
+                                    config.count,
+                                    config.interval_ms,
+                                    config.timeout_ms,
+                                ) catch { e => fail .Twamp(e) },
+                                .None => sender.run_stamp_burst(
+                                    dst,
+                                    config.ssid,
+                                    tlvs.view_of(),
+                                    config.count,
+                                    config.interval_ms,
+                                    config.timeout_ms,
+                                ) catch { e => fail .Twamp(e) },
+                            }
+                        },
+                        .TwampLight => {
+                            let coll: net.twamp.StatsCollector = net.twamp.StatsCollector.new()
+                            let sfmt: net.twamp.TimestampFormat = if config.use_ptp { .Ptp } else { .Ntp }
+                            for i in 0..config.count.to_u64() {
+                                coll.record_sent()
+                                match try sender.probe_twamp_light(dst, config.pad_bytes, config.timeout_ms) {
+                                    .Ok(pr) => {
+                                        coll.record_sample(net.twamp.ProbeSample {
+                                            seq: pr.reply.sender_seq,
+                                            t1: pr.t1,
+                                            t2: pr.t2,
+                                            t3: pr.t3,
+                                            t4: pr.t4,
+                                            sender_format: sfmt,
+                                            reflector_format: pr.reply.err_est.timestamp_format(),
+                                        })
+                                    },
+                                    .Err(.Timeout) => (),
+                                    .Err(e) => fail .Twamp(e),
+                                }
+                                if config.interval_ms > 0u32 && i + 1u64 < config.count.to_u64() {
+                                    std.sys.Clock.sleep(std.time.Duration {
+                                        ns: config.interval_ms.to_i64() * 1_000_000i64,
+                                    })
+                                }
+                            }
+                            coll.snapshot()
+                        },
+                    }
+                }
+                net.twamp.UdpSender.close(move sender)
+                let stats: net.twamp.SlaStats = stats_res?
+                let rep: TwampReport = TwampReport {
+                    command: "probe",
+                    protocol: proto,
+                    endpoint: dst.text(),
+                    dry_run: false,
+                    ok: true,
+                    authenticated: key_opt.is_some(),
+                    ssid: if config.wire_mode is .Stamp { .Some(config.ssid) } else { .None },
+                    pad_bytes: config.pad_bytes,
+                    wire_hex,
+                }
+                populate_sla_stats(mut rep, stats)
+                rep
+            }
+        }
+    }
+    if key_opt is .Some(k) {
+        let tk: net.twamp.HmacKey = k
+        tk.wipe()
+    }
+    res?
+}
+
+priv fn fmt_ms_3(ms: f64) -> str {
+    let neg: bool = ms < 0.0
+    let mag: f64 = if neg { -ms } else { ms }
+    let scaled: u64 = (mag * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    let sign: str = if neg { "-" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+pub fn render_report(report: TwampReport, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let txt: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+        return "${txt}\n"
+    }
+    let out: str = ""
+    let auth_tag: str = if report.authenticated { " [hmac-sha256]" } else { "" }
+    if report.dry_run {
+        out.push("DRY-RUN twampcli ${report.command} (${report.protocol}${auth_tag}) -> ${report.endpoint} (not transmitted)\n")
+        if report.wire_hex is .Some(h) { out.push("  Wire-Hex: ${h}\n") }
+        return out
+    }
+    if report.command == "decode" {
+        let role: str = report.decoded_role ?? "packet"
+        let sq: u32 = report.seq ?? 0u32
+        let tf: str = report.timestamp_format ?? "ntp"
+        out.push("TWAMP-DECODE (${report.protocol}${auth_tag}) role=${role} seq=${sq} ts_fmt=${tf}")
+        if report.ssid is .Some(id) { out.push(" ssid=${id}") }
+        if report.sender_seq is .Some(ss) { out.push(" sender_seq=${ss}") }
+        if report.sender_ttl is .Some(ttl) { out.push(" sender_ttl=${ttl}") }
+        if report.tlv_count is .Some(tc) { out.push(" tlvs=${tc}") }
+        out.push("\n")
+        if report.wire_hex is .Some(h) { out.push("  Wire-Hex: ${h}\n") }
+        return out
+    }
+    if report.command == "reflector" {
+        let rm: str = report.reflector_mode ?? "stateful"
+        let cnt: u64 = report.reflected_packets ?? 0u64
+        out.push("REFLECTOR (${report.protocol}${auth_tag}, ${rm}) ${report.endpoint}  reflected=${cnt}\n")
+        return out
+    }
+
+    out.push("SLA PROBE (${report.protocol}${auth_tag}) -> ${report.endpoint}  pad=${report.pad_bytes}B\n")
+    out.push("  Packets: sent=${report.sent} received=${report.received} lost=${report.lost} (${fmt_ms_3(report.loss_pct)}% loss)\n")
+    if report.avg_rtt_ms is .Some(avg) {
+        let mn: f64 = report.min_rtt_ms ?? 0.0
+        let mx: f64 = report.max_rtt_ms ?? 0.0
+        let jt: f64 = report.jitter_ms ?? 0.0
+        out.push("  RTT:     min/avg/max/jitter = ${fmt_ms_3(mn)}/${fmt_ms_3(avg)}/${fmt_ms_3(mx)}/${fmt_ms_3(jt)} ms\n")
+        let fmn: f64 = report.min_fwd_owd_ms ?? 0.0
+        let favg: f64 = report.avg_fwd_owd_ms ?? 0.0
+        let fmx: f64 = report.max_fwd_owd_ms ?? 0.0
+        out.push("  Fwd-OWD: min/avg/max        = ${fmt_ms_3(fmn)}/${fmt_ms_3(favg)}/${fmt_ms_3(fmx)} ms\n")
+        let rmn: f64 = report.min_rev_owd_ms ?? 0.0
+        let ravg: f64 = report.avg_rev_owd_ms ?? 0.0
+        let rmx: f64 = report.max_rev_owd_ms ?? 0.0
+        out.push("  Rev-OWD: min/avg/max        = ${fmt_ms_3(rmn)}/${fmt_ms_3(ravg)}/${fmt_ms_3(rmx)} ms\n")
+    }
+    if report.wire_hex is .Some(h) { out.push("  Sample-Hex: ${h}\n") }
+    out
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("twampcli — RFC 8762/8972 STAMP & RFC 5357 TWAMP-Light active SLA prober, UDP reflector & decoder\n\n")
+    out.push("USAGE:\n")
+    out.push("  twampcli [probe] <host[:862]> [--count <n>] [--interval-ms <ms>] [--pad <bytes>] [options...]\n")
+    out.push("  twampcli reflector [--listen <addr[:862]>] [--count <n>] [--stateless] [options...]\n")
+    out.push("  twampcli decode <hex> [--reflector-pkt] [--twamp-light] [--json]\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  --twamp-light                  Use RFC 5357 TWAMP-Light framing instead of RFC 8762 STAMP\n")
+    out.push("  -c, --count <n>                Probes to send (default: 5) or packets to reflect (default: 10)\n")
+    out.push("  --interval-ms <ms>             Inter-probe interval in milliseconds (default: 100)\n")
+    out.push("  --pad <bytes>                  Extra padding bytes (ExtraPadding TLV in STAMP)\n")
+    out.push("  --timeout <ms>                 Per-probe timeout (default: 1000) or reflector deadline (default: 30000)\n")
+    out.push("  --port <1..65535>              Override UDP port (default: 862)\n")
+    out.push("  --ssid <u16>                   STAMP Session-Sender Identifier (default: 1)\n")
+    out.push("  --ptp                          Use IEEE 1588 PTPv2 64-bit timestamps (Z=1)\n")
+    out.push("  --auth / --key <secret> / --key-env <VAR>  RFC 8762 STAMP HMAC-SHA-256 auth (default env: STAMP_HMAC_KEY)\n")
+    out.push("  -l, --listen <ip[:port]>       UDP bind address for 'reflector' (default: 0.0.0.0:862)\n")
+    out.push("  --stateless                    Echo sender sequence number in 'reflector' (default: stateful)\n")
+    out.push("  --reflector-pkt                Decode hex packet as a Session-Reflector reply in 'decode'\n")
+    out.push("  --dry-run / --hex / --json / -h, --help\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: TwampReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Resolve { host, detail } => { std.sys.Stdio.eprintln("resolve '${host}': ${detail}"); return EXIT_NETWORK },
+        Error.Twamp(te) => {
+            if config.command is .Decode {
+                std.sys.Stdio.eprintln("TWAMP/STAMP decode error: ${te}")
+                return EXIT_USAGE
+            }
+            std.sys.Stdio.eprintln("TWAMP/STAMP error: ${te}")
+            return EXIT_NETWORK
+        },
+    }
+    write_stdout(render_report(report, config.output_format)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if report.ok { EXIT_OK } else { EXIT_LOSS }
+}

@@ -53,7 +53,7 @@ pub enum RunMode { Live, DryRun }
 pub enum SecretSource { DefaultEnv, EnvVar(str), Inline(str) }
 
 @derive(std.Eq, std.Show)
-pub enum BodyInput { None, Inline(str), File(str), Stdin }
+pub enum BodyInput { Absent, Inline(str), File(str), Stdin }
 
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -82,7 +82,7 @@ pub struct CliConfig {
     pub insert_point: Option<str> = .None,
     pub if_match: Option<str> = .None,
     pub if_none_match: Option<str> = .None,
-    pub body_input: BodyInput = .None,
+    pub body_input: BodyInput = .Absent,
     pub patch_id: str = "patch-1",
     pub patch_comment: Option<str> = .None,
     pub patch_edits: Vec<str> = [],

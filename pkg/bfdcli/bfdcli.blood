@@ -6,7 +6,7 @@ pub const EXIT_USAGE: u8 = 1
 pub const EXIT_DOWN: u8 = 2
 pub const EXIT_NETWORK: u8 = 3
 
-pub const DEFAULT_AUTH_SECRET_ENV: str = "BFD_AUTH_SECRET"
+priv const DEFAULT_AUTH_SECRET_ENV: str = "BFD_AUTH_SECRET"
 
 priv const MAX_INTERVAL_MS: u32 = 4_294_967
 
@@ -195,7 +195,7 @@ pub fn packet_to_view_verified(
     pkt: net.bfd.ControlPacket,
     wire: [u8],
     include_hex: bool,
-    auth_verified: Option<bool>,
+    auth_verified: Option<bool> = .None,
 ) -> PacketView {
     let fl: Vec<str> = []
     if pkt.poll { fl.push("P") }
@@ -221,10 +221,6 @@ pub fn packet_to_view_verified(
         auth_verified,
         hex: if include_hex { .Some(std.enc.hex_str(wire)) } else { .None },
     }
-}
-
-pub fn packet_to_view(pkt: net.bfd.ControlPacket, wire: [u8], include_hex: bool) -> PacketView {
-    packet_to_view_verified(pkt, wire, include_hex, .None)
 }
 
 pub fn echo_to_view(pkt: net.bfd.EchoPacket, wire: [u8], include_hex: bool) -> EchoView {
@@ -617,7 +613,7 @@ priv fn execute_probe(
 
     if config.run_mode is .DryRun {
         let (first_pkt, first_wire) = encode_preview_control(sess.build_packet(.None), auth_key, tx_replay.xmit_auth_seq)?
-        let pv: PacketView = packet_to_view(first_pkt, first_wire.view_of(), config.show_hex)
+        let pv: PacketView = packet_to_view_verified(first_pkt, first_wire.view_of(), config.show_hex)
         return BfdReport {
             command: "probe", target: peer.text(), dry_run: true, ok: true,
             final_state: "Down", tx_interval_us: sess.tx_interval_us(),
@@ -718,7 +714,7 @@ priv fn execute_sbfd(
     if config.run_mode is .DryRun {
         let probe: net.bfd.ControlPacket = init.take_probe()
         let (first_pkt, first_wire) = encode_preview_control(probe, auth_key, tx_replay.xmit_auth_seq)?
-        let pv: PacketView = packet_to_view(first_pkt, first_wire.view_of(), config.show_hex)
+        let pv: PacketView = packet_to_view_verified(first_pkt, first_wire.view_of(), config.show_hex)
         return BfdReport {
             command: "sbfd", target: peer.text(), dry_run: true, ok: true,
             final_state: state_label(init.state), tx_interval_us: init.tx_interval_us(),
@@ -873,7 +869,7 @@ pub fn run_reflector_on(
             .None => {
                 ep.send_control(src, resp) catch { e => fail .Bfd(e) }
                 let resp_wire: Vec<u8> = net.bfd.encode_control(resp) catch { e => fail .Bfd(e) }
-                last_view = .Some(packet_to_view(resp, resp_wire.view_of(), config.show_hex))
+                last_view = .Some(packet_to_view_verified(resp, resp_wire.view_of(), config.show_hex))
             },
         }
         sent_count += 1

@@ -1,0 +1,146 @@
+/// Dry-run wire roundtrip, authenticated STAMP HMAC-SHA-256, TWAMP-Light, and live loopback UDP
+/// Session-Reflector <-> Session-Sender SLA burst tests for `twampcli`.
+namespace tool.twampcli
+
+test "twampcli dry-run hex roundtrips through decode and live loopback STAMP + TWAMP-Light bursts measure RTT/OWD/jitter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            // 1. Dry-run STAMP with --pad 16 + --ptp -> decode roundtrip
+            let rc_dry: u8 = run_cli([
+                "probe", "198.51.100.10", "--pad", "16", "--ssid", "42", "--ptp",
+                "--dry-run", "--hex", "--json",
+            ])
+            assert rc_dry == EXIT_OK
+            let rep_dry: TwampReport = std.json.decode<TwampReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_dry.dry_run && rep_dry.protocol == "stamp" && rep_dry.endpoint == "198.51.100.10:862"
+            let .Some(stamp_hex) = rep_dry.wire_hex else { assert false; return }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", stamp_hex, "--json"]) == EXIT_OK
+            let rep_dec: TwampReport = std.json.decode<TwampReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_dec.ssid == .Some(42u16) && rep_dec.tlv_count == .Some(1u64)
+            assert rep_dec.timestamp_format == .Some("ptp")
+
+            // 2. Dry-run TWAMP-Light -> decode roundtrip
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_tw_dry: u8 = run_cli(["probe", "198.51.100.10:8862", "--twamp-light", "--dry-run", "--hex", "--json"])
+            assert rc_tw_dry == EXIT_OK
+            let rep_tw_dry: TwampReport = std.json.decode<TwampReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            let .Some(tw_hex) = rep_tw_dry.wire_hex else { assert false; return }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["decode", "--twamp-light", tw_hex]) == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("TWAMP-DECODE (twamp-light) role=sender")
+
+            // 3. Malformed target rejected via cliutil
+            assert run_cli(["probe", "[::1]bad", "--dry-run"]) == EXIT_USAGE
+        }
+
+        // 4. Live UDP loopback authenticated STAMP burst (4 probes, HMAC-SHA-256)
+        let ch1: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch1)
+
+        scope {
+            let srv = fork {
+                let hkey: net.twamp.HmacKey = net.twamp.HmacKey.from_str("stamp-syd01-shared-secret") catch {
+                    e => fail Error.Twamp(e)
+                }
+                let refl: net.twamp.UdpReflector = net.twamp.UdpReflector.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    net.twamp.UdpReflectorConfig { mode: .Stateful, hmac_key: .Some(move hkey) },
+                ) catch { e => fail Error.Twamp(e) }
+                let port_res = try refl.local_port()
+                let p: u16 = match port_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        net.twamp.UdpReflector.close(move refl)
+                        fail Error.Twamp(e)
+                    },
+                }
+                if ch1.try_send(move p) is .Err(_) {
+                    net.twamp.UdpReflector.close(move refl)
+                    fail Error.Io("port channel closed")
+                }
+                let srv_res = try refl.serve_stamp_n(4u32, 5000u32)
+                net.twamp.UdpReflector.close(move refl)
+                let served: u64 = match srv_res {
+                    .Ok(n) => n,
+                    .Err(e) => fail Error.Twamp(e),
+                }
+                assert served == 4u64
+                0u8
+            }
+            let cli_res = try {
+                let port: u16 = ch1.recv() catch { _ => fail Error.Io("port channel closed") }
+                provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Env.Test.set("STAMP_HMAC_KEY", "stamp-syd01-shared-secret")
+                    let rc: u8 = run_cli([
+                        "probe", "127.0.0.1:${port}",
+                        "-c", "4", "--interval-ms", "0", "--pad", "12",
+                        "--auth", "--json",
+                    ])
+                    assert rc == EXIT_OK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    let rep: TwampReport = std.json.decode<TwampReport>(txt) catch { e => fail Error.Io("${e}") }
+                    assert rep.ok && rep.authenticated
+                    assert rep.sent == 4u64 && rep.received == 4u64 && rep.lost == 0u64
+                    assert rep.avg_rtt_ms.is_some() && rep.avg_fwd_owd_ms.is_some() && rep.avg_rev_owd_ms.is_some()
+                }
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+
+        // 5. Live UDP loopback TWAMP-Light burst (3 probes)
+        let ch2: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch2)
+
+        scope {
+            let srv2 = fork {
+                let tw_refl: net.twamp.UdpReflector = net.twamp.UdpReflector.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    net.twamp.UdpReflectorConfig { mode: .Stateless },
+                ) catch { e => fail Error.Twamp(e) }
+                let port_res = try tw_refl.local_port()
+                let p: u16 = match port_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        net.twamp.UdpReflector.close(move tw_refl)
+                        fail Error.Twamp(e)
+                    },
+                }
+                if ch2.try_send(move p) is .Err(_) {
+                    net.twamp.UdpReflector.close(move tw_refl)
+                    fail Error.Io("port channel closed")
+                }
+                let srv2_res = try {
+                    for _ in 0..3u64 {
+                        let _ = tw_refl.serve_twamp_light_once(5000u32)?
+                    }
+                    3u64
+                }
+                net.twamp.UdpReflector.close(move tw_refl)
+                let _ = match srv2_res {
+                    .Ok(n) => n,
+                    .Err(e) => fail Error.Twamp(e),
+                }
+                0u8
+            }
+            let cli2 = try {
+                let tw_port: u16 = ch2.recv() catch { _ => fail Error.Io("port channel closed") }
+                provide { std.sys.Stdio.Capture } {
+                    let rc: u8 = run_cli([
+                        "probe", "127.0.0.1:${tw_port}", "--twamp-light",
+                        "-c", "3", "--interval-ms", "0",
+                    ])
+                    assert rc == EXIT_OK
+                    let txt: str = std.sys.Stdio.Capture.stdout_text() catch { e => fail Error.Io("${e}") }
+                    assert txt.contains("sent=3 received=3 lost=0")
+                    assert txt.contains("RTT:")
+                }
+            }
+            let _ = srv2.join()?
+            cli2?
+        }
+    }
+}

@@ -43,7 +43,7 @@ pub enum SecretSource {
 /// Optional external command-list source (`-f <path>` or `--stdin`).
 @derive(std.Eq, std.Show)
 pub enum CmdInput {
-    None,
+    Absent,
     File(str),
     Stdin,
 }
@@ -83,7 +83,7 @@ pub struct CliConfig {
     pub rows: u16 = 48,
     pub commands: Vec<str> = [],
     pub interact_specs: Vec<str> = [],
-    pub cmd_input: CmdInput = .None,
+    pub cmd_input: CmdInput = .Absent,
     pub ignore_errors: bool = false,
     pub show_raw: bool = false,
     pub parse_table: bool = false,

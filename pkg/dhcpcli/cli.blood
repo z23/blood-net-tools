@@ -165,7 +165,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.opt43_tlvs.push(parse_opt43_tlv(take_val(args, i, tok)?)?)
             i += 2
         } else if tok == "--opt" {
-            config.extra_v4_options.push(parse_raw_v4_opt(take_val(args, i, tok)?)?)
+            config.extra_v4_options.push(parse_raw_v4_option(take_val(args, i, tok)?)?)
             i += 2
         } else if tok == "--auth-key-id" {
             config.auth_key_id = .Some(parse_u32_any(take_val(args, i, tok)?)?)
@@ -259,7 +259,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.v6_client_link_mac = .Some(parse_mac(take_val(args, i, tok)?)?)
             i += 2
         } else if tok == "--v6-opt" {
-            config.extra_v6_options.push(parse_raw_v6_opt(take_val(args, i, tok)?)?)
+            config.extra_v6_options.push(parse_raw_v6_option(take_val(args, i, tok)?)?)
             i += 2
         } else if tok == "--dry-run" {
             config.run_mode = .DryRun

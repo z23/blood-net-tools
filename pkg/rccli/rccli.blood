@@ -47,7 +47,7 @@ priv fn resolve_body(
     label: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     match input {
-        .None => if required { fail .Usage("${label} requires -d/--data, -f/--file, or --stdin") } else { .None },
+        .Absent => if required { fail .Usage("${label} requires -d/--data, -f/--file, or --stdin") } else { .None },
         .Inline(s) => .Some(s.clone()),
         .File(path) => {
             let text: str = std.sys.Fs.read_text(path) catch {

@@ -41,6 +41,11 @@ jobs:
           /tmp/blood-net-tools-bin/bnet      rad coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
           /tmp/blood-net-tools-bin/bnet      rpki 198.51.100.10:3323 --dry-run --hex
           /tmp/blood-net-tools-bin/bnet      sbfd 198.51.100.1 --remote-disc 1001 --dry-run --hex
+          /tmp/blood-net-tools-bin/bnet      whois AS13335 --dry-run
+          /tmp/blood-net-tools-bin/bnet      ping 198.51.100.1 --dry-run --hex
+          /tmp/blood-net-tools-bin/bnet      ntp 198.51.100.123 --dry-run --hex
+          /tmp/blood-net-tools-bin/bnet      twamp probe 198.51.100.1:862 --dry-run --hex
+          /tmp/blood-net-tools-bin/bnet      pcap capture --iface eth0 --dry-run
           /tmp/blood-net-tools-bin/radcli    coa 198.51.100.1:1700 --session-id 00001234 --preset asr9k-logoff --dry-run
           RADIUS_SECRET=test /tmp/blood-net-tools-bin/radcli auth 198.51.100.1 -u alice -p pass --mschap2 --tcp --dry-run --hex
           /tmp/blood-net-tools-bin/dhcpcli   dora 192.0.2.50 --mac aabb.ccdd.eeff --giaddr 100.64.0.1 --circuit-id "olt01:1/1/01:100" --vrf INTERNET --dry-run
@@ -55,14 +60,20 @@ jobs:
           /tmp/blood-net-tools-bin/rccli     get https://198.51.100.1 ietf-interfaces:interfaces --datastore operational --dry-run
           /tmp/blood-net-tools-bin/rccli     subscribe https://198.51.100.1 /streams/NETCONF --last-event-id 42 --dry-run
           /tmp/blood-net-tools-bin/gnmicli   get 198.51.100.1:57400 '/interfaces/interface[name=Eth0]/state' --dry-run --hex
-          /tmp/blood-net-tools-bin/dnscli    @1.1.1.1 example.com HTTPS --dnssec --dry-run --hex
+          /tmp/blood-net-tools-bin/dnscli    @1.1.1.1 example.com HTTPS --dnssec --trust-anchor root --dry-run --hex
           /tmp/blood-net-tools-bin/dnscli    axfr @198.51.100.53 example.com --dry-run --hex
           /tmp/blood-net-tools-bin/bgpcli    decode --bgp ffffffffffffffffffffffffffffffff001304
           /tmp/blood-net-tools-bin/bgpcli    rpki 198.51.100.10:3323 --dry-run --hex
+          /tmp/blood-net-tools-bin/bgpcli    listen --listen 0.0.0.0:179 --md5-key test --peer 198.51.100.2 --gtsm --dscp 48 --dry-run
           /tmp/blood-net-tools-bin/bfdcli    sbfd 198.51.100.1 --remote-disc 1001 --auth meticulous-sha1 --key-id 1 --secret test --dry-run --hex
           /tmp/blood-net-tools-bin/flowcli   fields nat
           /tmp/blood-net-tools-bin/sflowcli  decode 0000000500000001c00002010000000000000001000003e800000000 --show-mac
           /tmp/blood-net-tools-bin/syslogcli send 192.0.2.10:514 "BGP session reset" --tcp --framing octet --strict --sd-origin 198.51.100.1 --dry-run --hex
+          /tmp/blood-net-tools-bin/whoiscli  AS13335 --rdap --dry-run
+          /tmp/blood-net-tools-bin/pingcli   trace 198.51.100.1 --max-hops 8 --dry-run --hex
+          /tmp/blood-net-tools-bin/ntpcli    query 198.51.100.123 --nts --dry-run --hex
+          /tmp/blood-net-tools-bin/twampcli  probe 198.51.100.1:862 --pad 16 --dry-run --hex
+          /tmp/blood-net-tools-bin/pcapcli   decode ffffffffffff00112233445508060001080006040001001122334455c0000201000000000000c00002fe
           /tmp/blood-net-tools-bin/nlcli     --help
           if [ "$(uname -s)" = "Linux" ]; then
             /tmp/blood-net-tools-bin/nlcli summary

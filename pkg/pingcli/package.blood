@@ -1,0 +1,28 @@
+/// ICMPv4/ICMPv6 Echo prober and RFC 4884/4950/5837 MPLS & Interface-Info traceroute CLI (`pingcli`).
+Package {
+    name: "tool.pingcli"
+    src: "."
+    caps: [.Stdio, .Env, .Net, .Clock]
+    test_caps: [.Stdio, .Env, .Net, .Clock]
+    deps: [
+        Dep {
+            name: "net.icmp"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/icmp"
+            }
+            allow_ffi: true
+        }
+        Dep {
+            name: "net.wire"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/wire"
+            }
+            caps: []
+        }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+    ]
+}

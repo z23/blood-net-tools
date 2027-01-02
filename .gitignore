@@ -20,4 +20,9 @@ target/
 /sflowcli
 /syslogcli
 /nlcli
+/whoiscli
+/pingcli
+/ntpcli
+/twampcli
+/pcapcli
 /bnet

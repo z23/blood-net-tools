@@ -128,7 +128,7 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.auth_mode = .Pap
             i += 1
         } else if tok == "--no-password" || tok == "--mac-auth" {
-            config.auth_mode = .None
+            config.auth_mode = .NoAuth
             i += 1
         } else if tok == "--chap-challenge" {
             config.auth_mode = .Chap
@@ -318,7 +318,7 @@ pub fn resolve_secret(config: CliConfig) -> str needs { std.sys.Env } fails { Er
 
 priv fn resolve_password(source: PasswordSource) -> Option<str> needs { std.sys.Env } fails { Error } {
     match source {
-        .None => .None,
+        .Unset => .None,
         .Inline(pw) => .Some(pw.clone()),
         .EnvVar(name) => match std.sys.Env.var(name) {
             .Some(val) => .Some(val),
@@ -552,7 +552,7 @@ priv fn build_request_bundle(
                 eap_identity_resolved = .Some(eid)
                 eap_password_resolved = .Some(pw)
             },
-            .None => if config.eap_identity is .Some(eid) {
+            .NoAuth => if config.eap_identity is .Some(eid) {
                 eap_identity_resolved = .Some(eid.clone())
             },
         }
@@ -598,7 +598,7 @@ priv fn build_request_bundle(
     }
 
     match config.attr_input {
-        .None => (),
+        .Absent => (),
         .File(path) => {
             let text: str = std.sys.Fs.read_text(path) catch {
                 std.sys.IoError { kind, path: err_path } => fail .Io("failed to read '${err_path}': ${kind}"),

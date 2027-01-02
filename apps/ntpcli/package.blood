@@ -1,0 +1,10 @@
+Package {
+    name: "ntpcli"
+    entry: "ntpcli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
+    deps: [
+        Dep { name: "tool.ntpcli", source: .Path { path: "../../pkg/ntpcli" }, caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+}

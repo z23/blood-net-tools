@@ -1,0 +1,19 @@
+/// RFC 8762/8972 STAMP and RFC 5357 TWAMP-Light active SLA prober, UDP reflector, and decoder (`twampcli`).
+Package {
+    name: "tool.twampcli"
+    src: "."
+    caps: [.Stdio, .Env, .Net, .Random, .Clock]
+    test_caps: [.Stdio, .Env, .Net, .Random, .Clock, .Scheduler]
+    deps: [
+        Dep {
+            name: "net.twamp"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/twamp"
+            }
+            caps: [.Clock, .Net, .Random]
+        }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+    ]
+}

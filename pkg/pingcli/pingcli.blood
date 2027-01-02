@@ -1,0 +1,821 @@
+/// ICMPv4/ICMPv6 Echo prober, TTL hop-sweep traceroute, and RFC 4884 / RFC 4950 MPLS &
+/// RFC 5837 Interface-Info wire extension decoder (`pingcli`).
+namespace tool.pingcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_UNREACHABLE: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { Echo, Trace, Decode, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Resolve { host: str, detail: str },
+    Icmp(net.icmp.Error),
+    Wire(net.wire.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command = .Echo,
+    pub target: str = "",
+    pub count: u64 = 4,
+    pub count_set: bool = false,
+    pub ttl: u8 = 0,
+    pub ttl_set: bool = false,
+    pub max_hops: u8 = 30,
+    pub timeout_ms: u32 = 1500,
+    pub interval_ms: u32 = 250,
+    pub dscp: u8 = 0,
+    pub dont_fragment: bool = false,
+    pub interface: str = "",
+    pub payload_size: u64 = 56,
+    pub ident: u16 = 0x424eu16,
+    pub decode_hex: str = "",
+    pub decode_ipv6: bool = false,
+    pub dry_run: bool = false,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct EchoSampleRow {
+    pub seq: u16,
+    pub status: str,
+    @std.Json(omit_empty)
+    pub responder: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub detail: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct MplsStackRow {
+    pub label: u32,
+    pub exp: u8,
+    pub bos: bool,
+    pub ttl: u8,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct InterfaceInfoRow {
+    pub role: str,
+    @std.Json(omit_empty)
+    pub if_index: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub addr: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub mtu: Option<u32> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceHopRow {
+    pub ttl: u8,
+    @std.Json(omit_empty)
+    pub responder: Option<str> = .None,
+    pub sent: u64,
+    pub received: u64,
+    pub loss_pct: f64,
+    @std.Json(omit_empty)
+    pub min_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub avg_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub max_rtt_ms: Option<f64> = .None,
+    pub reached: bool,
+    @std.Json(omit_empty)
+    pub terminal_error: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PingReport {
+    pub command: str,
+    pub target: str,
+    pub resolved: str,
+    pub family: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub payload_bytes: u64 = 0,
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+    pub lost: u64 = 0,
+    pub loss_pct: f64 = 0.0,
+    @std.Json(omit_empty)
+    pub min_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub avg_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub max_rtt_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub jitter_ms: Option<f64> = .None,
+    pub reached: bool = false,
+    pub samples: Vec<EchoSampleRow> = [],
+    pub hops: Vec<TraceHopRow> = [],
+    @std.Json(omit_empty)
+    pub decoded_kind: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub error_class: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub quoted_target: Option<str> = .None,
+    pub mpls_stack: Vec<MplsStackRow> = [],
+    pub interface_info: Vec<InterfaceInfoRow> = [],
+    @std.Json(omit_empty)
+    pub request_hex: Option<str> = .None,
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let clean: str = input.trim()
+    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") {
+        clean[2..clean.len()].clone()
+    } else {
+        clean
+    }
+    let nibs: Vec<u8> = []
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
+        let .Some(n) = std.enc.hex_nibble(b) else { fail .Usage("invalid hex digit in '${input}'") }
+        nibs.push(n)
+    }
+    if nibs.is_empty() || (nibs.len() % 2 != 0) {
+        fail .Usage("hex input must contain a non-empty even number of hex digits")
+    }
+    let out: Vec<u8> = Vec.with_capacity(nibs.len() / 2)
+    let i: u64 = 0
+    while i < nibs.len() {
+        out.push((nibs[i] << 4u8) | nibs[i + 1])
+        i += 2
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.is_empty() { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let (cmd, start_idx): (Command, u64) = match first {
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        "echo" | "ping" => (.Echo, 1u64),
+        "trace" | "traceroute" => (.Trace, 1u64),
+        "decode" => (.Decode, 1u64),
+        _ => (.Echo, 0u64),
+    }
+    let config: CliConfig = CliConfig { command: cmd }
+    let i: u64 = start_idx
+
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "--trace" {
+            config.command = .Trace
+            i += 1
+        } else if tok == "-c" || tok == "--count" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > 10_000u64 { fail .Usage("${tok} must be 1..10000") }
+            config.count = n
+            config.count_set = true
+            i += 2
+        } else if tok == "--ttl" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > 255u64 { fail .Usage("--ttl must be 1..255") }
+            config.ttl = n.to_u8()
+            config.ttl_set = true
+            i += 2
+        } else if tok == "--max-hops" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > 255u64 { fail .Usage("--max-hops must be 1..255") }
+            config.max_hops = n.to_u8()
+            i += 2
+        } else if tok == "--timeout" || tok == "--timeout-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > std.u32.MAX_U64 { fail .Usage("${tok} must be 1..u32::MAX") }
+            config.timeout_ms = n.to_u32()
+            i += 2
+        } else if tok == "--interval-ms" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > std.u32.MAX_U64 { fail .Usage("--interval-ms exceeds u32") }
+            config.interval_ms = n.to_u32()
+            i += 2
+        } else if tok == "--dscp" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > 63u64 { fail .Usage("--dscp must be 0..63") }
+            config.dscp = n.to_u8()
+            i += 2
+        } else if tok == "--df" {
+            config.dont_fragment = true
+            i += 1
+        } else if tok == "-I" || tok == "--iface" {
+            let dev: str = take_val(args, i, tok)?.trim()
+            if dev.is_empty() { fail .Usage("--iface must not be empty") }
+            config.interface = dev
+            i += 2
+        } else if tok == "-s" || tok == "--size" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > 65_000u64 { fail .Usage("--size must be 0..65000") }
+            config.payload_size = n
+            i += 2
+        } else if tok == "-6" || tok == "--v6" || tok == "--ipv6" {
+            config.decode_ipv6 = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.dry_run = true
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'pingcli --help' for usage)")
+        } else if config.command is .Decode {
+            if !config.decode_hex.is_empty() { fail .Usage("unexpected extra argument '${tok}'") }
+            config.decode_hex = tok.clone()
+            i += 1
+        } else if config.target.is_empty() {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if config.command is .Decode {
+        if config.decode_hex.is_empty() {
+            fail .Usage("decode requires a hex ICMPv4/ICMPv6 packet")
+        }
+        return config
+    }
+    if config.target.trim().is_empty() {
+        fail .Usage("requires a target host or IPv4/IPv6 address")
+    }
+    config
+}
+
+priv fn resolve_icmp_peer(target: str) -> net.icmp.Peer needs { std.sys.Dns } fails { Error } {
+    if (try net.icmp.Peer.parse(target.trim())).ok() is .Some(peer) {
+        return peer
+    }
+    let sa: std.sys.SocketAddr = cliutil.resolve_target(target, 1u16, .None) catch {
+        cliutil.TargetError.Usage(m) => fail .Usage(m),
+        cliutil.TargetError.Resolve { host, detail } => fail .Resolve { host, detail },
+    }
+    net.icmp.Peer { addr: sa.ip(), scope_id: 0u32 }
+}
+
+priv fn build_echo_payload(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size {
+        out.push((0x10u64 + (i & 0x3fu64)).to_u8())
+    }
+    out
+}
+
+priv fn encode_echo_request_hex(family: std.sys.IpFamily, ident: u16, seq: u16, payload: [u8]) -> str {
+    let wire: Vec<u8> = match family {
+        .V4 => net.wire.encode_echo_v4(ident, seq, payload),
+        .V6 => net.wire.encode_echo_v6(ident, seq, payload),
+    }
+    std.enc.hex_str(wire.view_of())
+}
+
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn error_class_label(cls: net.wire.ErrorClass) -> str {
+    match cls {
+        .TimeExceeded => "time-exceeded",
+        .PacketTooBig => "packet-too-big",
+        .Filtered => "filtered",
+        .Unreachable => "unreachable",
+        .Other => "other",
+    }
+}
+
+priv fn interface_role_label(role: net.wire.InterfaceRole) -> str {
+    match role {
+        .Incoming => "incoming",
+        .SubIpIncoming => "sub-ip-incoming",
+        .Outgoing => "outgoing",
+        .NextHop => "next-hop",
+    }
+}
+
+priv fn decode_packet(config: CliConfig) -> PingReport fails { Error } {
+    let raw: Vec<u8> = hex_decode(config.decode_hex)?
+    let slice: [u8] = raw.view_of()
+
+    if config.decode_ipv6 {
+        if (try net.wire.decode_echo_v6(slice)).ok() is .Some(eh) {
+            let kind_lbl: str = if eh.is_reply { "icmpv6-echo-reply" } else { "icmpv6-echo-request" }
+            let pay_len: u64 = if slice.len() >= eh.payload_offset { slice.len() - eh.payload_offset } else { 0u64 }
+            return PingReport {
+                command: "decode",
+                target: "offline",
+                resolved: "offline",
+                family: "ipv6",
+                dry_run: false,
+                ok: true,
+                payload_bytes: pay_len,
+                decoded_kind: .Some("${kind_lbl}(id=${eh.ident},seq=${eh.seq})"),
+                request_hex: if config.show_hex { .Some(std.enc.hex_str(slice)) } else { .None },
+            }
+        }
+        let dec6: net.wire.DecodedIcmp = net.wire.decode_icmpv6(slice) catch { e => fail .Wire(e) }
+        return build_decoded_error_report(.V6, dec6, slice, 0u64, slice.len(), config.show_hex)
+    }
+
+    if (try net.wire.decode_echo_v4_verified(slice)).ok() is .Some(eh4) {
+        let kind_lbl: str = if eh4.is_reply { "icmpv4-echo-reply" } else { "icmpv4-echo-request" }
+        let pay_len: u64 = if slice.len() >= eh4.payload_offset { slice.len() - eh4.payload_offset } else { 0u64 }
+        return PingReport {
+            command: "decode",
+            target: "offline",
+            resolved: "offline",
+            family: "ipv4",
+            dry_run: false,
+            ok: true,
+            payload_bytes: pay_len,
+            decoded_kind: .Some("${kind_lbl}(id=${eh4.ident},seq=${eh4.seq})"),
+            request_hex: if config.show_hex { .Some(std.enc.hex_str(slice)) } else { .None },
+        }
+    }
+
+    // Check whether `slice` starts with an outer IPv4 header carrying ICMP (`proto == 1`) or bare ICMPv4.
+    let has_outer_v4: bool = match (try net.wire.parse_ipv4_header(slice)).ok() {
+        .Some(ip4) => ip4.protocol == net.wire.IP_PROTO_ICMP,
+        .None => false,
+    }
+    let icmp_off: u64 = if has_outer_v4 {
+        let outer: net.wire.Ipv4Header = net.wire.parse_ipv4_header(slice) catch { e => fail .Wire(e) }
+        outer.ihl_bytes
+    } else {
+        0u64
+    }
+    let icmp_len: u64 = slice.len() - icmp_off
+    let dec4: net.wire.DecodedIcmp = net.wire.decode_icmpv4(slice, has_outer_v4) catch { e => fail .Wire(e) }
+    build_decoded_error_report(.V4, dec4, slice, icmp_off, icmp_len, config.show_hex)
+}
+
+priv fn build_decoded_error_report(
+    family: std.sys.IpFamily,
+    decoded: net.wire.DecodedIcmp,
+    buf: [u8],
+    icmp_offset: u64,
+    icmp_len: u64,
+    show_hex: bool,
+) -> PingReport {
+    let fam_str: str = if family is .V6 { "ipv6" } else { "ipv4" }
+    match decoded {
+        .EchoReply { ident, seq, payload_offset } => {
+            let pay_len: u64 = if buf.len() >= payload_offset { buf.len() - payload_offset } else { 0u64 }
+            PingReport {
+                command: "decode",
+                target: "offline",
+                resolved: "offline",
+                family: fam_str,
+                dry_run: false,
+                ok: true,
+                payload_bytes: pay_len,
+                decoded_kind: .Some("echo-reply(id=${ident},seq=${seq})"),
+                request_hex: if show_hex { .Some(std.enc.hex_str(buf)) } else { .None },
+            }
+        },
+        .Error { kind, code, class, mtu, quoted_dst, quoted, .. } => {
+            let ev: net.icmp.Event = .Error {
+                responder: match family {
+                    .V4 => net.icmp.Peer.v4(std.sys.Ipv4Addr.UNSPECIFIED),
+                    .V6 => net.icmp.Peer.v6(std.sys.Ipv6Addr.UNSPECIFIED),
+                },
+                origin: if family is .V6 { .Icmp6 } else { .Icmp4 },
+                kind,
+                code,
+                class,
+                mtu,
+                os_errno: 0i32,
+                quoted_dst: .Some(quoted_dst),
+                quoted: .Some(quoted),
+                icmp_offset,
+                icmp_len,
+                rx_mono_ns: 0i64,
+                rx_wall_ns: 0i64,
+                has_kernel_ts: false,
+                rtt_ns_override: 0i64,
+            }
+            let mpls_rows: Vec<MplsStackRow> = []
+            let if_rows: Vec<InterfaceInfoRow> = []
+            if net.icmp.extract_extensions(family, ev, buf) is .Some(exts) {
+                for i in 0..exts.objects.len() {
+                    match exts.objects[i] {
+                        .MplsLabelStack(labels) => {
+                            for j in 0..labels.len() {
+                                mpls_rows.push(MplsStackRow {
+                                    label: labels[j].label,
+                                    exp: labels[j].exp,
+                                    bos: labels[j].bottom_of_stack,
+                                    ttl: labels[j].ttl,
+                                })
+                            }
+                        },
+                        .InterfaceInfo(info) => {
+                            let ip_txt: Option<str> = match info.addr {
+                                .Some(a) => .Some(a.text()),
+                                .None => .None,
+                            }
+                            let name_txt: Option<str> = match info.name {
+                                .Some(n) => .Some(n.clone()),
+                                .None => .None,
+                            }
+                            if_rows.push(InterfaceInfoRow {
+                                role: interface_role_label(info.role),
+                                if_index: info.if_index,
+                                addr: ip_txt,
+                                name: name_txt,
+                                mtu: info.mtu,
+                            })
+                        },
+                        .Unknown { .. } => (),
+                    }
+                }
+            }
+            let mtu_part: str = if mtu > 0u32 { ",mtu=${mtu}" } else { "" }
+            PingReport {
+                command: "decode",
+                target: "offline",
+                resolved: "offline",
+                family: fam_str,
+                dry_run: false,
+                ok: true,
+                decoded_kind: .Some("icmp-error(type=${kind},code=${code}${mtu_part})"),
+                error_class: .Some(error_class_label(class)),
+                quoted_target: .Some(quoted_dst.text()),
+                mpls_stack: mpls_rows,
+                interface_info: if_rows,
+                request_hex: if show_hex { .Some(std.enc.hex_str(buf)) } else { .None },
+            }
+        },
+    }
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> PingReport needs { std.sys.Dns, std.sys.Clock, net.icmp.Icmp } fails { Error } {
+    if config.command is .Decode {
+        return decode_packet(config)?
+    }
+
+    let peer: net.icmp.Peer = resolve_icmp_peer(config.target)?
+    let fam: std.sys.IpFamily = peer.family()
+    let fam_str: str = if fam is .V6 { "ipv6" } else { "ipv4" }
+    let peer_str: str = "${peer}"
+    let payload: Vec<u8> = build_echo_payload(config.payload_size)
+    let req_hex: Option<str> = if config.show_hex {
+        .Some(encode_echo_request_hex(fam, config.ident, 1u16, payload.view_of()))
+    } else {
+        .None
+    }
+
+    let open_opts: net.icmp.OpenOptions = net.icmp.OpenOptions {
+        interface: config.interface.clone(),
+        dscp: config.dscp,
+        dont_fragment: config.dont_fragment,
+        mode: .DgramOrRaw,
+    }
+
+    if config.command is .Trace {
+        let probes_per_hop: u8 = if config.count_set {
+            if config.count > 10u64 { 10u8 } else { config.count.to_u8() }
+        } else {
+            3u8
+        }
+        let first_ttl: u8 = if config.ttl_set { config.ttl } else { 1u8 }
+        if config.dry_run {
+            return PingReport {
+                command: "trace",
+                target: config.target.clone(),
+                resolved: peer_str,
+                family: fam_str,
+                dry_run: true,
+                ok: true,
+                payload_bytes: config.payload_size,
+                request_hex: req_hex,
+            }
+        }
+        let trace_rep: net.icmp.TraceReport = net.icmp.traceroute(
+            peer,
+            net.icmp.TraceOptions {
+                first_ttl,
+                max_hops: config.max_hops,
+                probes_per_hop,
+                timeout_ms: config.timeout_ms,
+                ident: config.ident,
+                payload,
+                open: open_opts,
+            },
+        ) catch { e => fail .Icmp(e) }
+
+        let hop_rows: Vec<TraceHopRow> = Vec.with_capacity(trace_rep.hops.len())
+        let total_sent: u64 = 0
+        let total_rcvd: u64 = 0
+        for i in 0..trace_rep.hops.len() {
+            let h: net.icmp.HopReport = trace_rep.hops[i]
+            total_sent += h.stats.sent
+            total_rcvd += h.stats.received
+            let resp_txt: Option<str> = match h.responder {
+                .Some(r) => .Some("${r}"),
+                .None => .None,
+            }
+            let term_txt: Option<str> = match h.terminal_error {
+                .Some(cls) => .Some(error_class_label(cls)),
+                .None => .None,
+            }
+            let has_rx: bool = h.stats.received > 0u64
+            hop_rows.push(TraceHopRow {
+                ttl: h.ttl,
+                responder: resp_txt,
+                sent: h.stats.sent,
+                received: h.stats.received,
+                loss_pct: h.stats.loss_bps.to_f64() / 100.0,
+                min_rtt_ms: if has_rx { .Some(ns_to_ms(h.stats.min_rtt_ns)) } else { .None },
+                avg_rtt_ms: if has_rx { .Some(ns_to_ms(h.stats.avg_rtt_ns)) } else { .None },
+                max_rtt_ms: if has_rx { .Some(ns_to_ms(h.stats.max_rtt_ns)) } else { .None },
+                reached: h.reached,
+                terminal_error: term_txt,
+            })
+        }
+        return PingReport {
+            command: "trace",
+            target: config.target.clone(),
+            resolved: peer_str,
+            family: fam_str,
+            dry_run: false,
+            ok: trace_rep.reached,
+            payload_bytes: config.payload_size,
+            sent: total_sent,
+            received: total_rcvd,
+            lost: if total_sent >= total_rcvd { total_sent - total_rcvd } else { 0u64 },
+            reached: trace_rep.reached,
+            hops: hop_rows,
+            request_hex: req_hex,
+        }
+    }
+
+    if config.dry_run {
+        return PingReport {
+            command: "echo",
+            target: config.target.clone(),
+            resolved: peer_str,
+            family: fam_str,
+            dry_run: true,
+            ok: true,
+            payload_bytes: config.payload_size,
+            sent: config.count,
+            request_hex: req_hex,
+        }
+    }
+
+    let outcomes: Vec<net.icmp.ProbeOutcome> = Vec.with_capacity(config.count)
+    let samples: Vec<EchoSampleRow> = Vec.with_capacity(config.count)
+    for i in 0..config.count {
+        let seq: u16 = ((1u64 + i) & 0xffffu64).to_u16()
+        let req: net.icmp.ProbeRequest = net.icmp.ProbeRequest {
+            ident: config.ident,
+            seq,
+            ttl: config.ttl,
+            timeout_ms: config.timeout_ms,
+            payload: payload.clone(),
+            open: open_opts.clone(),
+        }
+        let outcome: net.icmp.ProbeOutcome = net.icmp.Icmp.probe(peer, req) catch { e => fail .Icmp(e) }
+        match outcome {
+            .Reply { responder, rtt_ns, .. } => {
+                samples.push(EchoSampleRow {
+                    seq,
+                    status: "reply",
+                    responder: .Some("${responder}"),
+                    rtt_ms: .Some(ns_to_ms(rtt_ns)),
+                })
+            },
+            .Hop { responder, rtt_ns, .. } => {
+                samples.push(EchoSampleRow {
+                    seq,
+                    status: "time-exceeded",
+                    responder: .Some("${responder}"),
+                    rtt_ms: .Some(ns_to_ms(rtt_ns)),
+                })
+            },
+            .Error { responder, rtt_ns, class, mtu, .. } => {
+                let d: str = if mtu > 0u32 {
+                    "${error_class_label(class)}(mtu=${mtu})"
+                } else {
+                    error_class_label(class)
+                }
+                samples.push(EchoSampleRow {
+                    seq,
+                    status: "error",
+                    responder: .Some("${responder}"),
+                    rtt_ms: .Some(ns_to_ms(rtt_ns)),
+                    detail: .Some(d),
+                })
+            },
+            .Timeout => {
+                samples.push(EchoSampleRow { seq, status: "timeout" })
+            },
+        }
+        outcomes.push(move outcome)
+        if config.interval_ms > 0u32 && i + 1u64 < config.count {
+            std.sys.Clock.sleep(std.time.Duration { ns: config.interval_ms.to_i64() * 1_000_000i64 })
+        }
+    }
+
+    let stats: net.icmp.PingStats = net.icmp.summarize_outcomes(outcomes.view_of())
+    let any_reply: bool = for i in 0..samples.len() {
+        if samples[i].status == "reply" { break true }
+    } else {
+        false
+    }
+    let has_rx: bool = stats.received > 0u64
+
+    PingReport {
+        command: "echo",
+        target: config.target.clone(),
+        resolved: peer_str,
+        family: fam_str,
+        dry_run: false,
+        ok: any_reply,
+        payload_bytes: config.payload_size,
+        sent: stats.sent,
+        received: stats.received,
+        lost: stats.lost,
+        loss_pct: stats.loss_bps.to_f64() / 100.0,
+        min_rtt_ms: if has_rx { .Some(ns_to_ms(stats.min_rtt_ns)) } else { .None },
+        avg_rtt_ms: if has_rx { .Some(ns_to_ms(stats.avg_rtt_ns)) } else { .None },
+        max_rtt_ms: if has_rx { .Some(ns_to_ms(stats.max_rtt_ns)) } else { .None },
+        jitter_ms: if has_rx { .Some(ns_to_ms(stats.jitter_ns)) } else { .None },
+        reached: any_reply,
+        samples,
+        request_hex: req_hex,
+    }
+}
+
+priv fn fmt_ms_2(ms: f64) -> str {
+    let scaled: u64 = if ms <= 0.0 { 0u64 } else { (ms * 100.0 + 0.5).to_u64() }
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+pub fn render_report(report: PingReport, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let txt: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+        return "${txt}\n"
+    }
+    let out: str = ""
+    if report.dry_run {
+        out.push("DRY-RUN pingcli ${report.command} ${report.target} (${report.resolved}, ${report.family}, payload=${report.payload_bytes}B)\n")
+        if report.request_hex is .Some(h) {
+            out.push("  Wire-Hex: ${h}\n")
+        }
+        return out
+    }
+    if report.command == "decode" {
+        let dk: str = report.decoded_kind ?? "icmp"
+        out.push("ICMP-DECODE (${report.family}) ${dk}")
+        if report.error_class is .Some(ec) { out.push(" class=${ec}") }
+        if report.quoted_target is .Some(qt) { out.push(" quoted=${qt}") }
+        out.push("\n")
+        for i in 0..report.mpls_stack.len() {
+            let m: MplsStackRow = report.mpls_stack[i]
+            out.push("  MPLS[${i}]: label=${m.label} exp=${m.exp} bos=${m.bos} ttl=${m.ttl}\n")
+        }
+        for i in 0..report.interface_info.len() {
+            let info: InterfaceInfoRow = report.interface_info[i]
+            out.push("  IF-INFO: role=${info.role}")
+            if info.if_index is .Some(idx) { out.push(" if_index=${idx}") }
+            if info.name is .Some(nm) { out.push(" name=${nm}") }
+            if info.addr is .Some(a) { out.push(" ip=${a}") }
+            if info.mtu is .Some(mtu) { out.push(" mtu=${mtu}") }
+            out.push("\n")
+        }
+        if report.request_hex is .Some(h) { out.push("  Wire-Hex: ${h}\n") }
+        return out
+    }
+    if report.command == "trace" {
+        out.push("TRACEROUTE to ${report.target} (${report.resolved}, ${report.family})  reached=${report.reached}\n")
+        for i in 0..report.hops.len() {
+            let h: TraceHopRow = report.hops[i]
+            let host: str = h.responder ?? "*"
+            let rtt_txt: str = match h.avg_rtt_ms {
+                .Some(avg) => "${fmt_ms_2(avg)} ms",
+                .None => "*",
+            }
+            let err_txt: str = match h.terminal_error {
+                .Some(te) => " [${te}]",
+                .None => "",
+            }
+            out.push("  ${h.ttl}\t${host}\t${rtt_txt}\t(${h.received}/${h.sent})${err_txt}\n")
+        }
+        if report.request_hex is .Some(h) { out.push("  Probe-Hex: ${h}\n") }
+        return out
+    }
+
+    out.push("PING ${report.target} (${report.resolved}, ${report.family}) ${report.payload_bytes} data bytes\n")
+    for i in 0..report.samples.len() {
+        let s: EchoSampleRow = report.samples[i]
+        let who: str = s.responder ?? "*"
+        let rtt_part: str = match s.rtt_ms {
+            .Some(ms) => " time=${fmt_ms_2(ms)} ms",
+            .None => "",
+        }
+        let det_part: str = match s.detail {
+            .Some(d) => " (${d})",
+            .None => "",
+        }
+        out.push("  seq=${s.seq} status=${s.status} from=${who}${rtt_part}${det_part}\n")
+    }
+    out.push("--- ${report.target} ping statistics ---\n")
+    out.push("  ${report.sent} transmitted, ${report.received} received, ${fmt_ms_2(report.loss_pct)}% loss\n")
+    if report.avg_rtt_ms is .Some(avg) {
+        let mn: f64 = report.min_rtt_ms ?? 0.0
+        let mx: f64 = report.max_rtt_ms ?? 0.0
+        let jt: f64 = report.jitter_ms ?? 0.0
+        out.push("  rtt min/avg/max/jitter = ${fmt_ms_2(mn)}/${fmt_ms_2(avg)}/${fmt_ms_2(mx)}/${fmt_ms_2(jt)} ms\n")
+    }
+    if report.request_hex is .Some(h) { out.push("  Probe-Hex: ${h}\n") }
+    out
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("pingcli — ICMPv4/ICMPv6 Echo prober, TTL traceroute & RFC 4884/4950/5837 MPLS extension decoder\n\n")
+    out.push("USAGE:\n")
+    out.push("  pingcli [echo] <target> [options...]\n")
+    out.push("  pingcli trace <target> [--max-hops <n>] [options...]\n")
+    out.push("  pingcli decode <hex> [--v6] [--json]\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  --trace                        Run TTL hop-sweep traceroute instead of echo series\n")
+    out.push("  -c, --count <n>                Echo probe count (default: 4; or probes-per-hop in trace, default: 3)\n")
+    out.push("  --ttl <1..255>                 Outgoing TTL / Hop Limit (or starting TTL in trace)\n")
+    out.push("  --max-hops <1..255>            Maximum TTL hops in trace mode (default: 30)\n")
+    out.push("  --timeout <ms>                 Per-probe timeout in milliseconds (default: 1500)\n")
+    out.push("  --interval-ms <ms>             Delay between echo probes in milliseconds (default: 250)\n")
+    out.push("  --dscp <0..63>                 6-bit DSCP traffic class\n")
+    out.push("  --df                           Set Don't Fragment (Path MTU probe)\n")
+    out.push("  -I, --iface <name>             Bind probe socket to egress interface\n")
+    out.push("  -s, --size <bytes>             ICMP Echo payload size in bytes (default: 56)\n")
+    out.push("  -6, --v6                       Decode bare packet as ICMPv6 in 'decode'\n")
+    out.push("  --dry-run / --hex / --json / -h, --help\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Clock, net.icmp.Icmp } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: PingReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Wire(we) => { std.sys.Stdio.eprintln("ICMP wire decode error: ${we}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Resolve { host, detail } => { std.sys.Stdio.eprintln("resolve '${host}': ${detail}"); return EXIT_NETWORK },
+        Error.Icmp(ie) => { std.sys.Stdio.eprintln("ICMP error: ${ie}"); return EXIT_NETWORK },
+    }
+    write_stdout(render_report(report, config.output_format)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if report.ok { EXIT_OK } else { EXIT_UNREACHABLE }
+}

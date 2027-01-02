@@ -1,0 +1,9 @@
+Package {
+    name: "twampcli"
+    entry: "twampcli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Net, .Random, .Clock]
+    deps: [
+        Dep { name: "tool.twampcli", source: .Path { path: "../../pkg/twampcli" }, caps: [.Stdio, .Env, .Net, .Random, .Clock] }
+    ]
+}

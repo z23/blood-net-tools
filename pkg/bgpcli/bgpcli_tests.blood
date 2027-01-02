@@ -16,7 +16,7 @@ test "bgpcli decodes hex BGP-4 UPDATE with communities and runs live TCP BMP v3 
     let upd_wire: Vec<u8> = net.bgp.encode_message(upd, true)?
     let upd_hex: str = std.enc.hex_str(upd_wire.view_of())
 
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys, std.tasks.PoolTasks } {
         // 1. Offline hex decode
         provide { std.sys.Stdio.Capture } {
             let rc_dec: u8 = run_cli(["decode", "--bgp", upd_hex.clone()])
@@ -70,7 +70,7 @@ test "bgpcli decodes hex BGP-4 UPDATE with communities and runs live TCP BMP v3 
 }
 
 test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities, AS4 merge, and IPv6 global+ll next hop" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys } {
         // 1. VPNv4 (MpReachRaw SAFI 128) + ExtendedCommunities (RT / RO / Color)
         let vpn4: Vec<net.bgp.VpnPrefix> = [
             net.bgp.VpnPrefix {
@@ -259,7 +259,7 @@ test "bgpcli decodes VPNv4, Labeled Unicast, EVPN, FlowSpec, ExtendedCommunities
 }
 
 test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsReport/PeerDown/Termination" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys } {
         // 1. --add-path (IPv4 ADD-PATH + IPv6 MP_REACH ADD-PATH)
         let v6_ap: Vec<net.bgp.AddPathPrefix> = [
             net.bgp.AddPathPrefix { path_id: 7u32, prefix: .V6 { addr: std.sys.Ipv6Addr.parse("2001:db8:1::")?, len: 48u8 } },
@@ -417,7 +417,7 @@ test "bgpcli decode supports --add-path, --rfc7606, --rtr, and rich BMP StatsRep
 }
 
 test "live TCP loopback bgpcli rpki fetches IPv4/IPv6 VRPs and validates VALID, INVALID, NOT_FOUND" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys, std.tasks.PoolTasks } {
         // 1. Dry-run hex preview (no socket opened)
         provide { std.sys.Stdio.Capture } {
             let rc_dry: u8 = run_cli(["rpki", "rpki.example.net", "--dry-run", "--hex"])
@@ -534,8 +534,107 @@ test "live TCP loopback bgpcli rpki fetches IPv4/IPv6 VRPs and validates VALID, 
     }
 }
 
+test "bgpcli bmp and listen support pre-bind transport hardening flags, env TCP-MD5, dry-run, and live GTSM+DSCP listener" {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            // 1. Dry-run JSON for bgpcli listen with --md5-env, repeatable --peer (host + CIDR), --gtsm-hops, --dscp, --bind-dev
+            std.sys.Env.Test.set("ISP_BGP_MD5", "s3cr3t-r0ut3r-k3y")
+            let rc1: u8 = run_cli([
+                "listen", "--listen", "0.0.0.0:179",
+                "--md5-env", "ISP_BGP_MD5",
+                "--peer", "198.51.100.2",
+                "--peer", "203.0.113.0/24",
+                "--gtsm", "--gtsm-hops", "4",
+                "--dscp", "48",
+                "--bind-dev", "vrf-core",
+                "--dry-run", "--json",
+            ])
+            assert rc1 == EXIT_OK
+            let rep1: ListenerDryRunReport = std.json.decode<ListenerDryRunReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep1.dry_run && rep1.command == "listen" && rep1.listen == "0.0.0.0:179"
+            assert rep1.bind_dev == .Some("vrf-core")
+            assert rep1.gtsm && rep1.gtsm_hops == .Some(4u8)
+            assert rep1.ip_ttl == .Some(255u8) && rep1.ip_minttl == .Some(252u8)
+            assert rep1.dscp == .Some(48u8)
+            assert rep1.tcp_md5 && rep1.md5_key_bytes == .Some(17u64)
+            assert rep1.md5_peers == ["198.51.100.2", "203.0.113.0/24"]
+
+            // 2. Dry-run Text on dual-stack IPv6 BMP collector with default BGP_MD5_KEY env & inline --md5-key
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.set("BGP_MD5_KEY", "default-bmp-secret")
+            let rc2: u8 = run_cli([
+                "bmp", "--listen", "[::]:11019",
+                "--peer", "198.51.100.10",
+                "--peer", "2001:db8:100::/48",
+                "--gtsm",
+                "--dry-run",
+            ])
+            assert rc2 == EXIT_OK
+            let txt2: str = std.sys.Stdio.Capture.stdout_text()?
+            assert txt2.contains("DRY-RUN bgpcli bmp --listen [::]:11019")
+            assert txt2.contains("GTSM: enabled (hops=1, IP_TTL=255, IP_MINTTL=255)")
+            assert txt2.contains("TCP-MD5: enabled (key_len=18B, peers=[198.51.100.10, 2001:db8:100::/48])")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc3: u8 = run_cli([
+                "bmp", "--md5-key", "inline-secret", "--peer", "192.0.2.1/32", "--dry-run", "--json",
+            ])
+            assert rc3 == EXIT_OK
+            let rep3: ListenerDryRunReport = std.json.decode<ListenerDryRunReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep3.tcp_md5 && rep3.md5_peers == ["192.0.2.1"]
+
+            // 3. Validation errors: missing --peer, IPv6 --peer on IPv4 listener, bad --gtsm-hops, bad --dscp, unset env
+            assert run_cli(["listen", "--md5-key", "abc", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["listen", "--listen", "0.0.0.0:179", "--md5-key", "abc", "--peer", "2001:db8::1", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["listen", "--gtsm-hops", "0", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["listen", "--gtsm-hops", "256", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["listen", "--dscp", "64", "--dry-run"]) == EXIT_USAGE
+            assert run_cli(["listen", "--md5-env", "UNSET_VAR_XYZ", "--peer", "192.0.2.1", "--dry-run"]) == EXIT_USAGE
+        }
+
+        // 4. Live pre-bind open_hardened_listener on Linux loopback with multi-hop GTSM + CS6 DSCP
+        if std.os.target() is .Linux {
+            let cfg: CliConfig = parse_args([
+                "bmp", "--listen", "127.0.0.1:0",
+                "--gtsm", "--gtsm-hops", "2",
+                "--dscp", "48",
+                "--count", "1", "--timeout-ms", "5000", "--json",
+            ])?
+            let listener: std.os.Fd = open_hardened_listener(std.sys.SocketAddr.localhost(0), cfg, .None)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = net.sockopt.local_addr(listener)?.port()
+            assert port > 0u16
+
+            let init_wire: Vec<u8> = net.bgp.encode_bmp(.Initiation([
+                net.bgp.BmpTlv { kind: 2u16, value: std.bytes.of_str("gtsm-pe01") },
+            ]))?
+
+            scope {
+                let sender = fork {
+                    let cfd: std.os.Fd = std.sys.Net.socket(.V4, .Stream) catch { e => fail Error.Io("${e}") }
+                    defer std.sys.Net.close_quiet(move cfd)
+                    net.sockopt.set_ttl(cfd, .V4, 255u8) catch { e => fail Error.Io("${e}") }
+                    std.sys.Net.connect_fd(cfd, std.sys.SocketAddr.localhost(port)) catch { e => fail Error.Io("${e}") }
+                    std.sys.Net.send(cfd, init_wire.view_of()) catch { e => fail Error.Io("${e}") }
+                    0u8
+                }
+                let rx_res = try {
+                    provide { std.sys.Stdio.Capture } {
+                        let got: u64 = run_bmp_collector(listener, cfg)?
+                        assert got == 1u64
+                        let out: str = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => fail Error.Io("utf8") }
+                        assert out.contains("gtsm-pe01")
+                    }
+                }
+                let _ = sender.join()?
+                rx_res?
+            }
+        }
+    }
+}
+
 test "live TCP loopback bgpcli listen completes OPEN + KEEPALIVE + UPDATE exchange via net.bgp.Fsm" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys, std.tasks.PoolTasks } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -630,7 +729,7 @@ test "live TCP loopback bgpcli listen completes OPEN + KEEPALIVE + UPDATE exchan
 }
 
 test "bgpcli enforces --max-buffer overflow guard, --max-vrps cap, RTR ErrorReport, and --add-path --rfc7606" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, net.sockopt.Sys, std.tasks.PoolTasks } {
         // 1. --add-path + --rfc7606 TreatAsWithdrawAddPath preserves 32-bit Path IDs
         let bad_ap: net.bgp.AddPathUpdate = net.bgp.AddPathUpdate {
             withdrawn: [net.bgp.AddPathPrefix { path_id: 7u32, prefix: net.bgp.Prefix.v4(192u8, 0u8, 2u8, 0u8, 24u8) }],

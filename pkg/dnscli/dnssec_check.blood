@@ -1,0 +1,609 @@
+/// Cryptographic DNSSEC validation for `dnscli --dnssec` and `--trust-anchor`:
+/// IANA Root KSK trust anchors, DS/DNSKEY trust-anchor parser, KSK->ZSK RRset expansion,
+/// positive answer RRSIG verification, and NSEC/NSEC3 authenticated denial of existence.
+namespace tool.dnscli
+
+/// IANA Root Zone KSK-2017 (key tag 20326, alg 8 RSA-SHA256, digest type 2 SHA-256).
+priv const ROOT_KSK_2017_HEX: str = "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+/// IANA Root Zone KSK-2024 (key tag 38696, alg 8 RSA-SHA256, digest type 2 SHA-256).
+priv const ROOT_KSK_2024_HEX: str = "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16"
+
+priv fn normalize_anchor_zone(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed == "." { return "." }
+    if trimmed.ends_with(".") && trimmed.len() > 1 {
+        trimmed[0..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn split_ws_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        let is_ws: bool = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_ws {
+            if start is .Some(s) {
+                out.push(raw[s..i].clone())
+                start = .None
+            }
+        } else if start is .None {
+            start = .Some(i)
+        }
+    }
+    if start is .Some(s) {
+        out.push(raw[s..raw.len()].clone())
+    }
+    out
+}
+
+priv fn parse_u8_anchor_field(raw: str, label: str) -> u8 fails { Error } {
+    let n: u32 = parse_u32_flag(raw, label)?
+    if n > 255u32 { fail .Usage("${label} exceeds u8: '${raw}'") }
+    n.to_u8()
+}
+
+priv fn decode_anchor_base64(raw: str) -> Vec<u8> fails { Error } {
+    let compact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+        compact.push_byte(b)
+    }
+    if compact.is_empty() { fail .Usage("DNSKEY trust anchor public key must not be empty") }
+    let view: [u8] = compact.view_of()
+    let decoded: Vec<u8> = match (try std.enc.base64_decode_vec(view, .Standard)).ok() {
+        .Some(v) => v,
+        .None => std.enc.base64_decode_vec(view, .StandardNoPad) catch {
+            std.Malformed { .. } => fail .Usage("invalid base64 in DNSKEY trust anchor")
+        },
+    }
+    if decoded.is_empty() { fail .Usage("DNSKEY trust anchor public key decoded to empty bytes") }
+    decoded
+}
+
+/// Returns the built-in IANA Root Zone DS trust anchors (KSK-2017 `20326` + KSK-2024 `38696`).
+pub fn iana_root_trust_anchors() -> Vec<net.dns.TrustAnchor> fails { Error } {
+    let d1: Vec<u8> = hex_decode(ROOT_KSK_2017_HEX)?
+    let d2: Vec<u8> = hex_decode(ROOT_KSK_2024_HEX)?
+    [
+        .Ds {
+            zone: ".",
+            record: net.dns.Record {
+                name: ".",
+                rtype: .Ds,
+                ttl: 86400u32,
+                rdata: .Ds { key_tag: 20326u16, algorithm: 8u8, digest_type: 2u8, digest: d1 },
+            },
+        },
+        .Ds {
+            zone: ".",
+            record: net.dns.Record {
+                name: ".",
+                rtype: .Ds,
+                ttl: 86400u32,
+                rdata: .Ds { key_tag: 38696u16, algorithm: 8u8, digest_type: 2u8, digest: d2 },
+            },
+        },
+    ]
+}
+
+/// Parses a `--trust-anchor` specification into one or more [[net.dns.TrustAnchor]]s.
+///
+/// Supported forms:
+/// - `"root"` or `"iana-root"`: built-in IANA Root Zone DS anchors (20326 + 38696)
+/// - `"<zone> [TTL] [IN] DS <key_tag> <alg> <digest_type> <hex_digest>"`
+/// - `"<zone> [TTL] [IN] DNSKEY <flags> <protocol> <alg> <base64_public_key>"`
+/// - `"<zone>:DS:<key_tag>:<alg>:<digest_type>:<hex_digest>"`
+/// - `"<zone>:DNSKEY:<flags>:<protocol>:<alg>:<base64_public_key>"`
+pub fn parse_trust_anchor_spec(spec: str) -> Vec<net.dns.TrustAnchor> fails { Error } {
+    let trimmed: str = spec.trim()
+    if trimmed.is_empty() {
+        fail .Usage("--trust-anchor value must not be empty")
+    }
+    let lo: str = trimmed.lower()
+    if lo == "root" || lo == "iana-root" {
+        return iana_root_trust_anchors()?
+    }
+
+    let tokens: Vec<str> = if trimmed.contains(" ") || trimmed.contains("\t") {
+        split_ws_tokens(trimmed)
+    } else if trimmed.contains(":") {
+        std.text.split(trimmed, ":")
+    } else {
+        fail .Usage("invalid --trust-anchor '${spec}' (expected 'root', '<zone> DS <tag> <alg> <dtype> <hex>', or '<zone> DNSKEY <flags> <proto> <alg> <b64>')")
+    }
+
+    if tokens.len() < 5 {
+        fail .Usage("invalid --trust-anchor '${spec}' (too few fields)")
+    }
+    let zone: str = normalize_anchor_zone(tokens[0])
+    let idx: u64 = 1
+    // Skip optional numeric TTL and/or `IN` class token.
+    if idx < tokens.len() {
+        let maybe_ttl: Option<u64> = try std.num.parse_u64(tokens[idx])
+        if maybe_ttl.is_some() {
+            let next_up: str = if idx + 1 < tokens.len() { tokens[idx + 1].lower() } else { "" }
+            if next_up == "in" || next_up == "ds" || next_up == "dnskey" {
+                idx += 1
+            }
+        }
+    }
+    if idx < tokens.len() && tokens[idx].lower() == "in" {
+        idx += 1
+    }
+    if idx >= tokens.len() {
+        fail .Usage("invalid --trust-anchor '${spec}' (missing DS or DNSKEY keyword)")
+    }
+    let kind: str = tokens[idx].lower()
+    idx += 1
+
+    if kind == "ds" {
+        if tokens.len() - idx < 4 {
+            fail .Usage("DS trust anchor expects '<zone> DS <key_tag> <alg> <digest_type> <hex_digest>'")
+        }
+        let key_tag: u16 = parse_u16_flag(tokens[idx], "DS key_tag")?
+        let algorithm: u8 = parse_u8_anchor_field(tokens[idx + 1], "DS algorithm")?
+        let digest_type: u8 = parse_u8_anchor_field(tokens[idx + 2], "DS digest_type")?
+        let hex_parts: Vec<str> = []
+        for j in (idx + 3)..tokens.len() { hex_parts.push(tokens[j].clone()) }
+        let digest: Vec<u8> = hex_decode(std.text.join(hex_parts, ""))?
+        if digest.is_empty() {
+            fail .Usage("DS trust anchor digest must not be empty")
+        }
+        return [
+            .Ds {
+                zone: zone.clone(),
+                record: net.dns.Record {
+                    name: zone,
+                    rtype: .Ds,
+                    ttl: 3600u32,
+                    rdata: .Ds { key_tag, algorithm, digest_type, digest },
+                },
+            },
+        ]
+    }
+
+    if kind == "dnskey" {
+        if tokens.len() - idx < 4 {
+            fail .Usage("DNSKEY trust anchor expects '<zone> DNSKEY <flags> <protocol> <alg> <base64_key>'")
+        }
+        let flags: u16 = parse_u16_flag(tokens[idx], "DNSKEY flags")?
+        let protocol: u8 = parse_u8_anchor_field(tokens[idx + 1], "DNSKEY protocol")?
+        let algorithm: u8 = parse_u8_anchor_field(tokens[idx + 2], "DNSKEY algorithm")?
+        let b64_parts: Vec<str> = []
+        for j in (idx + 3)..tokens.len() { b64_parts.push(tokens[j].clone()) }
+        let public_key: Vec<u8> = decode_anchor_base64(std.text.join(b64_parts, ""))?
+        return [
+            .Dnskey {
+                zone: zone.clone(),
+                record: net.dns.Record {
+                    name: zone,
+                    rtype: .Dnskey,
+                    ttl: 3600u32,
+                    rdata: .Dnskey { flags, protocol, algorithm, public_key },
+                },
+            },
+        ]
+    }
+
+    fail .Usage("unsupported trust anchor record type '${tokens[idx - 1]}' (expected DS or DNSKEY)")
+}
+
+priv fn has_rrsig_in_slice(recs: [net.dns.Record]) -> bool {
+    for i in 0..recs.len() {
+        if recs[i].rtype is .Rrsig { return true }
+    }
+    false
+}
+
+priv fn first_signer_name(msg: net.dns.Message) -> Option<str> {
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .Rrsig { signer_name, .. } {
+            return .Some(signer_name.clone())
+        }
+    }
+    for i in 0..msg.authorities.len() {
+        if msg.authorities[i].rdata is .Rrsig { signer_name, .. } {
+            return .Some(signer_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn collect_zone_dnskeys_in_msg(msg: net.dns.Message, zone: str) -> Vec<net.dns.Record> {
+    let out: Vec<net.dns.Record> = []
+    for i in 0..msg.answers.len() {
+        if (msg.answers[i].rtype is .Dnskey) && net.dns.eq_domain_name(msg.answers[i].name, zone) {
+            out.push(msg.answers[i].clone())
+        }
+    }
+    for i in 0..msg.authorities.len() {
+        if (msg.authorities[i].rtype is .Dnskey) && net.dns.eq_domain_name(msg.authorities[i].name, zone) {
+            out.push(msg.authorities[i].clone())
+        }
+    }
+    for i in 0..msg.additionals.len() {
+        if (msg.additionals[i].rtype is .Dnskey) && net.dns.eq_domain_name(msg.additionals[i].name, zone) {
+            out.push(msg.additionals[i].clone())
+        }
+    }
+    out
+}
+
+priv fn collect_dnskey_rrsigs_in_msg(msg: net.dns.Message, zone: str) -> Vec<net.dns.Record> {
+    let out: Vec<net.dns.Record> = []
+    for i in 0..msg.answers.len() {
+        if (msg.answers[i].rtype is .Rrsig) && net.dns.eq_domain_name(msg.answers[i].name, zone) {
+            if msg.answers[i].rdata is .Rrsig { type_covered: .Dnskey, .. } {
+                out.push(msg.answers[i].clone())
+            }
+        }
+    }
+    for i in 0..msg.authorities.len() {
+        if (msg.authorities[i].rtype is .Rrsig) && net.dns.eq_domain_name(msg.authorities[i].name, zone) {
+            if msg.authorities[i].rdata is .Rrsig { type_covered: .Dnskey, .. } {
+                out.push(msg.authorities[i].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn push_unique_dnskey(mut dst: Vec<net.dns.Record>, key: net.dns.Record) {
+    for i in 0..dst.len() {
+        if dst[i].rdata == key.rdata && net.dns.eq_domain_name(dst[i].name, key.name) {
+            return
+        }
+    }
+    dst.push(key.clone())
+}
+
+/// Given `seed_keys` (e.g. DS-authenticated KSKs or configured DNSKEY trust anchors) and a full
+/// `DNSKEY` RRset + its covering `RRSIG(DNSKEY)` records, verifies `RRSIG(DNSKEY)` under any
+/// `seed_key` to authenticate all ZSKs in `all_zone_keys`.
+priv fn expand_authenticated_dnskeys(
+    seed_keys: Vec<net.dns.Record>,
+    all_zone_keys: Vec<net.dns.Record>,
+    dnskey_rrsigs: Vec<net.dns.Record>,
+    now_unix: u32,
+) -> Vec<net.dns.Record> {
+    let out: Vec<net.dns.Record> = []
+    for i in 0..seed_keys.len() {
+        push_unique_dnskey(mut out, seed_keys[i].clone())
+    }
+    if all_zone_keys.is_empty() || dnskey_rrsigs.is_empty() {
+        return out
+    }
+    let rrset_verified: bool = false
+    for s in 0..dnskey_rrsigs.len() {
+        for k in 0..seed_keys.len() {
+            if net.dns.verify_rrsig(all_zone_keys.view_of(), dnskey_rrsigs[s], seed_keys[k], now_unix) {
+                rrset_verified = true
+                break
+            }
+        }
+        if rrset_verified { break }
+    }
+    if rrset_verified {
+        for i in 0..all_zone_keys.len() {
+            push_unique_dnskey(mut out, all_zone_keys[i].clone())
+        }
+    }
+    out
+}
+
+priv fn match_direct_anchors_for_zone(
+    anchors: [net.dns.TrustAnchor],
+    zone: str,
+    zone_keys: [net.dns.Record],
+) -> (bool, Vec<net.dns.Record>) {
+    let zone_has_anchor: bool = false
+    let matched: Vec<net.dns.Record> = []
+    for i in 0..anchors.len() {
+        match anchors[i] {
+            .Dnskey { zone: z, record } => {
+                if net.dns.eq_domain_name(z, zone) {
+                    zone_has_anchor = true
+                    push_unique_dnskey(mut matched, record)
+                }
+            },
+            .Ds { zone: z, record } => {
+                if net.dns.eq_domain_name(z, zone) {
+                    zone_has_anchor = true
+                    for k in 0..zone_keys.len() {
+                        if net.dns.verify_ds(zone, zone_keys[k].rdata, record.rdata) {
+                            push_unique_dnskey(mut matched, zone_keys[k].clone())
+                        }
+                    }
+                }
+            },
+        }
+    }
+    (zone_has_anchor, matched)
+}
+
+priv fn name_is_under_zone(name: str, zone: str) -> bool {
+    let norm_zone: str = normalize_anchor_zone(zone)
+    if norm_zone == "." { return true }
+    let norm_name: str = normalize_anchor_zone(name)
+    if net.dns.eq_domain_name(norm_name, norm_zone) { return true }
+    let lo_name: str = norm_name.lower()
+    let lo_zone: str = norm_zone.lower()
+    lo_name.ends_with(".${lo_zone}")
+}
+
+priv fn anchor_pins_exact_zone(anchors: [net.dns.TrustAnchor], qname: str) -> bool {
+    for i in 0..anchors.len() {
+        let z: str = match anchors[i] {
+            .Dnskey { zone, .. } => zone.clone(),
+            .Ds { zone, .. } => zone.clone(),
+        }
+        if net.dns.eq_domain_name(z, qname) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn anchor_covers_name(anchors: [net.dns.TrustAnchor], name: str) -> bool {
+    for i in 0..anchors.len() {
+        let z: str = match anchors[i] {
+            .Dnskey { zone, .. } => zone.clone(),
+            .Ds { zone, .. } => zone.clone(),
+        }
+        if name_is_under_zone(name, z) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_meta_record(rtype: net.dns.RecordType) -> bool {
+    rtype is .Rrsig | .Opt | .Tsig
+}
+
+/// Verifies that every data RRset in `section` has at least one cryptographically valid `RRSIG`
+/// under `keys` at `now_unix`, and that `section` is non-empty (at least one verified RRset).
+priv fn verify_all_rrsets_in_section(
+    section: [net.dns.Record],
+    keys: [net.dns.Record],
+    now_unix: u32,
+) -> bool {
+    let checked_count: u64 = 0
+    for i in 0..section.len() {
+        let rec: net.dns.Record = section[i]
+        if is_meta_record(rec.rtype) { continue }
+
+        // Skip if this `(name, rtype, rclass)` RRset was already checked at an earlier index.
+        let seen_earlier: bool = for prev in 0..i {
+            if section[prev].rtype == rec.rtype
+                && section[prev].rclass == rec.rclass
+                && net.dns.eq_domain_name(section[prev].name, rec.name)
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen_earlier { continue }
+
+        let rrset: Vec<net.dns.Record> = []
+        for j in i..section.len() {
+            if section[j].rtype == rec.rtype
+                && section[j].rclass == rec.rclass
+                && net.dns.eq_domain_name(section[j].name, rec.name)
+            {
+                rrset.push(section[j].clone())
+            }
+        }
+
+        let verified: bool = false
+        for s in 0..section.len() {
+            if !(section[s].rtype is .Rrsig) { continue }
+            if section[s].rclass != rec.rclass { continue }
+            if !net.dns.eq_domain_name(section[s].name, rec.name) { continue }
+            match section[s].rdata {
+                .Rrsig { type_covered, .. } => {
+                    if type_covered != rec.rtype { continue }
+                },
+                _ => continue,
+            }
+            for k in 0..keys.len() {
+                if net.dns.verify_rrsig(rrset.view_of(), section[s], keys[k], now_unix) {
+                    verified = true
+                    break
+                }
+            }
+            if verified { break }
+        }
+        if !verified { return false }
+        checked_count += 1
+    }
+
+    // Also reject orphan RRSIGs whose covered RRset is missing from `section`.
+    for s in 0..section.len() {
+        if section[s].rdata is .Rrsig { type_covered, .. } {
+            let has_covered: bool = for j in 0..section.len() {
+                if section[j].rtype == type_covered
+                    && section[j].rclass == section[s].rclass
+                    && net.dns.eq_domain_name(section[j].name, section[s].name)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_covered { return false }
+        }
+    }
+
+    checked_count > 0
+}
+
+priv fn fetch_dnskey_bundle(
+    zone: str,
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> (Vec<net.dns.Record>, Vec<net.dns.Record>) needs { net.dns.Dns } {
+    let opts: net.dns.QueryOptions = net.dns.QueryOptions {
+        server,
+        timeout_ms,
+        attempts: 2,
+        dnssec_ok: true,
+        recursion_desired: true,
+        tcp_fallback: true,
+    }
+    match try net.dns.Dns.query(opts, zone, .Dnskey) {
+        .Ok(km) => (collect_zone_dnskeys_in_msg(km, zone), collect_dnskey_rrsigs_in_msg(km, zone)),
+        .Err(_) => ([], []),
+    }
+}
+
+/// Evaluates cryptographic DNSSEC status (`"verified"`, `"bogus"`, `"unsigned"`, `"indeterminate"`)
+/// for `msg` answering `(qname, qtype)`.
+///
+/// When `allow_fetch` is `true`, missing `DNSKEY` / `DS` chain records are queried via `net.dns.Dns`
+/// (`net.dns.authenticate_zone` when trust anchors are supplied, or direct `DNSKEY` fetch for
+/// opportunistic RRset RRSIG validation when `--dnssec` is used without `--trust-anchor`).
+pub fn evaluate_dnssec_status(
+    msg: net.dns.Message,
+    qname: str,
+    qtype: net.dns.RecordType,
+    anchors: Vec<net.dns.TrustAnchor>,
+    server: Option<std.sys.SocketAddr>,
+    timeout_ms: u32,
+    now_unix: u32,
+) -> str needs { net.dns.Dns } {
+    let has_ans_sig: bool = has_rrsig_in_slice(msg.answers.view_of())
+    let has_auth_sig: bool = has_rrsig_in_slice(msg.authorities.view_of())
+
+    if !has_ans_sig && !has_auth_sig {
+        if !anchors.is_empty() {
+            if anchor_pins_exact_zone(anchors.view_of(), qname) {
+                return "bogus"
+            }
+            if server is .Some(srv) && anchor_covers_name(anchors.view_of(), qname) {
+                // If the zone is signed under a configured ancestor trust anchor, an unsigned
+                // response is a stripped-signature downgrade (`bogus`).
+                if (try net.dns.authenticate_zone(qname, anchors, srv, timeout_ms, now_unix)).is_ok() {
+                    return "bogus"
+                }
+            }
+        }
+        return "unsigned"
+    }
+
+    let .Some(signer) = first_signer_name(msg) else {
+        return "unsigned"
+    }
+
+    let msg_keys: Vec<net.dns.Record> = collect_zone_dnskeys_in_msg(msg, signer)
+    let msg_key_sigs: Vec<net.dns.Record> = collect_dnskey_rrsigs_in_msg(msg, signer)
+
+    let verified_keys: Vec<net.dns.Record> = []
+
+    if !anchors.is_empty() {
+        let all_keys: Vec<net.dns.Record> = msg_keys.clone()
+        let key_sigs: Vec<net.dns.Record> = msg_key_sigs.clone()
+        if all_keys.is_empty() && server is .Some(srv) && anchor_pins_exact_zone(anchors.view_of(), signer) {
+            let (fk, fs) = fetch_dnskey_bundle(signer, srv, timeout_ms)
+            all_keys = fk
+            key_sigs = fs
+        }
+        let (has_direct_anchor, direct_matched) = match_direct_anchors_for_zone(
+            anchors.view_of(),
+            signer,
+            all_keys.view_of(),
+        )
+        if has_direct_anchor {
+            if !direct_matched.is_empty() {
+                if all_keys.is_empty() && server is .Some(srv) {
+                    let (fk, fs) = fetch_dnskey_bundle(signer, srv, timeout_ms)
+                    all_keys = fk
+                    key_sigs = fs
+                }
+                verified_keys = expand_authenticated_dnskeys(direct_matched, all_keys, key_sigs, now_unix)
+            } else if all_keys.is_empty() && server is .None {
+                // Offline decode with DS trust anchor but no DNSKEY record in the packet.
+                return "indeterminate"
+            } else {
+                // Signer zone is directly pinned by `--trust-anchor` and no DNSKEY matched it.
+                return "bogus"
+            }
+        } else if server is .Some(srv) {
+            let auth_seeds: Vec<net.dns.Record> = match try net.dns.authenticate_zone(
+                signer,
+                anchors,
+                srv,
+                timeout_ms,
+                now_unix,
+            ) {
+                .Ok(ks) => ks,
+                .Err(_) => return "bogus",
+            }
+            let (fk, fs) = fetch_dnskey_bundle(signer, srv, timeout_ms)
+            let eff_keys: Vec<net.dns.Record> = if fk.is_empty() { msg_keys } else { fk }
+            let eff_sigs: Vec<net.dns.Record> = if fs.is_empty() { msg_key_sigs } else { fs }
+            verified_keys = expand_authenticated_dnskeys(auth_seeds, eff_keys, eff_sigs, now_unix)
+        } else {
+            return "bogus"
+        }
+    } else {
+        // Opportunistic RRSIG validation (--dnssec without --trust-anchor): use in-message
+        // DNSKEYs when present, otherwise query the signer's DNSKEY RRset in live mode.
+        let cand_keys: Vec<net.dns.Record> = msg_keys
+        let cand_sigs: Vec<net.dns.Record> = msg_key_sigs
+        if cand_keys.is_empty() {
+            if server is .Some(srv) {
+                let (fk, fs) = fetch_dnskey_bundle(signer, srv, timeout_ms)
+                cand_keys = fk
+                cand_sigs = fs
+            }
+        }
+        if cand_keys.is_empty() {
+            return "indeterminate"
+        }
+        // When the DNSKEY RRset carries an RRSIG(DNSKEY), require self-consistency (at least one
+        // DNSKEY in the zone must cryptographically verify RRSIG(DNSKEY)).
+        if !cand_sigs.is_empty() {
+            let self_ok: bool = false
+            for s in 0..cand_sigs.len() {
+                for k in 0..cand_keys.len() {
+                    if net.dns.verify_rrsig(cand_keys.view_of(), cand_sigs[s], cand_keys[k], now_unix) {
+                        self_ok = true
+                        break
+                    }
+                }
+                if self_ok { break }
+            }
+            if !self_ok { return "bogus" }
+        }
+        verified_keys = cand_keys
+    }
+
+    if verified_keys.is_empty() {
+        return "bogus"
+    }
+
+    if (msg.header.rcode is .NoError) && !msg.answers.is_empty() {
+        if verify_all_rrsets_in_section(msg.answers.view_of(), verified_keys.view_of(), now_unix) {
+            return "verified"
+        }
+        return "bogus"
+    }
+
+    if (msg.header.rcode is .NxDomain) || ((msg.header.rcode is .NoError) && msg.answers.is_empty()) {
+        if !net.dns.validate_denial(msg, qname, qtype) {
+            return "bogus"
+        }
+        if verify_all_rrsets_in_section(msg.authorities.view_of(), verified_keys.view_of(), now_unix) {
+            return "verified"
+        }
+        return "bogus"
+    }
+
+    "indeterminate"
+}

@@ -8,6 +8,8 @@ pub const EXIT_NETWORK: u8 = 3
 
 /// Default TCP port for RPKI-to-Router cache servers (Routinator / StayRTR / GoRTR).
 pub const PORT_RPKI_CACHE: u16 = 3323
+/// Default environment variable carrying RFC 2385 TCP-MD5 shared secret (`BGP_MD5_KEY`).
+pub const MD5_ENV_VAR: str = "BGP_MD5_KEY"
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Command { Bmp, Listen, Decode, Rpki, Help }
@@ -17,6 +19,23 @@ pub enum DecodeMode { Bgp, Bmp, Rtr }
 
 @derive(std.Eq, std.Show, Copy)
 pub enum OutputFormat { Text, Json }
+
+/// Source of the RFC 2385 TCP-MD5 shared secret for `bgpcli bmp` and `bgpcli listen`.
+@derive(std.Eq, std.Show)
+pub enum Md5KeySource {
+    Unset,
+    DefaultEnv,
+    EnvVar(str),
+    Inline(str),
+}
+
+/// One exact IP or CIDR peer rule for RFC 2385 `TCP_MD5SIG` / `TCP_MD5SIG_EXT`.
+@derive(std.Eq, std.Show)
+pub struct Md5Peer {
+    pub addr: std.sys.IpAddr,
+    pub prefix_len: u8 = 0u8,
+    pub label: str,
+}
 
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -55,6 +74,12 @@ pub struct CliConfig {
     pub rtr_version: u8 = net.bgp.RTR_VERSION_1,
     pub max_vrps: Option<u64> = .None,
     pub validations: Vec<RovQuery> = [],
+    pub md5_source: Md5KeySource = .Unset,
+    pub md5_peers: Vec<Md5Peer> = [],
+    pub gtsm: bool = false,
+    pub gtsm_hops: u8 = 1u8,
+    pub dscp: Option<u8> = .None,
+    pub bind_dev: Option<str> = .None,
     pub dry_run: bool = false,
     pub show_hex: bool = false,
     pub output_format: OutputFormat = .Text,
@@ -129,4 +154,27 @@ pub struct RpkiReport {
     pub error_report: Option<str> = .None,
     pub validations: Vec<RovResult> = [],
     pub vrps: Vec<VrpView> = [],
+}
+
+/// Structured `--dry-run` transport posture report for `bgpcli bmp` and `bgpcli listen`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenerDryRunReport {
+    pub command: str,
+    pub listen: str,
+    pub dry_run: bool = true,
+    @std.Json(omit_empty)
+    pub bind_dev: Option<str> = .None,
+    pub gtsm: bool = false,
+    @std.Json(omit_empty)
+    pub gtsm_hops: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub ip_ttl: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub ip_minttl: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub dscp: Option<u8> = .None,
+    pub tcp_md5: bool = false,
+    @std.Json(omit_empty)
+    pub md5_key_bytes: Option<u64> = .None,
+    pub md5_peers: Vec<str> = [],
 }

@@ -1,0 +1,10 @@
+Package {
+    name: "pcapcli"
+    entry: "pcapcli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Clock, .Process]
+    deps: [
+        Dep { name: "tool.pcapcli", source: .Path { path: "../../pkg/pcapcli" }, caps: [.Stdio, .Env, .Fs, .Clock, .Process], allow_ffi: true }
+        Dep { name: "net.pcap.io", source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/pcap/io" }, allow_ffi: true }
+    ]
+}

@@ -297,7 +297,7 @@ priv fn resolve_secret(config: CliConfig) -> str needs { std.sys.Env } fails { E
 
 priv fn resolve_password(source: PasswordSource) -> Option<str> needs { std.sys.Env } fails { Error } {
     match source {
-        .None => .None,
+        .Unset => .None,
         .Inline(p) => .Some(p.clone()),
         .EnvVar(name) => match std.sys.Env.var(name) {
             .Some(val) => .Some(val),

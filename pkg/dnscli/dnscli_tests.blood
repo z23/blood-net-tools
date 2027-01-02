@@ -724,3 +724,379 @@ test "dnscli rejects malformed server targets via cliutil" {
         }
     }
 }
+
+priv fn sign_ed25519_rrset(
+    rrset: [net.dns.Record],
+    signer_name: str,
+    labels: u8,
+    original_ttl: u32,
+    inception: u32,
+    expiration: u32,
+    key_tag: u16,
+    seed: [u8; 32],
+) -> net.dns.Record fails { net.dns.Error } {
+    let placeholder: net.dns.Record = net.dns.Record {
+        name: rrset[0].name.clone(),
+        rtype: .Rrsig,
+        ttl: original_ttl,
+        rdata: .Rrsig {
+            type_covered: rrset[0].rtype,
+            algorithm: net.dns.DNSSEC_ALG_ED25519,
+            labels,
+            original_ttl,
+            sig_expiration: expiration,
+            sig_inception: inception,
+            key_tag,
+            signer_name: signer_name.clone(),
+            signature: Vec.filled(64, 0u8),
+        },
+    }
+    let signed_data: Vec<u8> = net.dns.build_rrsig_signed_data(rrset, placeholder)?
+    let sig_arr: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, signed_data.view_of())
+    let sig_vec: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 { sig_vec.push(sig_arr[i]) }
+    net.dns.Record {
+        name: rrset[0].name.clone(),
+        rtype: .Rrsig,
+        ttl: original_ttl,
+        rdata: .Rrsig {
+            type_covered: rrset[0].rtype,
+            algorithm: net.dns.DNSSEC_ALG_ED25519,
+            labels,
+            original_ttl,
+            sig_expiration: expiration,
+            sig_inception: inception,
+            key_tag,
+            signer_name: signer_name.clone(),
+            signature: sig_vec,
+        },
+    }
+}
+
+test "dnscli --dnssec and --trust-anchor verify Ed25519 chain of trust and report verified, bogus, unsigned, indeterminate" {
+    let now_ts: u32 = 1_780_000_000u32
+    let inc_ts: u32 = 1_770_000_000u32
+    let exp_ts: u32 = 1_790_000_000u32
+
+    // Generate KSK (257) + ZSK (256) Ed25519 keypairs for `isp.example`
+    let ksk_seed: [u8; 32] = [0x11u8; 32]
+    let zsk_seed: [u8; 32] = [0x22u8; 32]
+    let ksk_pub_arr: [u8; 32] = std.crypto.ed25519_public(ksk_seed)
+    let zsk_pub_arr: [u8; 32] = std.crypto.ed25519_public(zsk_seed)
+    let ksk_pub: Vec<u8> = Vec.with_capacity(32)
+    let zsk_pub: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        ksk_pub.push(ksk_pub_arr[i])
+        zsk_pub.push(zsk_pub_arr[i])
+    }
+    let ksk_tag: u16 = net.dns.dnskey_key_tag(257u16, 3u8, net.dns.DNSSEC_ALG_ED25519, ksk_pub.view_of())
+    let zsk_tag: u16 = net.dns.dnskey_key_tag(256u16, 3u8, net.dns.DNSSEC_ALG_ED25519, zsk_pub.view_of())
+
+    let ksk_rec: net.dns.Record = net.dns.Record {
+        name: "isp.example",
+        rtype: .Dnskey,
+        ttl: 3600u32,
+        rdata: .Dnskey { flags: 257u16, protocol: 3u8, algorithm: net.dns.DNSSEC_ALG_ED25519, public_key: ksk_pub.clone() },
+    }
+    let zsk_rec: net.dns.Record = net.dns.Record {
+        name: "isp.example",
+        rtype: .Dnskey,
+        ttl: 3600u32,
+        rdata: .Dnskey { flags: 256u16, protocol: 3u8, algorithm: net.dns.DNSSEC_ALG_ED25519, public_key: zsk_pub.clone() },
+    }
+    let dnskey_rrset: Vec<net.dns.Record> = [ksk_rec.clone(), zsk_rec.clone()]
+    let dnskey_rrsig: net.dns.Record = sign_ed25519_rrset(
+        dnskey_rrset.view_of(),
+        "isp.example",
+        2u8,
+        3600u32,
+        inc_ts,
+        exp_ts,
+        ksk_tag,
+        ksk_seed,
+    )?
+
+    let ds_digest: Vec<u8> = net.dns.compute_ds_digest("isp.example", ksk_rec.rdata, net.dns.DS_DIGEST_SHA256)?
+    let ds_hex: str = hex_encode_upper(ds_digest.view_of())
+    let ds_anchor_spec: str = "isp.example DS ${ksk_tag} 15 2 ${ds_hex}"
+    let bad_ds_spec: str = "isp.example DS ${ksk_tag} 15 2 0000000000000000000000000000000000000000000000000000000000000000"
+
+    let a_rec: net.dns.Record = net.dns.Record {
+        name: "www.isp.example",
+        rtype: .A,
+        ttl: 300u32,
+        rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 42])),
+    }
+    let a_rrsig: net.dns.Record = sign_ed25519_rrset(
+        [a_rec.clone()],
+        "isp.example",
+        3u8,
+        300u32,
+        inc_ts,
+        exp_ts,
+        zsk_tag,
+        zsk_seed,
+    )?
+
+    let bad_sig_vec: Vec<u8> = match a_rrsig.rdata {
+        .Rrsig { signature, .. } => {
+            let v: Vec<u8> = signature.clone()
+            v[0] = v[0] ^ 0xffu8
+            v
+        },
+        _ => [],
+    }
+    let tampered_rec: net.dns.Record = net.dns.Record {
+        name: "bad.isp.example",
+        rtype: .A,
+        ttl: 300u32,
+        rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 99])),
+    }
+    let tampered_rrsig: net.dns.Record = net.dns.Record {
+        name: "bad.isp.example",
+        rtype: .Rrsig,
+        ttl: 300u32,
+        rdata: .Rrsig {
+            type_covered: .A,
+            algorithm: net.dns.DNSSEC_ALG_ED25519,
+            labels: 3u8,
+            original_ttl: 300u32,
+            sig_expiration: exp_ts,
+            sig_inception: inc_ts,
+            key_tag: zsk_tag,
+            signer_name: "isp.example",
+            signature: bad_sig_vec,
+        },
+    }
+
+    // Authenticated NXDOMAIN via signed SOA + NSEC covering `missing.isp.example`
+    let soa_rec: net.dns.Record = make_soa("isp.example", 2027010201u32)
+    let soa_rrsig: net.dns.Record = sign_ed25519_rrset(
+        [soa_rec.clone()],
+        "isp.example",
+        2u8,
+        3600u32,
+        inc_ts,
+        exp_ts,
+        zsk_tag,
+        zsk_seed,
+    )?
+    let nsec_rec: net.dns.Record = net.dns.Record {
+        name: "a.isp.example",
+        rtype: .Nsec,
+        ttl: 300u32,
+        rdata: .Nsec { next_domain: "www.isp.example", types: [.A, .Rrsig, .Nsec] },
+    }
+    let nsec_rrsig: net.dns.Record = sign_ed25519_rrset(
+        [nsec_rec.clone()],
+        "isp.example",
+        3u8,
+        300u32,
+        inc_ts,
+        exp_ts,
+        zsk_tag,
+        zsk_seed,
+    )?
+
+    // IANA root built-in anchor parser check
+    let root_anchors: Vec<net.dns.TrustAnchor> = parse_trust_anchor_spec("root")?
+    assert root_anchors.len() == 2
+
+    let rules: Vec<net.dns.MockRule> = [
+        net.dns.MockRule {
+            name: .Some("isp.example"),
+            qtype: .Some(.Dnskey),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 1u16, is_response: true, authoritative: true, authentic_data: true },
+                questions: [net.dns.Question { name: "isp.example", qtype: .Dnskey }],
+                answers: [ksk_rec.clone(), zsk_rec.clone(), dnskey_rrsig.clone()],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("isp.example"),
+            qtype: .Some(.Ds),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 2u16, is_response: true, authoritative: true, authentic_data: true },
+                questions: [net.dns.Question { name: "isp.example", qtype: .Ds }],
+                answers: [
+                    net.dns.Record {
+                        name: "isp.example",
+                        rtype: .Ds,
+                        ttl: 3600u32,
+                        rdata: .Ds {
+                            key_tag: ksk_tag,
+                            algorithm: net.dns.DNSSEC_ALG_ED25519,
+                            digest_type: net.dns.DS_DIGEST_SHA256,
+                            digest: ds_digest,
+                        },
+                    },
+                ],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("www.isp.example"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 3u16, is_response: true, authoritative: true, authentic_data: true },
+                questions: [net.dns.Question { name: "www.isp.example", qtype: .A }],
+                answers: [a_rec.clone(), a_rrsig.clone()],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("bad.isp.example"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 4u16, is_response: true, authoritative: true },
+                questions: [net.dns.Question { name: "bad.isp.example", qtype: .A }],
+                answers: [tampered_rec, tampered_rrsig],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("unsigned.example"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 5u16, is_response: true },
+                questions: [net.dns.Question { name: "unsigned.example", qtype: .A }],
+                answers: [
+                    net.dns.Record {
+                        name: "unsigned.example",
+                        rtype: .A,
+                        ttl: 300u32,
+                        rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 1])),
+                    },
+                ],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("orphan.example"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 6u16, is_response: true },
+                questions: [net.dns.Question { name: "orphan.example", qtype: .A }],
+                answers: [
+                    net.dns.Record {
+                        name: "orphan.example",
+                        rtype: .A,
+                        ttl: 300u32,
+                        rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 2])),
+                    },
+                    net.dns.Record {
+                        name: "orphan.example",
+                        rtype: .Rrsig,
+                        ttl: 300u32,
+                        rdata: .Rrsig {
+                            type_covered: .A,
+                            algorithm: net.dns.DNSSEC_ALG_ED25519,
+                            labels: 2u8,
+                            original_ttl: 300u32,
+                            sig_expiration: exp_ts,
+                            sig_inception: inc_ts,
+                            key_tag: 9999u16,
+                            signer_name: "nokeys.example",
+                            signature: Vec.filled(64, 0x42u8),
+                        },
+                    },
+                ],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("missing.isp.example"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 7u16, is_response: true, authoritative: true, rcode: .NxDomain },
+                questions: [net.dns.Question { name: "missing.isp.example", qtype: .A }],
+                authorities: [soa_rec, soa_rrsig, nsec_rec, nsec_rrsig],
+            },
+        },
+    ]
+
+    provide { std.sys.Host, net.dns.Dns.Mock(rules) } {
+        provide { std.sys.Stdio.Capture } {
+            // 1. Verified DS -> KSK -> ZSK -> A chain of trust (JSON & Text)
+            let rc1: u8 = run_cli([
+                "@192.0.2.53", "www.isp.example", "A",
+                "--trust-anchor", ds_anchor_spec.clone(),
+                "--dnssec-time", "${now_ts}",
+                "--json",
+            ])
+            assert rc1 == EXIT_OK
+            let rep1: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep1.ok && rep1.dnssec_status == .Some("verified")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc1_txt: u8 = run_cli([
+                "@192.0.2.53", "www.isp.example", "A",
+                "--dnssec", "--dnssec-time", "${now_ts}",
+            ])
+            assert rc1_txt == EXIT_OK
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("dnssec=verified")
+
+            // 2. Bogus on tampered RRSIG & on mismatched DS trust anchor (exits EXIT_RCODE)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_bad_sig: u8 = run_cli([
+                "@192.0.2.53", "bad.isp.example", "A",
+                "--trust-anchor", ds_anchor_spec.clone(),
+                "--dnssec-time", "${now_ts}",
+                "--json",
+            ])
+            assert rc_bad_sig == EXIT_RCODE
+            let rep_bad_sig: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert !rep_bad_sig.ok && rep_bad_sig.dnssec_status == .Some("bogus")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_bad_ds: u8 = run_cli([
+                "@192.0.2.53", "www.isp.example", "A",
+                "--trust-anchor", bad_ds_spec,
+                "--dnssec-time", "${now_ts}",
+            ])
+            assert rc_bad_ds == EXIT_RCODE
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("dnssec=bogus")
+
+            // 3. Unsigned response (no RRSIGs) -> dnssec_status = "unsigned"
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_uns: u8 = run_cli(["@192.0.2.53", "unsigned.example", "A", "--dnssec", "--json"])
+            assert rc_uns == EXIT_OK
+            let rep_uns: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_uns.ok && rep_uns.dnssec_status == .Some("unsigned")
+
+            // 4. Indeterminate when RRSIG is present but signer DNSKEY is unavailable (without trust anchor)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_ind: u8 = run_cli([
+                "@192.0.2.53", "orphan.example", "A",
+                "--dnssec", "--dnssec-time", "${now_ts}", "--json",
+            ])
+            assert rc_ind == EXIT_OK
+            let rep_ind: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_ind.ok && rep_ind.dnssec_status == .Some("indeterminate")
+
+            // 5. Authenticated NSEC denial of existence (NXDOMAIN + verified NSEC + SOA RRSIGs)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_nx: u8 = run_cli([
+                "@192.0.2.53", "missing.isp.example", "A",
+                "--trust-anchor", ds_anchor_spec,
+                "--dnssec-time", "${now_ts}", "--json",
+            ])
+            assert rc_nx == EXIT_RCODE
+            let rep_nx: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_nx.rcode == .Some("NXDOMAIN") && rep_nx.dnssec_status == .Some("verified")
+
+            // 6. Offline decode --dnssec with DNSKEY trust anchor verifies self-contained packet
+            std.sys.Stdio.Capture.clear_stdout()
+            let zsk_b64: str = std.enc.base64_str(zsk_pub.view_of(), .Standard)
+            let zsk_anchor_spec: str = "isp.example DNSKEY 256 3 15 ${zsk_b64}"
+            let off_wire: Vec<u8> = net.dns.encode_message(net.dns.Message {
+                header: net.dns.Header { id: 0x7777u16, is_response: true, authoritative: true },
+                questions: [net.dns.Question { name: "www.isp.example", qtype: .A }],
+                answers: [a_rec, a_rrsig],
+            })?
+            let rc_off: u8 = run_cli([
+                "decode", std.enc.hex_str(off_wire.view_of()),
+                "--trust-anchor", zsk_anchor_spec,
+                "--dnssec-time", "${now_ts}", "--json",
+            ])
+            assert rc_off == EXIT_OK
+            let rep_off: DnsReport = std.json.decode<DnsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rep_off.ok && rep_off.dnssec_status == .Some("verified")
+        }
+    }
+}

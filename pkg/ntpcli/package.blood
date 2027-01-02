@@ -1,0 +1,20 @@
+/// RFC 5905 NTPv4 / SNTP and RFC 8915 NTS-KE + AES-SIV-CMAC-256 time client & wire decoder (`ntpcli`).
+Package {
+    name: "tool.ntpcli"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock]
+    test_caps: [.Stdio, .Env, .Fs, .Net, .Random, .Clock, .Scheduler]
+    deps: [
+        Dep {
+            name: "net.ntp"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/ntp"
+            }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "cliutil", source: .Path { path: "../../pkg/cliutil" }, caps: [] }
+    ]
+}

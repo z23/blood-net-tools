@@ -1,0 +1,8 @@
+/// Standalone `twampcli` binary entrypoint (RFC 8762 STAMP & RFC 5357 TWAMP-Light).
+namespace twampcli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        tool.twampcli.run_cli(std.os.args())
+    }
+}

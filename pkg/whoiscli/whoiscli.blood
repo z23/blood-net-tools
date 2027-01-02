@@ -1,0 +1,665 @@
+/// RFC 3912 referral-chasing Port 43 WHOIS and RFC 9082/9083 HTTPS RDAP CLI (`whoiscli`).
+namespace tool.whoiscli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_NOT_FOUND: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+priv const FALLBACK_RDAP_URL: str = "https://rdap.org"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { Query, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Protocol { Whois, Rdap }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum QueryKindHint { Auto, Asn, Ip, Prefix, Domain, Entity, Nameserver }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Whois(net.whois.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command = .Query,
+    pub protocol: Protocol = .Whois,
+    pub target: str = "",
+    pub kind_hint: QueryKindHint = .Auto,
+    pub server_spec: str = net.whois.IANA_WHOIS,
+    pub port_override: Option<u16> = .None,
+    pub timeout_ms: u32 = net.whois.DEFAULT_TIMEOUT_MS,
+    pub max_referrals: u32 = net.whois.DEFAULT_MAX_REFERRALS,
+    pub follow_referrals: bool = true,
+    pub allow_private_referrals: bool = false,
+    pub allow_any_referral_port: bool = false,
+    pub rdap_base_url: str = FALLBACK_RDAP_URL,
+    pub allow_http_rdap: bool = false,
+    pub show_raw: bool = false,
+    pub dry_run: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct HopRow {
+    pub server: str,
+    pub port: u16,
+    pub bytes: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct EventRow {
+    pub action: str,
+    pub date: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct EntityRow {
+    pub handle: str,
+    pub roles: Vec<str>,
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WhoisReport {
+    pub protocol: str,
+    pub query: str,
+    pub target_kind: str,
+    pub endpoint: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub referral_scope: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub object_class: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub handle: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub org_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub registrar: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub country: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub net_range: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub autnum_range: Option<str> = .None,
+    pub cidrs: Vec<str> = [],
+    pub origin_as: Vec<str> = [],
+    pub routes: Vec<str> = [],
+    pub status: Vec<str> = [],
+    pub name_servers: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub creation_date: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub updated_date: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub expiry_date: Option<str> = .None,
+    pub events: Vec<EventRow> = [],
+    pub entities: Vec<EntityRow> = [],
+    pub hops: Vec<HopRow> = [],
+    @std.Json(omit_empty)
+    pub raw: Option<str> = .None,
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u32_flag(raw: str, flag: str) -> u32 fails { Error } {
+    let n: u64 = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+    if n > std.u32.MAX_U64 { fail .Usage("${flag} exceeds u32") }
+    n.to_u32()
+}
+
+priv fn parse_kind_hint(raw: str) -> QueryKindHint fails { Error } {
+    match raw.trim().lower() {
+        "auto" => .Auto,
+        "asn" | "autnum" => .Asn,
+        "ip" => .Ip,
+        "prefix" | "cidr" => .Prefix,
+        "domain" => .Domain,
+        "entity" | "handle" => .Entity,
+        "ns" | "nameserver" => .Nameserver,
+        _ => fail .Usage("unsupported --type '${raw}' (expected auto|asn|ip|prefix|domain|entity|nameserver)"),
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.is_empty() { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let config: CliConfig = CliConfig { command: .Query }
+    let i: u64 = match first {
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        "query" | "lookup" => 1u64,
+        "rdap" => {
+            config.protocol = .Rdap
+            1u64
+        },
+        _ => 0u64,
+    }
+
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "-s" || tok == "--server" {
+            config.server_spec = take_val(args, i, tok)?
+            i += 2
+        } else if tok == "--port" {
+            let p: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if p == 0u32 || p > 65535u32 { fail .Usage("--port must be 1..65535") }
+            config.port_override = .Some(p.to_u16())
+            i += 2
+        } else if tok == "--timeout" || tok == "--timeout-ms" {
+            let ms: u32 = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            if ms == 0u32 { fail .Usage("${tok} must be > 0") }
+            config.timeout_ms = ms
+            i += 2
+        } else if tok == "--max-referrals" {
+            config.max_referrals = parse_u32_flag(take_val(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--no-follow" || tok == "--direct" {
+            config.follow_referrals = false
+            i += 1
+        } else if tok == "--allow-private-referrals" {
+            config.allow_private_referrals = true
+            i += 1
+        } else if tok == "--allow-any-referral-port" {
+            config.allow_any_referral_port = true
+            i += 1
+        } else if tok == "--rdap" {
+            config.protocol = .Rdap
+            i += 1
+        } else if tok == "--rdap-url" {
+            config.rdap_base_url = take_val(args, i, tok)?
+            config.protocol = .Rdap
+            i += 2
+        } else if tok == "--allow-http" {
+            config.allow_http_rdap = true
+            i += 1
+        } else if tok == "-t" || tok == "--type" {
+            config.kind_hint = parse_kind_hint(take_val(args, i, tok)?)?
+            i += 2
+        } else if tok == "--raw" {
+            config.show_raw = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.dry_run = true
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'whoiscli --help' for usage)")
+        } else if config.target.is_empty() {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if config.target.trim().is_empty() {
+        fail .Usage("requires a target (<ASn | IPv4 | IPv6 | prefix | domain | handle>)")
+    }
+    config
+}
+
+priv fn parse_asn_token(raw: str, require_prefix: bool) -> Option<u32> {
+    let clean: str = raw.trim()
+    let body: str = if clean.len() > 2 && clean[0..2].clone().lower() == "as" {
+        clean[2..clean.len()].clone()
+    } else if !require_prefix {
+        clean
+    } else {
+        return .None
+    }
+    if body.is_empty() { return .None }
+    let n: u64 = match (try std.num.parse_u64(body)).ok() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n == 0u64 || n > std.u32.MAX_U64 { return .None }
+    .Some(n.to_u32())
+}
+
+/// Classifies `raw` into `(kind_label, normalized_whois_query, RdapQuery)`.
+pub fn classify_query(raw: str, hint: QueryKindHint) -> (str, str, net.whois.RdapQuery) fails { Error } {
+    let clean: str = raw.trim()
+    net.whois.validate_query(clean) catch { e => fail .Whois(e) }
+
+    match hint {
+        .Asn => {
+            let .Some(asn) = parse_asn_token(clean, false) else {
+                fail .Usage("invalid ASN '${raw}'")
+            }
+            return ("asn", "AS${asn}", .Autnum(asn))
+        },
+        .Ip => {
+            let ip: std.sys.IpAddr = std.sys.IpAddr.parse(clean) catch {
+                std.Malformed { .. } => fail .Usage("invalid IP address '${raw}'")
+            }
+            let canon: std.sys.IpAddr = net.prefix.canonicalize_ip(ip)
+            return ("ip", canon.text(), .Ip(canon))
+        },
+        .Prefix => {
+            if !clean.contains("/") {
+                fail .Usage("prefix '${raw}' must include '/<prefix-len>'")
+            }
+            let pfx: net.prefix.IpPrefix = net.prefix.IpPrefix.parse(clean) catch {
+                e => fail .Usage("${e}")
+            }
+            let canon: net.prefix.IpPrefix = net.prefix.canonicalize_prefix(pfx)
+            return ("prefix", "${canon}", .Prefix(canon))
+        },
+        .Domain => return ("domain", clean.clone(), .Domain(clean)),
+        .Nameserver => return ("nameserver", clean.clone(), .Nameserver(clean)),
+        .Entity => return ("entity", clean.clone(), .Entity(clean)),
+        .Auto => (),
+    }
+
+    if parse_asn_token(clean, true) is .Some(asn) {
+        return ("asn", "AS${asn}", .Autnum(asn))
+    }
+    if clean.contains("/") {
+        if (try net.prefix.IpPrefix.parse(clean)).ok() is .Some(pfx) {
+            let canon: net.prefix.IpPrefix = net.prefix.canonicalize_prefix(pfx)
+            return ("prefix", "${canon}", .Prefix(canon))
+        }
+    }
+    if (try std.sys.IpAddr.parse(clean)).ok() is .Some(ip) {
+        let canon: std.sys.IpAddr = net.prefix.canonicalize_ip(ip)
+        return ("ip", canon.text(), .Ip(canon))
+    }
+    if clean.contains(".") && !clean.contains(" ") {
+        return ("domain", clean.clone(), .Domain(clean))
+    }
+    ("entity", clean.clone(), .Entity(clean))
+}
+
+priv fn parse_whois_server(spec: str, port_override: Option<u16>) -> net.whois.Server fails { Error } {
+    let (host, port): (str, u16) = cliutil.split_host_port(spec, net.whois.DEFAULT_PORT, port_override) catch {
+        cliutil.TargetError.Usage(m) => fail .Usage(m),
+        cliutil.TargetError.Resolve { host: h, detail } => fail .Usage("resolve '${h}': ${detail}"),
+    }
+    let srv: net.whois.Server = net.whois.Server.with_port(host, port)
+    net.whois.validate_server(srv) catch { e => fail .Whois(e) }
+    srv
+}
+
+priv fn execute_whois(
+    config: CliConfig,
+    kind_label: str,
+    query_str: str,
+) -> WhoisReport needs { net.whois.Transport } fails { Error } {
+    let srv: net.whois.Server = parse_whois_server(config.server_spec, config.port_override)?
+    let scope_enum: net.whois.ReferralScope = if config.allow_private_referrals {
+        .AllowPrivate
+    } else {
+        .PublicOnly
+    }
+    let scope_label: str = if config.allow_private_referrals { "allow-private" } else { "public-only" }
+
+    if config.dry_run {
+        return WhoisReport {
+            protocol: "whois",
+            query: query_str.clone(),
+            target_kind: kind_label.clone(),
+            endpoint: srv.key(),
+            dry_run: true,
+            ok: true,
+            referral_scope: .Some(scope_label),
+        }
+    }
+
+    let wcfg: net.whois.Config = net.whois.Config {
+        default_server: srv.clone(),
+        timeout_ms: config.timeout_ms,
+        max_response_bytes: net.whois.DEFAULT_MAX_RESPONSE_BYTES,
+        max_referrals: config.max_referrals,
+        referrals: if config.follow_referrals { .Follow } else { .Direct },
+        referral_scope: scope_enum,
+        referral_ports: if config.allow_any_referral_port { .AnyPort } else { .StandardOnly },
+    }
+    let client: net.whois.Client = net.whois.Client.with_config(wcfg)
+    let resp: net.whois.Response = client.query_server(srv, query_str) catch { e => fail .Whois(e) }
+
+    let hop_rows: Vec<HopRow> = Vec.with_capacity(resp.hops.len())
+    for i in 0..resp.hops.len() {
+        let raw_b: [u8] = resp.hops[i].raw
+        hop_rows.push(HopRow {
+            server: resp.hops[i].server.host.clone(),
+            port: resp.hops[i].server.port,
+            bytes: raw_b.len(),
+        })
+    }
+
+    let origins: Vec<str> = []
+    for i in 0..resp.parsed.origin_as.len() { origins.push(resp.parsed.origin_as[i].clone()) }
+    for i in 0..resp.parsed.origins.len() {
+        let cand: str = resp.parsed.origins[i]
+        let dup: bool = for j in 0..origins.len() {
+            if origins[j] == cand { break true }
+        } else {
+            false
+        }
+        if !dup { origins.push(cand.clone()) }
+    }
+
+    WhoisReport {
+        protocol: "whois",
+        query: resp.query,
+        target_kind: kind_label.clone(),
+        endpoint: resp.server.key(),
+        dry_run: false,
+        ok: true,
+        referral_scope: .Some(scope_label),
+        name: resp.parsed.net_name,
+        org_name: resp.parsed.org_name,
+        registrar: resp.parsed.registrar,
+        country: resp.parsed.country,
+        net_range: resp.parsed.net_range,
+        cidrs: resp.parsed.cidrs,
+        origin_as: origins,
+        routes: resp.parsed.routes,
+        status: resp.parsed.domain_status,
+        name_servers: resp.parsed.name_servers,
+        creation_date: resp.parsed.creation_date,
+        updated_date: resp.parsed.updated_date,
+        expiry_date: resp.parsed.expiry_date,
+        hops: hop_rows,
+        raw: .Some(resp.raw),
+    }
+}
+
+priv fn execute_rdap(
+    config: CliConfig,
+    kind_label: str,
+    query_str: str,
+    rdap_q: net.whois.RdapQuery,
+) -> WhoisReport needs { http.Client, std.sys.Clock } fails { Error } {
+    let url: str = net.whois.build_rdap_url(config.rdap_base_url, rdap_q) catch { e => fail .Whois(e) }
+    if config.dry_run {
+        return WhoisReport {
+            protocol: "rdap",
+            query: query_str.clone(),
+            target_kind: kind_label.clone(),
+            endpoint: url,
+            dry_run: true,
+            ok: true,
+        }
+    }
+
+    let ms: u64 = config.timeout_ms.to_u64()
+    let rcfg: net.whois.RdapConfig = net.whois.RdapConfig {
+        timeout: http.ClientTimeout {
+            connect_ms: ms,
+            headers_ms: ms,
+            idle_ms: ms,
+            total_ms: ms,
+        },
+        scheme_policy: if config.allow_http_rdap { .AllowHttpFallback } else { .HttpsOnly },
+        default_base_url: .Some(config.rdap_base_url.clone()),
+        user_agent: .Some("blood-net-tools/0.6.0 (whoiscli)"),
+    }
+    let client: net.whois.RdapClient = net.whois.RdapClient.with_config(
+        net.whois.BootstrapTable.new(),
+        rcfg,
+    )
+    let obj: net.whois.RdapObject = client.fetch_url(url) catch { e => fail .Whois(e) }
+
+    let cidrs: Vec<str> = []
+    for i in 0..obj.cidrs.len() {
+        let c: str = obj.cidrs[i].to_cidr_str()
+        if !c.is_empty() { cidrs.push(c) }
+    }
+    let net_range: Option<str> = match (obj.start_address, obj.end_address) {
+        (.Some(sa), .Some(ea)) => .Some("${sa} - ${ea}"),
+        (.Some(sa), .None) => .Some(sa),
+        _ => .None,
+    }
+    let autnum_range: Option<str> = match (obj.start_autnum, obj.end_autnum) {
+        (.Some(s), .Some(e)) => if s == e { .Some("AS${s}") } else { .Some("AS${s}-AS${e}") },
+        (.Some(s), .None) => .Some("AS${s}"),
+        _ => .None,
+    }
+    let ns_list: Vec<str> = []
+    for i in 0..obj.nameservers.len() {
+        if obj.nameservers[i].ldh_name is .Some(n) {
+            ns_list.push(n.clone())
+        }
+    }
+    let events: Vec<EventRow> = Vec.with_capacity(obj.events.len())
+    for i in 0..obj.events.len() {
+        events.push(EventRow {
+            action: obj.events[i].event_action.clone(),
+            date: obj.events[i].event_date.clone(),
+        })
+    }
+    let entities: Vec<EntityRow> = []
+    let org_name: Option<str> = match obj.vcard {
+        .Some(vc) => match vc.org {
+            .Some(o) => .Some(o.clone()),
+            .None => match vc.fn_name {
+                .Some(f) => .Some(f.clone()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+    for i in 0..obj.entities.len() {
+        let ent: net.whois.RdapEntity = obj.entities[i]
+        let ent_name: Option<str> = match ent.vcard {
+            .Some(vc) => match vc.fn_name {
+                .Some(f) => .Some(f.clone()),
+                .None => match vc.org {
+                    .Some(o) => .Some(o.clone()),
+                    .None => .None,
+                },
+            },
+            .None => .None,
+        }
+        if org_name is .None && ent_name is .Some(en) {
+            org_name = .Some(en.clone())
+        }
+        let handle_owned: str = match ent.handle {
+            .Some(h) => h.clone(),
+            .None => "-",
+        }
+        let roles_owned: Vec<str> = Vec.with_capacity(ent.roles.len())
+        for r_idx in 0..ent.roles.len() {
+            roles_owned.push(ent.roles[r_idx].clone())
+        }
+        entities.push(EntityRow {
+            handle: handle_owned,
+            roles: roles_owned,
+            name: ent_name,
+        })
+    }
+
+    let eff_name: Option<str> = match obj.name {
+        .Some(n) => .Some(n.clone()),
+        .None => obj.ldh_name,
+    }
+    WhoisReport {
+        protocol: "rdap",
+        query: query_str.clone(),
+        target_kind: kind_label.clone(),
+        endpoint: url,
+        dry_run: false,
+        ok: true,
+        object_class: .Some(obj.object_class_name),
+        handle: obj.handle,
+        name: eff_name,
+        org_name,
+        country: obj.country,
+        net_range,
+        autnum_range,
+        cidrs,
+        status: obj.status,
+        name_servers: ns_list,
+        events,
+        entities,
+    }
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> WhoisReport needs { std.sys.Clock, net.whois.Transport, http.Client } fails { Error } {
+    let (kind_label, query_str, rdap_q) = classify_query(config.target, config.kind_hint)?
+    match config.protocol {
+        .Whois => execute_whois(config, kind_label, query_str)?,
+        .Rdap => execute_rdap(config, kind_label, query_str, rdap_q)?,
+    }
+}
+
+pub fn render_report(report: WhoisReport, fmt: OutputFormat, show_raw: bool) -> str {
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let txt: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+        return "${txt}\n"
+    }
+    let out: str = ""
+    if report.dry_run {
+        out.push("DRY-RUN ${report.protocol} ${report.target_kind} '${report.query}' -> ${report.endpoint} (not transmitted)\n")
+        if report.referral_scope is .Some(sc) {
+            out.push("  Referral-Scope: ${sc}\n")
+        }
+        return out
+    }
+    out.push("${report.protocol.upper()} ${report.target_kind} '${report.query}'  endpoint=${report.endpoint}\n")
+    if report.object_class is .Some(oc) { out.push("  Class:      ${oc}\n") }
+    if report.handle is .Some(h) { out.push("  Handle:     ${h}\n") }
+    if report.autnum_range is .Some(ar) { out.push("  ASN:        ${ar}\n") }
+    if report.name is .Some(n) { out.push("  Name:       ${n}\n") }
+    if report.org_name is .Some(o) { out.push("  Org:        ${o}\n") }
+    if report.registrar is .Some(r) { out.push("  Registrar:  ${r}\n") }
+    if report.country is .Some(c) { out.push("  Country:    ${c}\n") }
+    if report.net_range is .Some(nr) { out.push("  NetRange:   ${nr}\n") }
+    if !report.cidrs.is_empty() { out.push("  CIDRs:      ${std.text.join(report.cidrs, ", ")}\n") }
+    if !report.origin_as.is_empty() { out.push("  Origin-AS:  ${std.text.join(report.origin_as, ", ")}\n") }
+    if !report.routes.is_empty() { out.push("  Routes:     ${std.text.join(report.routes, ", ")}\n") }
+    if !report.status.is_empty() { out.push("  Status:     ${std.text.join(report.status, ", ")}\n") }
+    if !report.name_servers.is_empty() { out.push("  NS:         ${std.text.join(report.name_servers, ", ")}\n") }
+    if report.creation_date is .Some(cd) { out.push("  Created:    ${cd}\n") }
+    if report.updated_date is .Some(ud) { out.push("  Updated:    ${ud}\n") }
+    if report.expiry_date is .Some(ed) { out.push("  Expires:    ${ed}\n") }
+    for i in 0..report.events.len() {
+        out.push("  Event:      ${report.events[i].action} = ${report.events[i].date}\n")
+    }
+    for i in 0..report.entities.len() {
+        let ent: EntityRow = report.entities[i]
+        let nm: str = match ent.name { .Some(n) => " (${n})", .None => "" }
+        out.push("  Entity:     ${ent.handle}${nm} [${std.text.join(ent.roles, ",")}]\n")
+    }
+    if !report.hops.is_empty() {
+        let chain: Vec<str> = Vec.with_capacity(report.hops.len())
+        for i in 0..report.hops.len() {
+            chain.push("${report.hops[i].server}:${report.hops[i].port}(${report.hops[i].bytes}B)")
+        }
+        out.push("  Hops:       ${std.text.join(chain, " -> ")}\n")
+    }
+    if show_raw {
+        if report.raw is .Some(raw_txt) {
+            out.push("\n${raw_txt}")
+            if !raw_txt.ends_with("\n") { out.push("\n") }
+        }
+    }
+    out
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("whoiscli — Referral-chasing RFC 3912 Port 43 WHOIS & RFC 9083 HTTPS RDAP client\n\n")
+    out.push("USAGE:\n")
+    out.push("  whoiscli [query] <ASn|ip|prefix|domain|handle> [options...]\n")
+    out.push("  whoiscli rdap <ASn|ip|prefix|domain|handle> [--rdap-url <base>] [options...]\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -s, --server <host[:port]>     Starting Port 43 WHOIS server (default: whois.iana.org:43)\n")
+    out.push("  --port <1..65535>              Override WHOIS TCP port\n")
+    out.push("  --no-follow                    Do not chase WHOIS referral lines\n")
+    out.push("  --max-referrals <n>            Maximum referral hops to follow (default: 4)\n")
+    out.push("  --allow-private-referrals      Allow referrals to RFC 1918 / loopback / ULA IPs (default: public-only)\n")
+    out.push("  --allow-any-referral-port      Allow referrals to non-43 TCP ports\n")
+    out.push("  --rdap                         Query over RFC 9083 HTTPS RDAP instead of Port 43 WHOIS\n")
+    out.push("  --rdap-url <base>              RDAP server base URL (default: https://rdap.org, implies --rdap)\n")
+    out.push("  --allow-http                   Permit http:// RDAP URLs for local mirrors\n")
+    out.push("  -t, --type <auto|asn|ip|prefix|domain|entity|nameserver>\n")
+    out.push("  --timeout <ms>                 Cumulative timeout in milliseconds (default: 10000)\n")
+    out.push("  --raw                          Include full raw Port 43 WHOIS text in output\n")
+    out.push("  --dry-run / --json / -h, --help\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, net.whois.Transport, http.Client } {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: WhoisReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Whois(we) => {
+            if we.is_not_found() {
+                std.sys.Stdio.eprintln("RDAP not found (404): ${config.target}")
+                return EXIT_NOT_FOUND
+            }
+            if we is .InvalidQuery { .. } | .InvalidServer { .. } | .InvalidUrl { .. } {
+                std.sys.Stdio.eprintln("validation error: ${we}")
+                return EXIT_USAGE
+            }
+            std.sys.Stdio.eprintln("WHOIS/RDAP error: ${we}")
+            return EXIT_NETWORK
+        },
+    }
+    write_stdout(render_report(report, config.output_format, config.show_raw)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    EXIT_OK
+}
+
+/// Live entrypoint wiring `net.whois.Transport.Live`, `http.DnsLookup`, and `http.ClientFetch`.
+pub fn run_live(
+    args: Vec<str>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+} {
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { net.whois.Transport.Live, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        run_cli(args)
+    }
+}

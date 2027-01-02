@@ -1,0 +1,10 @@
+Package {
+    name: "pingcli"
+    entry: "pingcli.main"
+    src: "."
+    caps: [.Stdio, .Env, .Net, .Clock]
+    deps: [
+        Dep { name: "tool.pingcli", source: .Path { path: "../../pkg/pingcli" }, caps: [.Stdio, .Env, .Net, .Clock], allow_ffi: true }
+        Dep { name: "net.icmp", source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/icmp" }, allow_ffi: true }
+    ]
+}

@@ -12,6 +12,35 @@ priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
     }
 }
 
+/// Parses `--peer <ip-or-cidr>` for RFC 2385 `TCP_MD5SIG` (`prefix_len == 0`) or `TCP_MD5SIG_EXT`.
+pub fn parse_md5_peer(raw: str) -> Md5Peer fails { Error } {
+    let clean: str = raw.trim()
+    if clean.is_empty() {
+        fail .Usage("--peer requires an IPv4/IPv6 address or CIDR prefix")
+    }
+    if clean.contains("/") {
+        let pfx: net.bgp.Prefix = parse_prefix(clean)?
+        return match pfx {
+            .V4 { addr, len } => {
+                if len == 0u8 { fail .Usage("--peer CIDR prefix length must be 1..32") }
+                let plen: u8 = if len >= 32u8 { 0u8 } else { len }
+                let lbl: str = if plen == 0u8 { addr.text() } else { "${addr.text()}/${plen}" }
+                Md5Peer { addr: .V4(addr), prefix_len: plen, label: lbl }
+            },
+            .V6 { addr, len } => {
+                if len == 0u8 { fail .Usage("--peer CIDR prefix length must be 1..128") }
+                let plen: u8 = if len >= 128u8 { 0u8 } else { len }
+                let lbl: str = if plen == 0u8 { addr.text() } else { "${addr.text()}/${plen}" }
+                Md5Peer { addr: .V6(addr), prefix_len: plen, label: lbl }
+            },
+        }
+    }
+    let ip: std.sys.IpAddr = std.sys.IpAddr.parse(clean) catch {
+        std.Malformed { .. } => fail .Usage("invalid --peer IP/CIDR '${raw}'")
+    }
+    Md5Peer { addr: ip, prefix_len: 0u8, label: ip.text() }
+}
+
 pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if args.len() == 0 { return CliConfig { command: .Help } }
     let command: Command = match args[0].lower() {
@@ -86,6 +115,52 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
             config.validations.push(RovQuery { prefix: pfx, asn })
             i += 3
         }
+        else if tok == "--md5-key" {
+            let secret: str = take_val(args, i, tok)?
+            let sb: [u8] = secret
+            if sb.is_empty() || sb.len() > 80u64 {
+                fail .Usage("--md5-key must be 1..80 bytes (RFC 2385)")
+            }
+            config.md5_source = .Inline(secret)
+            i += 2
+        }
+        else if tok == "--md5-env" {
+            let env_var: str = take_val(args, i, tok)?.trim()
+            if env_var.is_empty() { fail .Usage("--md5-env must not be empty") }
+            config.md5_source = .EnvVar(env_var)
+            i += 2
+        }
+        else if tok == "--peer" {
+            let peer: Md5Peer = parse_md5_peer(take_val(args, i, tok)?)?
+            config.md5_peers.push(peer)
+            if config.md5_source is .Unset {
+                config.md5_source = .DefaultEnv
+            }
+            i += 2
+        }
+        else if tok == "--gtsm" {
+            config.gtsm = true
+            i += 1
+        }
+        else if tok == "--gtsm-hops" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n == 0u64 || n > 255u64 { fail .Usage("--gtsm-hops must be 1..255") }
+            config.gtsm = true
+            config.gtsm_hops = n.to_u8()
+            i += 2
+        }
+        else if tok == "--dscp" {
+            let n: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if n > 63u64 { fail .Usage("--dscp must be 0..63") }
+            config.dscp = .Some(n.to_u8())
+            i += 2
+        }
+        else if tok == "--bind-dev" {
+            let dev: str = take_val(args, i, tok)?.trim()
+            if dev.is_empty() { fail .Usage("--bind-dev must not be empty") }
+            config.bind_dev = .Some(dev)
+            i += 2
+        }
         else if tok == "--dry-run" { config.dry_run = true; i += 1 }
         else if tok == "--hex" { config.show_hex = true; i += 1 }
         else if tok == "--json" { config.output_format = .Json; i += 1 }
@@ -100,7 +175,171 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
     if command is .Rpki && config.target.len() == 0 {
         fail .Usage("rpki requires a cache server <host[:3323]>")
     }
+    if !(config.md5_source is .Unset) && config.md5_peers.is_empty() {
+        fail .Usage("TCP-MD5 (--md5-key / --md5-env) requires at least one --peer <ip-or-cidr>")
+    }
     config
+}
+
+pub fn gtsm_min_ttl(hops: u8) -> u8 {
+    let h: u16 = if hops == 0u8 { 1u16 } else { hops.to_u16() }
+    (256u16 - h).to_u8()
+}
+
+pub fn resolve_md5_secret(config: CliConfig) -> Option<str> needs { std.sys.Env } fails { Error } {
+    let secret: str = match config.md5_source {
+        .Unset => return .None,
+        .Inline(raw) => raw.clone(),
+        .EnvVar(var) => match std.sys.Env.var(var) {
+            .Some(v) => v,
+            .None => fail .Usage("TCP-MD5 environment variable '${var}' is unset"),
+        },
+        .DefaultEnv => match std.sys.Env.var(MD5_ENV_VAR) {
+            .Some(v) => v,
+            .None => fail .Usage("TCP-MD5 environment variable '${MD5_ENV_VAR}' is unset (pass --md5-key or --md5-env)"),
+        },
+    }
+    let sb: [u8] = secret
+    if sb.is_empty() || sb.len() > 80u64 {
+        fail .Usage("TCP-MD5 secret must be 1..80 bytes (RFC 2385)")
+    }
+    .Some(secret)
+}
+
+priv fn adapt_md5_peer_for_listener(
+    so_fam: net.sockopt.Family,
+    peer: Md5Peer,
+) -> (std.sys.IpAddr, u8) fails { Error } {
+    match (so_fam, peer.addr) {
+        (.V4, .V4(_)) => (peer.addr, peer.prefix_len),
+        (.V4, .V6(_)) => fail .Usage("IPv6 --peer '${peer.label}' requires an IPv6 --listen address (e.g. [::]:179)"),
+        (.V6, .V6(_)) => (peer.addr, peer.prefix_len),
+        (.V6, .V4(v4)) => {
+            let o: [u8; 4] = v4.octets()
+            let mapped: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+                0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0xffu8, 0xffu8,
+                o[0], o[1], o[2], o[3],
+            ])
+            let plen: u8 = if peer.prefix_len == 0u8 || peer.prefix_len >= 32u8 {
+                0u8
+            } else {
+                96u8 + peer.prefix_len
+            }
+            (.V6(mapped), plen)
+        },
+    }
+}
+
+pub fn build_listener_dry_run_report(
+    config: CliConfig,
+    bind: std.sys.SocketAddr,
+    md5_secret: Option<str>,
+) -> ListenerDryRunReport fails { Error } {
+    let so_fam: net.sockopt.Family = match bind.ip() {
+        .V4(_) => .V4,
+        .V6(_) => .V6,
+    }
+    let peer_labels: Vec<str> = Vec.with_capacity(config.md5_peers.len())
+    for i in 0..config.md5_peers.len() {
+        let _ = adapt_md5_peer_for_listener(so_fam, config.md5_peers[i])?
+        peer_labels.push(config.md5_peers[i].label.clone())
+    }
+    let key_len: Option<u64> = match md5_secret {
+        .Some(s) => {
+            let b: [u8] = s
+            .Some(b.len())
+        },
+        .None => .None,
+    }
+    ListenerDryRunReport {
+        command: if config.command is .Bmp { "bmp" } else { "listen" },
+        listen: bind.text(),
+        dry_run: true,
+        bind_dev: config.bind_dev.clone(),
+        gtsm: config.gtsm,
+        gtsm_hops: if config.gtsm { .Some(config.gtsm_hops) } else { .None },
+        ip_ttl: if config.gtsm { .Some(255u8) } else { .None },
+        ip_minttl: if config.gtsm { .Some(gtsm_min_ttl(config.gtsm_hops)) } else { .None },
+        dscp: config.dscp,
+        tcp_md5: md5_secret.is_some(),
+        md5_key_bytes: key_len,
+        md5_peers: peer_labels,
+    }
+}
+
+/// Opens a raw TCP stream socket, applies `SO_REUSEADDR`, `SO_BINDTODEVICE`, RFC 2385
+/// `TCP_MD5SIG`/`TCP_MD5SIG_EXT`, RFC 5082 GTSM (`IP_MINTTL` + `IP_TTL=255` + `RECVTTL`),
+/// and 6-bit `DSCP` strictly BEFORE `bind()` and `listen()`.
+pub fn open_hardened_listener(
+    bind: std.sys.SocketAddr,
+    config: CliConfig,
+    md5_secret: Option<str>,
+) -> std.os.Fd needs { std.sys.Net, std.os.Libc, net.sockopt.Sys } fails { Error } {
+    let (ip_fam, so_fam): (std.sys.IpFamily, net.sockopt.Family) = match bind.ip() {
+        .V4(_) => (.V4, .V4),
+        .V6(_) => (.V6, .V6),
+    }
+    let prepared_peers: Vec<(std.sys.IpAddr, u8)> = Vec.with_capacity(config.md5_peers.len())
+    for i in 0..config.md5_peers.len() {
+        prepared_peers.push(adapt_md5_peer_for_listener(so_fam, config.md5_peers[i])?)
+    }
+
+    let fd: std.os.Fd = std.sys.Net.socket(ip_fam, .Stream) catch {
+        e => fail .Io("socket(${bind.text()}): ${e}")
+    }
+    if (try net.sockopt.set_reuse_addr(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io("SO_REUSEADDR: ${e}")
+    }
+    if config.bind_dev is .Some(iface) {
+        if (try net.sockopt.set_bind_device(fd, so_fam, iface)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io("SO_BINDTODEVICE('${iface}'): ${e}")
+        }
+    }
+    if md5_secret is .Some(secret) {
+        let key_bytes: [u8] = secret
+        for i in 0..prepared_peers.len() {
+            let (target_ip, plen): (std.sys.IpAddr, u8) = prepared_peers[i]
+            if (try net.sockopt.set_tcp_md5sig(fd, target_ip, plen, key_bytes)) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io("TCP_MD5SIG(${config.md5_peers[i].label}): ${e}")
+            }
+        }
+    }
+    if config.gtsm {
+        let min_ttl: u8 = gtsm_min_ttl(config.gtsm_hops)
+        if (try net.sockopt.set_min_ttl(fd, so_fam, min_ttl)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io("GTSM set_min_ttl(${min_ttl}): ${e}")
+        }
+        if (try net.sockopt.set_ttl(fd, so_fam, 255u8)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io("GTSM set_ttl(255): ${e}")
+        }
+        if (try net.sockopt.set_recv_ttl(fd, so_fam, true)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io("GTSM set_recv_ttl: ${e}")
+        }
+    }
+    if config.dscp is .Some(d) {
+        if (try net.sockopt.set_dscp(fd, so_fam, d)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io("set_dscp(${d}): ${e}")
+        }
+    }
+    if (try std.sys.Net.bind(fd, bind)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io("bind(${bind.text()}): ${e}")
+    }
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    if (try std.os.Libc.listen(raw_fd, 128i32)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io("listen(${bind.text()}): errno ${e}")
+    }
+    fd
 }
 
 priv fn parse_bind_addr(raw: str, default_port: u16, port_override: Option<u16>) -> std.sys.SocketAddr fails { Error } {
@@ -338,7 +577,16 @@ priv fn run_decode(config: CliConfig) -> u8 needs { std.sys.Stdio } {
 
 pub fn run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.os.Libc,
+    net.sockopt.Sys,
+} {
     let config: CliConfig = parse_args(args) catch {
         e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
     }
@@ -366,8 +614,22 @@ pub fn run_cli(
     let bind: std.sys.SocketAddr = parse_bind_addr(config.bind_addr, default_port, config.port_override) catch {
         e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
     }
-    let listener: std.os.Fd = std.sys.Net.listen(bind, std.sys.ListenOptions {}) catch {
-        e => { std.sys.Stdio.eprintln("listen ${bind.text()} failed: ${e}"); return EXIT_NETWORK }
+    let md5_secret: Option<str> = resolve_md5_secret(config) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.dry_run {
+        let dry_rep: ListenerDryRunReport = build_listener_dry_run_report(config, bind, md5_secret) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+        }
+        write_stdout(render_listener_dry_run(dry_rep, config.output_format)) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+        }
+        return EXIT_OK
+    }
+
+    let listener: std.os.Fd = open_hardened_listener(bind, config, md5_secret) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        e => { std.sys.Stdio.eprintln("listen ${bind.text()} failed: ${e}"); return EXIT_NETWORK },
     }
     defer std.sys.Net.close_quiet(move listener)
 

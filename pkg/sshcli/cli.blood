@@ -244,7 +244,7 @@ priv fn load_commands(config: CliConfig) -> Vec<str> needs { std.sys.Fs, std.sys
     let out: Vec<str> = []
     for i in 0..config.commands.len() { out.push(config.commands[i].clone()) }
     match config.cmd_input {
-        .None => (),
+        .Absent => (),
         .File(path) => {
             let text: str = std.sys.Fs.read_text(path) catch {
                 std.sys.IoError { kind, path: ep } => fail .Io("failed to read '${ep}': ${kind}"),

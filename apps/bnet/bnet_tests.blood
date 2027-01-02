@@ -1,24 +1,42 @@
 /// Dispatch, alias, catalog, help, and end-to-end subcommand tests for unified `bnet`.
 namespace bnet
 
-test "bnet prints help, version, and JSON tool catalog covering all 15 tools" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.Disabled, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+test "bnet prints help, version, and JSON tool catalog covering all 20 tools" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        tls.Disabled,
+        tool.taccli.TacacsSession.Live,
+        net.netlink.Sys,
+        net.netlink.Netlink.Live,
+        net.sockopt.Sys,
+        net.icmp.Sys,
+        net.icmp.Icmp.Live,
+        net.pcap.io.Sys,
+        net.pcap.io.Capture.Live,
+    } {
         provide { std.sys.Stdio.Capture } {
             assert run_cli(["--help"]) == EXIT_OK
             let help_txt: str = std.sys.Stdio.Capture.stdout_text()?
-            assert help_txt.contains("bnet 0.5.1")
+            assert help_txt.contains("bnet 0.6.0")
             assert help_txt.contains("AAA & ACCESS:")
+            assert help_txt.contains("ACTIVE PROBING, SLA & PACKET CAPTURE:")
             assert help_txt.contains("rpki")
+            assert help_txt.contains("rdap")
+            assert help_txt.contains("trace")
 
             std.sys.Stdio.Capture.clear_stdout()
             assert run_cli(["version"]) == EXIT_OK
-            assert std.sys.Stdio.Capture.stdout_text()?.contains("15 tools")
+            let ver_txt: str = std.sys.Stdio.Capture.stdout_text()?
+            assert ver_txt.contains("blood-net v0.9.5")
+            assert ver_txt.contains("20 tools")
 
             std.sys.Stdio.Capture.clear_stdout()
             assert run_cli(["list", "--json"]) == EXIT_OK
             let list_json: str = std.sys.Stdio.Capture.stdout_text()?
             let tools: Vec<ToolInfo> = std.json.decode<Vec<ToolInfo>>(list_json)?
-            assert tools.len() == 15
+            assert tools.len() == 20
 
             std.sys.Stdio.Capture.clear_stdout()
             assert run_cli(["nope"]) == EXIT_USAGE
@@ -26,81 +44,123 @@ test "bnet prints help, version, and JSON tool catalog covering all 15 tools" {
     }
 }
 
-test "bnet dispatches across all 15 protocol tools, aliases, and shortcut subcommands" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.Disabled, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+test "bnet dispatches across all 20 protocol tools, aliases, and shortcut subcommands" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        tls.Disabled,
+        tool.taccli.TacacsSession.Live,
+        net.netlink.Sys,
+        net.netlink.Netlink.Live,
+        net.sockopt.Sys,
+        net.icmp.Sys,
+        net.icmp.Icmp.Live,
+        net.pcap.io.Sys,
+        net.pcap.io.Capture.Live,
+    } {
         provide { std.sys.Stdio.Capture } {
-        // AAA & Access
-        assert run_cli(["rad", "coa", "198.51.100.1:1700", "--session-id", "00001234", "--preset", "asr9k-logoff", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("CoA-Request")
+            // AAA & Access
+            assert run_cli(["rad", "coa", "198.51.100.1:1700", "--session-id", "00001234", "--preset", "asr9k-logoff", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("CoA-Request")
 
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["dhcp", "bulk-lq", "192.0.2.50", "--remote-id", "bng01", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("DHCPBULKLEASEQUERY")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["tac", "author", "192.0.2.49", "-u", "ops", "--cmd", "show bgp summary", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("Author-REQUEST")
-
-        // Device Management
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["ssh", "run", "198.51.100.1", "--platform", "asr9k", "-u", "ops", "--no-password", "--dry-run", "show version"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("cisco_iosxr")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["nc", "get-data", "198.51.100.1", "-u", "ops", "--datastore", "operational", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("ds:operational")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["rc", "get", "https://198.51.100.1", "ietf-interfaces:interfaces", "--datastore", "operational", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("/ds/ietf-datastores:operational")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["gnmi", "get", "198.51.100.1:57400", "/interfaces/interface[name=Eth0]/state", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN get")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["snmp", "get", "198.51.100.1", "sysDescr.0", "-v", "3", "-u", "ops", "-l", "noauth", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("SNMPv3")
-
-        // Routing & Core (including top-level `rpki` and `sbfd` shortcuts!)
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["dns", "@1.1.1.1", "example.com", "HTTPS", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("example.com HTTPS")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["rpki", "198.51.100.10:3323", "--dry-run", "--hex"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("0102000000000008")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["bgp", "decode", "--bgp", "ffffffffffffffffffffffffffffffff001304"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("[bgp:KEEPALIVE]")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["sbfd", "198.51.100.1", "--remote-disc", "1001", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("bfd sbfd")
-
-        // Telemetry, Logging & Linux Netlink (plus aliases & `bnet help <tool>`)
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["ipfix", "fields", "nat"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("postNATSourceIPv4Address")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["sflow", "decode", "0000000500000001c00002010000000000000001000003e800000000"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("sflow-v5 agent=192.0.2.1")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["log", "send", "192.0.2.10:514", "hello", "--tcp", "--dry-run"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("[tcp/octet]")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_cli(["help", "nl"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("NETLINK_ROUTE")
-
-        if std.os.target() is .Linux {
             std.sys.Stdio.Capture.clear_stdout()
-            assert run_cli(["nl", "route", "127.0.0.1"]) == 0
-            assert std.sys.Stdio.Capture.stdout_text()?.contains("dev lo")
-        }
+            assert run_cli(["dhcp", "bulk-lq", "192.0.2.50", "--remote-id", "bng01", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DHCPBULKLEASEQUERY")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["tac", "author", "192.0.2.49", "-u", "ops", "--cmd", "show bgp summary", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Author-REQUEST")
+
+            // Device Management
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["ssh", "run", "198.51.100.1", "--platform", "asr9k", "-u", "ops", "--no-password", "--dry-run", "show version"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("cisco_iosxr")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["nc", "get-data", "198.51.100.1", "-u", "ops", "--datastore", "operational", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("ds:operational")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["rc", "get", "https://198.51.100.1", "ietf-interfaces:interfaces", "--datastore", "operational", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("/ds/ietf-datastores:operational")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["gnmi", "get", "198.51.100.1:57400", "/interfaces/interface[name=Eth0]/state", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN get")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["snmp", "get", "198.51.100.1", "sysDescr.0", "-v", "3", "-u", "ops", "-l", "noauth", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("SNMPv3")
+
+            // Routing & Core (including `rpki`, `sbfd`, `whois`/`rdap`, `ntp`)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["dns", "@1.1.1.1", "example.com", "HTTPS", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("example.com HTTPS")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["rpki", "198.51.100.10:3323", "--dry-run", "--hex"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("0102000000000008")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["bgp", "listen", "--gtsm", "--gtsm-hops", "2", "--dscp", "48", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("IP_MINTTL=254")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["sbfd", "198.51.100.1", "--remote-disc", "1001", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("bfd sbfd")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["whois", "AS13335", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN whois asn 'AS13335'")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["rdap", "AS13335", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("https://rdap.org/autnum/13335")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["ntp", "time.cloudflare.com", "--nts", "--dry-run", "--hex"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("time.cloudflare.com:4460")
+
+            // Active Probing, SLA & Packet Capture (`ping`, `trace`, `twamp`/`stamp`, `pcap`)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["ping", "198.51.100.1", "--size", "16", "--dry-run", "--hex"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Wire-Hex:")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["trace", "2001:db8::1", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN pingcli trace")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["stamp", "probe", "198.51.100.10", "--pad", "16", "--dry-run", "--hex"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN twampcli probe")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["pcap", "capture", "--iface", "eth0", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("DRY-RUN pcapcli capture")
+
+            // Telemetry, Logging & Linux Netlink
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["ipfix", "fields", "nat"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("postNATSourceIPv4Address")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["sflow", "decode", "0000000500000001c00002010000000000000001000003e800000000"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("sflow-v5 agent=192.0.2.1")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["log", "send", "192.0.2.10:514", "hello", "--tcp", "--dry-run"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[tcp/octet]")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli(["help", "nl"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("NETLINK_ROUTE")
+
+            if std.os.target() is .Linux {
+                std.sys.Stdio.Capture.clear_stdout()
+                assert run_cli(["nl", "route", "127.0.0.1"]) == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("dev lo")
+            }
         }
     }
 }
@@ -111,7 +171,20 @@ test "every tool_catalog command and alias appears in render_help and dispatches
     let seen_cmds: Vec<str> = []
     let seen_bins: Vec<str> = []
 
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, tls.Disabled, tool.taccli.TacacsSession.Live, net.netlink.Sys, net.netlink.Netlink.Live } {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        tls.Disabled,
+        tool.taccli.TacacsSession.Live,
+        net.netlink.Sys,
+        net.netlink.Netlink.Live,
+        net.sockopt.Sys,
+        net.icmp.Sys,
+        net.icmp.Icmp.Live,
+        net.pcap.io.Sys,
+        net.pcap.io.Capture.Live,
+    } {
         provide { std.sys.Stdio.Capture } {
             for i in 0..tools.len() {
                 let t: ToolInfo = tools[i]

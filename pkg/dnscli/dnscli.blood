@@ -7,10 +7,10 @@ pub const EXIT_USAGE: u8 = 1
 pub const EXIT_RCODE: u8 = 2
 pub const EXIT_NETWORK: u8 = 3
 
-pub const DEFAULT_RESOLV_CONF: str = "/etc/resolv.conf"
-pub const DEFAULT_FALLBACK_SERVER: str = "1.1.1.1"
-pub const DEFAULT_TSIG_ENV: str = "DNS_TSIG_KEY"
-pub const DEFAULT_TSIG_FUDGE: u16 = 300
+priv const DEFAULT_RESOLV_CONF: str = "/etc/resolv.conf"
+priv const DEFAULT_FALLBACK_SERVER: str = "1.1.1.1"
+priv const DEFAULT_TSIG_ENV: str = "DNS_TSIG_KEY"
+priv const DEFAULT_TSIG_FUDGE: u16 = 300
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Command { Query, Ptr, Axfr, Ixfr, Decode, Help }
@@ -51,6 +51,8 @@ pub struct CliConfig {
     pub attempts: u8 = 2,
     pub edns_udp_size: u16 = net.dns.DEFAULT_EDNS_UDP_SIZE,
     pub dnssec_ok: bool = false,
+    pub trust_anchors: Vec<net.dns.TrustAnchor> = [],
+    pub dnssec_now_override: Option<u32> = .None,
     pub recursion_desired: bool = true,
     pub tcp_fallback: bool = true,
     pub force_tcp: bool = false,
@@ -90,6 +92,8 @@ pub struct DnsReport {
     pub tsig_verified: Option<bool> = .None,
     @std.Json(omit_empty)
     pub tsig_error: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub dnssec_status: Option<str> = .None,
     pub answers: Vec<RecordRow> = [],
     pub authorities: Vec<RecordRow> = [],
     pub additionals: Vec<RecordRow> = [],
@@ -239,6 +243,14 @@ pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
         } else if tok == "--dnssec" {
             config.dnssec_ok = true
             i += 1
+        } else if tok == "--trust-anchor" {
+            let anchors: Vec<net.dns.TrustAnchor> = parse_trust_anchor_spec(take_val(args, i, tok)?)?
+            for a in anchors { config.trust_anchors.push(a.clone()) }
+            config.dnssec_ok = true
+            i += 2
+        } else if tok == "--dnssec-time" {
+            config.dnssec_now_override = .Some(parse_u32_flag(take_val(args, i, tok)?, tok)?)
+            i += 2
         } else if tok == "--edns" {
             config.edns_udp_size = parse_u16_flag(take_val(args, i, tok)?, tok)?
             i += 2
@@ -360,14 +372,22 @@ priv fn resolve_target_server(
     resolve_default_server(config.resolv_conf, config.port_override)?
 }
 
+priv fn effective_dnssec_now(config: CliConfig) -> u32 needs { std.sys.Clock } {
+    match config.dnssec_now_override {
+        .Some(ts) => ts,
+        .None => (now_unix_secs() & 0xffff_ffffu64).to_u32(),
+    }
+}
+
 priv fn execute_decode(
     config: CliConfig,
     tsig_opt: Option<net.dns.TsigKey>,
-) -> DnsReport needs { std.sys.Clock } fails { Error } {
+) -> DnsReport needs { std.sys.Clock, net.dns.Dns } fails { Error } {
     let raw: Vec<u8> = hex_decode(config.decode_hex)?
     let msg: net.dns.Message = net.dns.decode_message(raw.view_of()) catch { e => fail .Dns(e) }
     let qn: str = if msg.questions.len() > 0 { msg.questions[0].name.clone() } else { "" }
-    let qt: str = if msg.questions.len() > 0 { rtype_label(msg.questions[0].qtype) } else { "-" }
+    let qt_enum: net.dns.RecordType = if msg.questions.len() > 0 { msg.questions[0].qtype } else { .A }
+    let qt: str = if msg.questions.len() > 0 { rtype_label(qt_enum) } else { "-" }
 
     let tsig_verified: Option<bool> = .None
     let tsig_error: Option<str> = .None
@@ -380,7 +400,29 @@ priv fn execute_decode(
             },
         }
     }
-    let ok: bool = (msg.header.rcode is .NoError) && (tsig_verified != .Some(false))
+    let dnssec_status: Option<str> = if config.dnssec_ok {
+        let eval_name: str = if !qn.is_empty() {
+            qn.clone()
+        } else if msg.answers.len() > 0 {
+            msg.answers[0].name.clone()
+        } else {
+            "."
+        }
+        .Some(evaluate_dnssec_status(
+            msg,
+            eval_name,
+            qt_enum,
+            config.trust_anchors,
+            .None,
+            config.timeout_ms,
+            effective_dnssec_now(config),
+        ))
+    } else {
+        .None
+    }
+    let ok: bool = (msg.header.rcode is .NoError)
+        && (tsig_verified != .Some(false))
+        && (dnssec_status != .Some("bogus"))
     DnsReport {
         command: "decode",
         server: "offline",
@@ -392,6 +434,7 @@ priv fn execute_decode(
         flags: .Some(format_flags(msg.header)),
         tsig_verified,
         tsig_error,
+        dnssec_status,
         answers: format_records(msg.answers),
         authorities: format_records(msg.authorities),
         additionals: format_records(msg.additionals),
@@ -567,7 +610,22 @@ pub fn execute(
         let qmsg: net.dns.Message = net.dns.build_query(txid, config.qname, config.qtype, flags)
         let res: TsigQueryResult = exchange_tsig_query(opts, qmsg, key, config.tsig_fudge)?
         let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
-        let ok: bool = res.verified && (res.msg.header.rcode is .NoError)
+        let dnssec_status: Option<str> = if config.dnssec_ok && res.verified {
+            .Some(evaluate_dnssec_status(
+                res.msg,
+                config.qname,
+                config.qtype,
+                config.trust_anchors,
+                .Some(srv_addr),
+                config.timeout_ms,
+                effective_dnssec_now(config),
+            ))
+        } else {
+            .None
+        }
+        let ok: bool = res.verified
+            && (res.msg.header.rcode is .NoError)
+            && (dnssec_status != .Some("bogus"))
         let answers: Vec<RecordRow> = if res.verified { format_records(res.msg.answers) } else { [] }
         let authorities: Vec<RecordRow> = if res.verified { format_records(res.msg.authorities) } else { [] }
         return DnsReport {
@@ -582,6 +640,7 @@ pub fn execute(
             rtt_us: .Some(rtt_us),
             tsig_verified: .Some(res.verified),
             tsig_error: res.error,
+            dnssec_status,
             answers,
             authorities,
             additionals: format_records(res.msg.additionals),
@@ -592,6 +651,19 @@ pub fn execute(
 
     let resp: net.dns.Message = net.dns.Dns.query(opts, config.qname, config.qtype) catch { e => fail .Dns(e) }
     let rtt_us: u64 = (std.sys.Clock.now() - t0) / 1000u64
+    let dnssec_status: Option<str> = if config.dnssec_ok {
+        .Some(evaluate_dnssec_status(
+            resp,
+            config.qname,
+            config.qtype,
+            config.trust_anchors,
+            .Some(srv_addr),
+            config.timeout_ms,
+            effective_dnssec_now(config),
+        ))
+    } else {
+        .None
+    }
     let resp_hex: Option<str> = if config.show_hex {
         match (try net.dns.encode_message(resp)).ok() {
             .Some(w) => .Some(std.enc.hex_str(w.view_of())),
@@ -607,10 +679,11 @@ pub fn execute(
         qname: config.qname.clone(),
         qtype: rtype_label(config.qtype),
         dry_run: false,
-        ok: resp.header.rcode is .NoError,
+        ok: (resp.header.rcode is .NoError) && (dnssec_status != .Some("bogus")),
         rcode: .Some(rcode_label(resp.header.rcode)),
         flags: .Some(format_flags(resp.header)),
         rtt_us: .Some(rtt_us),
+        dnssec_status,
         answers: format_records(resp.answers),
         authorities: format_records(resp.authorities),
         additionals: format_records(resp.additionals),
@@ -655,6 +728,9 @@ pub fn run_cli(
     if report.tsig_verified == .Some(false) {
         let why: str = report.tsig_error ?? "verification failed"
         std.sys.Stdio.eprintln("TSIG verification failed: ${why}")
+    }
+    if report.dnssec_status == .Some("bogus") {
+        std.sys.Stdio.eprintln("DNSSEC validation failed: bogus")
     }
     if report.ok { EXIT_OK } else { EXIT_RCODE }
 }

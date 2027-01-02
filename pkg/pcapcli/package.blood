@@ -1,0 +1,45 @@
+/// Layer-2/3/4 packet capture, `.pcap`/`.pcapng` reader & format converter, interface lister, and frame decoder (`pcapcli`).
+Package {
+    name: "tool.pcapcli"
+    src: "."
+    caps: [.Stdio, .Env, .Fs, .Clock, .Process]
+    test_caps: [.Stdio, .Env, .Fs, .Clock, .Process]
+    deps: [
+        Dep {
+            name: "net.pcap"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/pcap"
+            }
+            caps: []
+        }
+        Dep {
+            name: "net.pcap.io"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/pcap/io"
+            }
+            allow_ffi: true
+        }
+        Dep {
+            name: "net.l2"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/l2"
+            }
+            caps: []
+        }
+        Dep {
+            name: "net.wire"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/wire"
+            }
+            caps: []
+        }
+    ]
+}

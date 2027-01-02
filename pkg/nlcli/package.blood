@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep {
             name: "net.netlink"
-            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.2", path: "pkg/netlink" }
+            source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.5", path: "pkg/netlink" }
             allow_ffi: true
         },
     ]

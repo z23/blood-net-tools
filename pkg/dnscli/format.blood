@@ -427,7 +427,7 @@ pub fn render_report(report: DnsReport, fmt: OutputFormat) -> str {
             "${text}\n"
         },
         .Short => {
-            if report.tsig_verified == .Some(false) { return "" }
+            if report.tsig_verified == .Some(false) || report.dnssec_status == .Some("bogus") { return "" }
             let out: str = ""
             for i in 0..report.answers.len() { out.push("${report.answers[i].rdata}\n") }
             out
@@ -450,7 +450,11 @@ pub fn render_report(report: DnsReport, fmt: OutputFormat) -> str {
                 },
                 .None => "",
             }
-            out.push(";; ${report.qname} ${report.qtype}  @${report.server}  status=${rc}  flags=[${fl}]  rtt=${rtt}${tsig_str}\n")
+            let dnssec_str: str = match report.dnssec_status {
+                .Some(st) => "  dnssec=${st}",
+                .None => "",
+            }
+            out.push(";; ${report.qname} ${report.qtype}  @${report.server}  status=${rc}  flags=[${fl}]  rtt=${rtt}${tsig_str}${dnssec_str}\n")
             if report.answers.len() > 0 {
                 let sec_title: str = if report.command == "axfr" || report.command == "ixfr" {
                     ";; ZONE TRANSFER RECORDS (${report.answers.len()}):\n"
@@ -505,6 +509,8 @@ pub fn render_help() -> str {
     out.push("  --tsig-key <b64> / --tsig-key-env <VAR>  TSIG base64 secret (default env: DNS_TSIG_KEY)\n")
     out.push("  --tsig-fudge <u16>                  TSIG time-fudge window in seconds (default: 300)\n")
     out.push("  --tcp / --no-tcp-fallback / --no-rd / --dnssec / --edns <u16>\n")
+    out.push("  --trust-anchor <root|zone DS ...|zone DNSKEY ...>  Verify DNSSEC chain of trust (repeatable, implies --dnssec)\n")
+    out.push("  --dnssec-time <unix-sec>            Override Unix timestamp for DNSSEC RRSIG inception/expiration checks\n")
     out.push("  --short / --json / --hex / --dry-run / --timeout-ms <u32> / --attempts <u8>\n")
     out
 }

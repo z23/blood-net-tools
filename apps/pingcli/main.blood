@@ -1,0 +1,8 @@
+/// Standalone `pingcli` binary entrypoint.
+namespace pingcli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.icmp.Sys, net.icmp.Icmp.Live } {
+        tool.pingcli.run_cli(std.os.args())
+    }
+}

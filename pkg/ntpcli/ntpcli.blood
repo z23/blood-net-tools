@@ -1,0 +1,806 @@
+/// RFC 5905 NTPv4 / SNTP client, RFC 8915 NTS-KE + authenticated NTP client, and wire-hex decoder (`ntpcli`).
+namespace tool.ntpcli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 1
+pub const EXIT_UNSYNC_OR_KOD: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+
+priv const NTS_C2S_ENV: str = "NTP_NTS_C2S_HEX"
+priv const NTS_S2C_ENV: str = "NTP_NTS_S2C_HEX"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command { Query, Decode, Help }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputFormat { Text, Json }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Usage(str),
+    Resolve { host: str, detail: str },
+    Ntp(net.ntp.Error),
+    Io(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub command: Command = .Query,
+    pub target: str = "",
+    pub port_override: Option<u16> = .None,
+    pub ntske_port: u16 = net.ntp.PORT_NTS_KE,
+    pub timeout_ms: u32 = 3000,
+    pub version: u8 = net.ntp.VERSION_4,
+    pub use_nts: bool = false,
+    pub ntske_only: bool = false,
+    pub sni_override: Option<str> = .None,
+    pub ca_file: Option<str> = .None,
+    pub nts_c2s_hex: Option<str> = .None,
+    pub nts_s2c_hex: Option<str> = .None,
+    pub allow_unsync: bool = false,
+    pub decode_hex: str = "",
+    pub dry_run: bool = false,
+    pub show_hex: bool = false,
+    pub output_format: OutputFormat = .Text,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct NtpReport {
+    pub command: str,
+    pub target: str,
+    pub protocol: str,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub version: u8 = 4,
+    @std.Json(omit_empty)
+    pub mode: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub leap_indicator: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub stratum: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub poll: Option<i8> = .None,
+    @std.Json(omit_empty)
+    pub precision: Option<i8> = .None,
+    @std.Json(omit_empty)
+    pub ref_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub kod: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub offset_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub delay_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub root_delay_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub root_dispersion_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub root_distance_ms: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub reference_time: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub originate_time: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub receive_time: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub transmit_time: Option<str> = .None,
+    pub extensions: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub ntske_server: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub ntske_ntp_port: Option<u16> = .None,
+    @std.Json(omit_empty)
+    pub ntske_aead: Option<u16> = .None,
+    @std.Json(omit_empty)
+    pub ntske_cookies: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub ntske_ekm_c2s_context_hex: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub request_hex: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub packet_hex: Option<str> = .None,
+}
+
+priv fn take_val(args: Vec<str>, idx: u64, flag: str) -> str fails { Error } {
+    if idx + 1 >= args.len() { fail .Usage("flag '${flag}' requires a value") }
+    args[idx + 1].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Usage("invalid integer for ${flag}: '${raw}'")
+    }
+}
+
+pub fn hex_decode(input: str) -> Vec<u8> fails { Error } {
+    let clean: str = input.trim()
+    let body: str = if clean.starts_with("0x") || clean.starts_with("0X") {
+        clean[2..clean.len()].clone()
+    } else {
+        clean
+    }
+    let nibs: Vec<u8> = []
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ':' { continue }
+        let .Some(n) = std.enc.hex_nibble(b) else { fail .Usage("invalid hex digit in '${input}'") }
+        nibs.push(n)
+    }
+    if nibs.is_empty() || (nibs.len() % 2 != 0) {
+        fail .Usage("hex input must contain a non-empty even number of hex digits")
+    }
+    let out: Vec<u8> = Vec.with_capacity(nibs.len() / 2)
+    let i: u64 = 0
+    while i < nibs.len() {
+        out.push((nibs[i] << 4u8) | nibs[i + 1])
+        i += 2
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> CliConfig fails { Error } {
+    if args.is_empty() { return CliConfig { command: .Help } }
+    let first: str = args[0].lower()
+    let (cmd, start_idx): (Command, u64) = match first {
+        "help" | "-h" | "--help" => return CliConfig { command: .Help },
+        "query" | "q" => (.Query, 1u64),
+        "decode" => (.Decode, 1u64),
+        _ => (.Query, 0u64),
+    }
+    let config: CliConfig = CliConfig { command: cmd }
+    let i: u64 = start_idx
+
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" {
+            return CliConfig { command: .Help }
+        } else if tok == "--port" {
+            let p: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if p == 0u64 || p > 65535u64 { fail .Usage("--port must be 1..65535") }
+            config.port_override = .Some(p.to_u16())
+            i += 2
+        } else if tok == "--ntske-port" {
+            let p: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if p == 0u64 || p > 65535u64 { fail .Usage("--ntske-port must be 1..65535") }
+            config.ntske_port = p.to_u16()
+            i += 2
+        } else if tok == "--timeout" || tok == "--timeout-ms" {
+            let ms: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if ms == 0u64 || ms > std.u32.MAX_U64 { fail .Usage("${tok} must be 1..u32::MAX") }
+            config.timeout_ms = ms.to_u32()
+            i += 2
+        } else if tok == "--version" || tok == "-v" {
+            let v: u64 = parse_u64_flag(take_val(args, i, tok)?, tok)?
+            if v != 3u64 && v != 4u64 { fail .Usage("--version must be 3 or 4") }
+            config.version = v.to_u8()
+            i += 2
+        } else if tok == "--nts" {
+            config.use_nts = true
+            i += 1
+        } else if tok == "--ntske-only" {
+            config.use_nts = true
+            config.ntske_only = true
+            i += 1
+        } else if tok == "--sni" {
+            let sni: str = take_val(args, i, tok)?.trim()
+            if sni.is_empty() { fail .Usage("--sni must not be empty") }
+            config.sni_override = .Some(sni)
+            i += 2
+        } else if tok == "--ca-file" {
+            let path: str = take_val(args, i, tok)?.trim()
+            if path.is_empty() { fail .Usage("--ca-file must not be empty") }
+            config.ca_file = .Some(path)
+            i += 2
+        } else if tok == "--nts-c2s-hex" {
+            config.nts_c2s_hex = .Some(take_val(args, i, tok)?)
+            config.use_nts = true
+            i += 2
+        } else if tok == "--nts-s2c-hex" {
+            config.nts_s2c_hex = .Some(take_val(args, i, tok)?)
+            config.use_nts = true
+            i += 2
+        } else if tok == "--allow-unsync" {
+            config.allow_unsync = true
+            i += 1
+        } else if tok == "--dry-run" {
+            config.dry_run = true
+            i += 1
+        } else if tok == "--hex" {
+            config.show_hex = true
+            i += 1
+        } else if tok == "--json" {
+            config.output_format = .Json
+            i += 1
+        } else if tok.starts_with("-") {
+            fail .Usage("unknown flag '${tok}' (run 'ntpcli --help' for usage)")
+        } else if config.command is .Decode {
+            if !config.decode_hex.is_empty() { fail .Usage("unexpected extra argument '${tok}'") }
+            config.decode_hex = tok.clone()
+            i += 1
+        } else if config.target.is_empty() {
+            config.target = tok.clone()
+            i += 1
+        } else {
+            fail .Usage("unexpected argument '${tok}'")
+        }
+    }
+
+    if config.use_nts && config.version != net.ntp.VERSION_4 {
+        fail .Usage("RFC 8915 --nts requires NTPv4 (--version 4)")
+    }
+    if config.command is .Decode {
+        if config.decode_hex.is_empty() { fail .Usage("decode requires a hex NTP packet") }
+        return config
+    }
+    if config.target.trim().is_empty() {
+        fail .Usage("requires an NTP server <host[:port]>")
+    }
+    config
+}
+
+priv fn leap_label(li: net.ntp.LeapIndicator) -> str {
+    match li {
+        .NoWarning => "no-warning",
+        .LastMinute61 => "last-minute-61",
+        .LastMinute59 => "last-minute-59",
+        .Unsynchronized => "unsynchronized",
+    }
+}
+
+priv fn mode_label(m: net.ntp.Mode) -> str {
+    match m {
+        .Reserved => "reserved",
+        .SymmetricActive => "symmetric-active",
+        .SymmetricPassive => "symmetric-passive",
+        .Client => "client",
+        .Server => "server",
+        .Broadcast => "broadcast",
+        .Control => "control",
+        .Private => "private",
+    }
+}
+
+priv fn format_ref_id(stratum: u8, version: u8, ref_id: [u8; 4]) -> str {
+    if stratum <= 1u8 {
+        let ascii: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+        for i in 0..4u64 {
+            let b: u8 = ref_id[i]
+            if b == 0u8 { break }
+            if b >= 0x20u8 && b <= 0x7eu8 {
+                ascii.push_byte(b)
+            } else {
+                return "0x${std.enc.hex_str(ref_id)}"
+            }
+        }
+        return std.text.from_utf8_slice(ascii.view_of()) catch {
+            std.Malformed { .. } => "0x${std.enc.hex_str(ref_id)}"
+        }
+    }
+    if version == net.ntp.VERSION_3 {
+        return std.sys.Ipv4Addr.from_octets(ref_id).text()
+    }
+    "0x${std.enc.hex_str(ref_id)}"
+}
+
+priv fn format_ntp_ts(ts: net.ntp.Timestamp, pivot_sec: i64) -> Option<str> {
+    if ts.is_zero() { return .None }
+    let unix_ns: i64 = ts.to_unix_ns_near(pivot_sec)
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: unix_ns }))
+}
+
+priv fn format_extension_summary(ef: net.ntp.ExtensionField) -> str {
+    let name: str = if ef.field_type == net.ntp.EXT_NTS_UNIQUE_ID {
+        "NTS-Unique-ID"
+    } else if ef.field_type == net.ntp.EXT_NTS_COOKIE {
+        "NTS-Cookie"
+    } else if ef.field_type == net.ntp.EXT_NTS_COOKIE_PLACEHOLDER {
+        "NTS-Cookie-Placeholder"
+    } else if ef.field_type == net.ntp.EXT_NTS_AEAD {
+        "NTS-AEAD"
+    } else {
+        let hex_t: str = "0x"
+        std.text.push_hex_u64(mut hex_t, ef.field_type.to_u64(), 4)
+        "EF(${hex_t})"
+    }
+    "${name}(${ef.body.len()}B)"
+}
+
+priv fn ns_i64_to_ms(ns: i64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn resolve_optional_nts_keys(config: CliConfig) -> Option<net.ntp.NtsKeys> needs { std.sys.Env } fails { Error } {
+    let c2s_opt: Option<str> = match config.nts_c2s_hex {
+        .Some(v) => .Some(v.clone()),
+        .None => std.sys.Env.var(NTS_C2S_ENV),
+    }
+    let s2c_opt: Option<str> = match config.nts_s2c_hex {
+        .Some(v) => .Some(v.clone()),
+        .None => std.sys.Env.var(NTS_S2C_ENV),
+    }
+    match (c2s_opt, s2c_opt) {
+        (.None, .None) => .None,
+        (.Some(_), .None) | (.None, .Some(_)) => {
+            fail .Usage("NTS explicit exporter keys require both --nts-c2s-hex and --nts-s2c-hex")
+        },
+        (.Some(c_hex), .Some(s_hex)) => {
+            let cb: Vec<u8> = hex_decode(c_hex)?
+            let sb: Vec<u8> = hex_decode(s_hex)?
+            if cb.len() != 32u64 || sb.len() != 32u64 {
+                fail .Usage("--nts-c2s-hex and --nts-s2c-hex must each decode to 32 bytes (64 hex chars)")
+            }
+            let c2s: [u8; 32] = [0u8; 32]
+            let s2c: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 {
+                c2s[i] = cb[i]
+                s2c[i] = sb[i]
+            }
+            .Some(net.ntp.NtsKeys { c2s, s2c })
+        },
+    }
+}
+
+priv fn populate_packet_fields(
+    mut rep: NtpReport,
+    pkt: net.ntp.Packet,
+    pivot_sec: i64,
+    wire_opt: Option<Vec<u8>>,
+    show_hex: bool,
+) {
+    rep.version = pkt.version
+    rep.mode = .Some(mode_label(pkt.mode))
+    rep.leap_indicator = .Some(leap_label(pkt.li))
+    rep.stratum = .Some(pkt.stratum)
+    rep.poll = .Some(pkt.poll)
+    rep.precision = .Some(pkt.precision)
+    rep.ref_id = .Some(format_ref_id(pkt.stratum, pkt.version, pkt.reference_id))
+    if pkt.kod_code() is .Some(kod) {
+        rep.kod = .Some(kod.as_str())
+    }
+    rep.root_delay_ms = .Some(ns_i64_to_ms(pkt.root_delay.to_ns()))
+    rep.root_dispersion_ms = .Some(ns_i64_to_ms(pkt.root_dispersion.to_ns()))
+    rep.reference_time = format_ntp_ts(pkt.reference_ts, pivot_sec)
+    rep.originate_time = format_ntp_ts(pkt.originate_ts, pivot_sec)
+    rep.receive_time = format_ntp_ts(pkt.receive_ts, pivot_sec)
+    rep.transmit_time = format_ntp_ts(pkt.transmit_ts, pivot_sec)
+    for i in 0..pkt.extensions.len() {
+        rep.extensions.push(format_extension_summary(pkt.extensions[i]))
+    }
+    if show_hex {
+        if wire_opt is .Some(w) {
+            rep.packet_hex = .Some(std.enc.hex_str(w.view_of()))
+        } else if (try net.ntp.encode_packet(pkt)).ok() is .Some(w) {
+            rep.packet_hex = .Some(std.enc.hex_str(w.view_of()))
+        }
+    }
+}
+
+priv fn pivot_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns > 0i64 { ns / 1_000_000_000i64 } else { 1_798_761_600i64 }
+}
+
+priv fn execute_decode(config: CliConfig) -> NtpReport needs { std.sys.Clock } fails { Error } {
+    let raw: Vec<u8> = hex_decode(config.decode_hex)?
+    let pkt: net.ntp.Packet = net.ntp.decode_packet(raw.view_of()) catch { e => fail .Ntp(e) }
+    let has_nts: bool = net.ntp.extract_nts_unique_id(pkt).is_some()
+    let proto: str = if has_nts { "nts" } else if pkt.version == 3u8 { "ntpv3" } else { "ntpv4" }
+    let ok: bool = pkt.kod_code().is_none()
+    let rep: NtpReport = NtpReport {
+        command: "decode",
+        target: "offline",
+        protocol: proto,
+        dry_run: false,
+        ok,
+    }
+    populate_packet_fields(mut rep, pkt, pivot_unix_secs(), .Some(raw), config.show_hex)
+    rep
+}
+
+priv fn execute_nts_query(
+    config: CliConfig,
+) -> NtpReport needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { Error } {
+    let (host, ke_port): (str, u16) = cliutil.split_host_port(config.target, config.ntske_port, .None) catch {
+        cliutil.TargetError.Usage(m) => fail .Usage(m),
+        cliutil.TargetError.Resolve { host: h, detail } => fail .Resolve { host: h, detail },
+    }
+    let ke_req: net.ntp.NtsKeRequest = net.ntp.NtsKeRequest {}
+    let ke_wire: Vec<u8> = net.ntp.encode_ntske_records(ke_req.to_records()) catch { e => fail .Ntp(e) }
+    let c2s_ctx: [u8; 5] = net.ntp.nts_ekm_context(
+        net.ntp.NTSKE_NEXT_PROTOCOL_NTPV4,
+        net.ntp.NTSKE_AEAD_AES_SIV_CMAC_256,
+        .ClientToServer,
+    )
+    let req_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(ke_wire.view_of())) } else { .None }
+
+    if config.dry_run {
+        return NtpReport {
+            command: "nts-query",
+            target: "${host}:${ke_port}",
+            protocol: "nts",
+            dry_run: true,
+            ok: true,
+            version: net.ntp.VERSION_4,
+            ntske_aead: .Some(net.ntp.NTSKE_AEAD_AES_SIV_CMAC_256),
+            ntske_ekm_c2s_context_hex: .Some(std.enc.hex_str(c2s_ctx)),
+            request_hex: req_hex,
+        }
+    }
+
+    let explicit_keys: Option<net.ntp.NtsKeys> = resolve_optional_nts_keys(config)?
+    let trust: net.ntp.TlsTrust = match config.ca_file {
+        .Some(path) => {
+            let raw_ca: Vec<u8> = std.sys.Fs.read(path) catch { e => fail .Io("read --ca-file '${path}': ${e}") }
+            let pem: str = std.text.from_utf8(raw_ca) catch {
+                std.Malformed { at } => fail .Io("read --ca-file '${path}': invalid UTF-8 at byte ${at}"),
+            }
+            .CaPem { pem }
+        },
+        .None => .System,
+    }
+    let ke_addr: std.sys.SocketAddr = cliutil.resolve_target(config.target, config.ntske_port, .None) catch {
+        cliutil.TargetError.Usage(m) => fail .Usage(m),
+        cliutil.TargetError.Resolve { host: h, detail } => fail .Resolve { host: h, detail },
+    }
+    let sni: str = match config.sni_override {
+        .Some(s) => s.clone(),
+        .None => host.clone(),
+    }
+    let ke_cli: net.ntp.NtsKeClient = net.ntp.NtsKeClient.connect(net.ntp.NtsKeClientOptions {
+        server: ke_addr,
+        server_name: sni,
+        tls_trust: trust,
+        timeout_ms: config.timeout_ms,
+    }) catch { e => fail .Ntp(e) }
+    let ke_resp_res = try ke_cli.exchange(ke_req)
+    net.ntp.NtsKeClient.close(move ke_cli)
+    let ke_resp: net.ntp.NtsKeResponse = match move ke_resp_res {
+        .Ok(r) => move r,
+        .Err(e) => fail .Ntp(e),
+    }
+
+    let neg_srv: str = match ke_resp.ntp_server {
+        .Some(s) => s.clone(),
+        .None => host.clone(),
+    }
+    let neg_port: u16 = config.port_override ?? (ke_resp.ntp_port ?? net.ntp.PORT_NTP)
+    let cookie_cnt: u64 = ke_resp.cookies.len()
+    let neg_aead: u16 = ke_resp.aead_algorithm
+
+    if config.ntske_only {
+        ke_resp.wipe()
+        if explicit_keys is .Some(k) {
+            let tk: net.ntp.NtsKeys = k
+            tk.wipe()
+        }
+        return NtpReport {
+            command: "nts-query",
+            target: ke_addr.text(),
+            protocol: "nts",
+            dry_run: false,
+            ok: cookie_cnt > 0u64,
+            version: net.ntp.VERSION_4,
+            ntske_server: .Some(neg_srv),
+            ntske_ntp_port: .Some(neg_port),
+            ntske_aead: .Some(neg_aead),
+            ntske_cookies: .Some(cookie_cnt),
+            ntske_ekm_c2s_context_hex: .Some(std.enc.hex_str(c2s_ctx)),
+            request_hex: req_hex,
+        }
+    }
+
+    let .Some(keys) = explicit_keys else {
+        ke_resp.wipe()
+        fail .Usage("NTS-KE succeeded (${cookie_cnt} cookies from ${neg_srv}:${neg_port}), but TLS 1.3 exporter EKM is pending upstream Blood GAP-TLS-EKM; pass --ntske-only or supply --nts-c2s-hex / --nts-s2c-hex")
+    }
+    let session: net.ntp.NtsSession = ke_resp.into_session(host, keys) catch {
+        e => {
+            ke_resp.wipe()
+            fail .Ntp(e)
+        }
+    }
+    ke_resp.wipe()
+    session.ntp_port = neg_port
+
+    let ntp_addr: std.sys.SocketAddr = cliutil.resolve_target(session.ntp_server, session.ntp_port, .Some(neg_port)) catch {
+        cliutil.TargetError.Usage(m) => { session.wipe(); fail .Usage(m) },
+        cliutil.TargetError.Resolve { host: h, detail } => { session.wipe(); fail .Resolve { host: h, detail } },
+    }
+    let udp_cli: net.ntp.Client = net.ntp.Client.open(net.ntp.ClientOptions {
+        server: ntp_addr,
+        timeout_ms: config.timeout_ms,
+        version: net.ntp.VERSION_4,
+        reject_unsynchronized: !config.allow_unsync,
+    }) catch {
+        e => { session.wipe(); fail .Ntp(e) }
+    }
+    let qres = try udp_cli.query_nts(mut session)
+    net.ntp.Client.close(move udp_cli)
+    let rem_cookies: u64 = session.cookie_count()
+    session.wipe()
+    let qr: net.ntp.QueryResult = match move qres {
+        .Ok(r) => move r,
+        .Err(e) => fail .Ntp(e),
+    }
+
+    let rep: NtpReport = NtpReport {
+        command: "nts-query",
+        target: ntp_addr.text(),
+        protocol: "nts",
+        dry_run: false,
+        ok: true,
+        offset_ms: .Some(ns_i64_to_ms(qr.sample.offset_ns)),
+        delay_ms: .Some(ns_i64_to_ms(qr.sample.delay_ns)),
+        root_distance_ms: .Some(ns_i64_to_ms(qr.sample.root_distance_ns)),
+        ntske_server: .Some(neg_srv),
+        ntske_ntp_port: .Some(neg_port),
+        ntske_aead: .Some(neg_aead),
+        ntske_cookies: .Some(rem_cookies),
+        ntske_ekm_c2s_context_hex: .Some(std.enc.hex_str(c2s_ctx)),
+        request_hex: req_hex,
+    }
+    populate_packet_fields(mut rep, qr.packet, pivot_unix_secs(), .None, config.show_hex)
+    rep
+}
+
+pub fn execute(
+    config: CliConfig,
+) -> NtpReport needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+    net.ntp.Ntp,
+} fails { Error } {
+    if config.command is .Decode {
+        return execute_decode(config)?
+    }
+    if config.use_nts {
+        return execute_nts_query(config)?
+    }
+
+    let proto: str = if config.version == 3u8 { "ntpv3" } else { "ntpv4" }
+    let preview_pkt: net.ntp.Packet = net.ntp.Packet {
+        li: .NoWarning,
+        version: config.version,
+        mode: .Client,
+    }
+    let req_wire: Vec<u8> = net.ntp.encode_packet(preview_pkt) catch { e => fail .Ntp(e) }
+    let req_hex: Option<str> = if config.show_hex { .Some(std.enc.hex_str(req_wire.view_of())) } else { .None }
+
+    if config.dry_run {
+        let (host, port): (str, u16) = cliutil.split_host_port(config.target, net.ntp.PORT_NTP, config.port_override) catch {
+            cliutil.TargetError.Usage(m) => fail .Usage(m),
+            cliutil.TargetError.Resolve { host: h, detail } => fail .Resolve { host: h, detail },
+        }
+        let disp: str = if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) {
+            std.sys.SocketAddr.from_ip(ip, port).text()
+        } else {
+            "${host}:${port}"
+        }
+        return NtpReport {
+            command: "query",
+            target: disp,
+            protocol: proto,
+            dry_run: true,
+            ok: true,
+            version: config.version,
+            request_hex: req_hex,
+        }
+    }
+
+    let srv: std.sys.SocketAddr = cliutil.resolve_target(config.target, net.ntp.PORT_NTP, config.port_override) catch {
+        cliutil.TargetError.Usage(m) => fail .Usage(m),
+        cliutil.TargetError.Resolve { host: h, detail } => fail .Resolve { host: h, detail },
+    }
+    let qr: net.ntp.QueryResult = net.ntp.Ntp.query(net.ntp.ClientOptions {
+        server: srv,
+        timeout_ms: config.timeout_ms,
+        version: config.version,
+        reject_unsynchronized: !config.allow_unsync,
+    }) catch { e => fail .Ntp(e) }
+
+    let rep: NtpReport = NtpReport {
+        command: "query",
+        target: srv.text(),
+        protocol: proto,
+        dry_run: false,
+        ok: true,
+        offset_ms: .Some(ns_i64_to_ms(qr.sample.offset_ns)),
+        delay_ms: .Some(ns_i64_to_ms(qr.sample.delay_ns)),
+        root_distance_ms: .Some(ns_i64_to_ms(qr.sample.root_distance_ns)),
+        request_hex: req_hex,
+    }
+    populate_packet_fields(mut rep, qr.packet, pivot_unix_secs(), .None, config.show_hex)
+    rep
+}
+
+priv fn fmt_signed_ms_3(ms: f64) -> str {
+    let neg: bool = ms < 0.0
+    let mag: f64 = if neg { -ms } else { ms }
+    let scaled: u64 = (mag * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    let sign: str = if neg { "-" } else { "+" }
+    "${sign}${whole}.${pad}${frac} ms"
+}
+
+priv fn fmt_ms_3(ms: f64) -> str {
+    let mag: f64 = if ms < 0.0 { 0.0 } else { ms }
+    let scaled: u64 = (mag * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${whole}.${pad}${frac} ms"
+}
+
+pub fn render_report(report: NtpReport, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(report, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+        let txt: str = out.to_str() catch { std.Malformed { .. } => std.json.encode(report) }
+        return "${txt}\n"
+    }
+    let out: str = ""
+    if report.dry_run {
+        out.push("DRY-RUN ntpcli ${report.command} (${report.protocol}, v${report.version}) -> ${report.target} (not transmitted)\n")
+        if report.ntske_ekm_c2s_context_hex is .Some(ctx) {
+            out.push("  NTS-EKM-C2S-Context: ${ctx}\n")
+        }
+        if report.request_hex is .Some(h) {
+            out.push("  Wire-Hex: ${h}\n")
+        }
+        return out
+    }
+    let st: str = match report.stratum { .Some(s) => "${s}", .None => "-" }
+    let rid: str = report.ref_id ?? "-"
+    let li: str = report.leap_indicator ?? "-"
+    let md: str = report.mode ?? "-"
+    out.push("NTP (${report.protocol}) ${report.target}  v${report.version}  mode=${md}  stratum=${st}  ref_id=${rid}  leap=${li}\n")
+    if report.kod is .Some(k) {
+        out.push("  Kiss-o'-Death: ${k}\n")
+    }
+    if report.offset_ms is .Some(off) {
+        let dly: f64 = report.delay_ms ?? 0.0
+        let rdist: f64 = report.root_distance_ms ?? 0.0
+        out.push("  Offset: ${fmt_signed_ms_3(off)}   Delay: ${fmt_ms_3(dly)}   Root-Distance: ${fmt_ms_3(rdist)}\n")
+    }
+    if report.root_delay_ms is .Some(rd) {
+        let rdisp: f64 = report.root_dispersion_ms ?? 0.0
+        out.push("  Root-Delay: ${fmt_ms_3(rd)}   Root-Dispersion: ${fmt_ms_3(rdisp)}\n")
+    }
+    if report.reference_time is .Some(t) { out.push("  Ref-Time:  ${t}\n") }
+    if report.originate_time is .Some(t) { out.push("  Orig-Time: ${t}\n") }
+    if report.receive_time is .Some(t) { out.push("  Recv-Time: ${t}\n") }
+    if report.transmit_time is .Some(t) { out.push("  Tx-Time:   ${t}\n") }
+    if report.ntske_cookies is .Some(c) {
+        let nsrv: str = report.ntske_server ?? "-"
+        let nport: u16 = report.ntske_ntp_port ?? net.ntp.PORT_NTP
+        out.push("  NTS-KE:    ntp=${nsrv}:${nport}  cookies=${c}\n")
+    }
+    if !report.extensions.is_empty() {
+        out.push("  Ext-Fields: ${std.text.join(report.extensions, ", ")}\n")
+    }
+    if report.request_hex is .Some(h) { out.push("  Request-Hex: ${h}\n") }
+    if report.packet_hex is .Some(h) { out.push("  Packet-Hex:  ${h}\n") }
+    out
+}
+
+pub fn render_help() -> str {
+    let out: str = ""
+    out.push("ntpcli — RFC 5905 NTPv4 / SNTP client, RFC 8915 NTS-KE + AES-SIV client & wire decoder\n\n")
+    out.push("USAGE:\n")
+    out.push("  ntpcli [query] <host[:port]> [--version 3|4] [--port <u16>] [--timeout <ms>] [--dry-run] [--hex] [--json]\n")
+    out.push("  ntpcli [query] <host[:4460]> --nts [--ntske-only | --nts-c2s-hex <hex> --nts-s2c-hex <hex>] [options...]\n")
+    out.push("  ntpcli decode <hex> [--hex] [--json]\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  --port <1..65535>              Override UDP NTP port (default: 123)\n")
+    out.push("  --timeout <ms>                 Query / handshake timeout in milliseconds (default: 3000)\n")
+    out.push("  -v, --version <3|4>            NTP protocol version (default: 4)\n")
+    out.push("  --nts                          Enable RFC 8915 Network Time Security (TLS 1.3 NTS-KE + AES-SIV-CMAC-256)\n")
+    out.push("  --ntske-port <1..65535>        Override TCP TLS NTS-KE port (default: 4460)\n")
+    out.push("  --ntske-only                   Perform TLS 1.3 NTS-KE negotiation without sending UDP NTP\n")
+    out.push("  --sni <hostname>               Override TLS SNI server name for NTS-KE\n")
+    out.push("  --ca-file <pem-path>           Trust custom PEM CA bundle for NTS-KE\n")
+    out.push("  --nts-c2s-hex / --nts-s2c-hex  32-byte hex C2S/S2C exporter keys (or env NTP_NTS_C2S_HEX / NTP_NTS_S2C_HEX)\n")
+    out.push("  --allow-unsync                 Accept unsynchronized (LI=3) server replies\n")
+    out.push("  --dry-run / --hex / --json / -h, --help\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io("stdout: ${kind}") }
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+    net.ntp.Ntp,
+} {
+    let config: CliConfig = parse_args(args) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if config.command is .Help {
+        write_stdout(render_help()) catch { e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE } }
+        return EXIT_OK
+    }
+    let report: NtpReport = execute(config) catch {
+        Error.Usage(m) => { std.sys.Stdio.eprintln("usage error: ${m}"); return EXIT_USAGE },
+        Error.Io(m) => { std.sys.Stdio.eprintln("I/O error: ${m}"); return EXIT_USAGE },
+        Error.Resolve { host, detail } => { std.sys.Stdio.eprintln("resolve '${host}': ${detail}"); return EXIT_NETWORK },
+        Error.Ntp(ne) => {
+            match ne {
+                .KissOfDeath { code } => {
+                    std.sys.Stdio.eprintln("NTP Kiss-o'-Death: ${code.as_str()}")
+                    return EXIT_UNSYNC_OR_KOD
+                },
+                .Unsynchronized => {
+                    std.sys.Stdio.eprintln("NTP server clock is unsynchronized (LI=3)")
+                    return EXIT_UNSYNC_OR_KOD
+                },
+                .Truncated | .InvalidVersion { .. } | .InvalidExtensionField { .. } | .InvalidLegacyMac { .. } => {
+                    if config.command is .Decode {
+                        std.sys.Stdio.eprintln("NTP decode error: ${ne}")
+                        return EXIT_USAGE
+                    }
+                    std.sys.Stdio.eprintln("NTP error: ${ne}")
+                    return EXIT_NETWORK
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("NTP error: ${ne}")
+                    return EXIT_NETWORK
+                },
+            }
+        },
+    }
+    write_stdout(render_report(report, config.output_format)) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e}"); return EXIT_USAGE }
+    }
+    if report.ok { EXIT_OK } else { EXIT_UNSYNC_OR_KOD }
+}
+
+/// Live entrypoint wiring `net.ntp.Ntp.Live` around [[run_cli]].
+pub fn run_live(
+    args: Vec<str>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+} {
+    provide { net.ntp.Ntp.Live } {
+        run_cli(args)
+    }
+}
